@@ -9,6 +9,7 @@ use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
 use jessica_core::types::Budget;
+use jessica_engine::ContextConfig as EngineContextConfig;
 use jessica_harness::{
     DEFAULT_OUTPUT_LIMIT, effective_env_allowlist, is_sensitive_env_name, is_valid_env_name,
 };
@@ -52,6 +53,16 @@ const DEFAULT_ARTIFACT_MAX_BYTES: u64 = 256 * 1024 * 1024;
 
 /// Default token budget for a session (prompt plus completion tokens).
 const DEFAULT_MAX_TOKENS: u64 = 1_000_000;
+/// Default context-window budget once context observation is enabled.
+const DEFAULT_MAX_CONTEXT_TOKENS: u64 = 128_000;
+/// Default number of context tokens reserved for the model's response.
+const DEFAULT_RESERVE_OUTPUT_TOKENS: u64 = 8_000;
+/// Default fraction of the usable context window that triggers observation.
+const DEFAULT_COMPRESSION_THRESHOLD: f64 = 0.8;
+/// Default number of most recent turns a future compression pass preserves.
+const DEFAULT_KEEP_RECENT_TURNS: u32 = 4;
+/// Default token cap for a future compression summary.
+const DEFAULT_SUMMARY_MAX_TOKENS: u64 = 2_000;
 /// Default per-tool wall-clock timeout.
 const DEFAULT_TOOL_TIMEOUT_MS: u64 = 10_000;
 /// Default number of model rounds in one attempt.
@@ -922,6 +933,8 @@ pub struct HarnessConfig {
     pub profile: ProfileConfig,
     /// Session budgets enforced by the runtime and harness guards.
     pub budget: BudgetConfig,
+    /// Context-window budget and compression trigger observation.
+    pub context: ContextConfig,
     /// Tool allowlist and parameter-level policy rules.
     pub policy: PolicyConfig,
     /// Approval mode for sensitive tools.
@@ -1030,6 +1043,7 @@ impl HarnessConfig {
         if self.budget.max_stuck_rounds == 0 {
             return Err(invalid("budget.max_stuck_rounds must be at least 1"));
         }
+        self.context.validate()?;
         self.tools
             .validate(self.budget.tool_timeout_ms, self.budget.max_result_bytes)?;
         self.policy.validate()?;
@@ -1110,9 +1124,10 @@ impl HarnessConfig {
 
 /// Returns the first non-reloadable section that differs between two configs.
 ///
-/// The REPL may hot-reload `budget`, `policy`, `tools`, `delegation`, `sensor`,
-/// and `acceptance` because each turn rebuilds those components from its
-/// snapshot. The remaining sections own long-lived resources, limits, or startup
+/// The REPL may hot-reload `budget`, `context`, `policy`, `tools`,
+/// `delegation`, `sensor`, and `acceptance` because each turn rebuilds those
+/// components from its snapshot. The remaining sections own long-lived
+/// resources, limits, or startup
 /// resolution created once at startup (the profile, event recorder, memory and
 /// skill databases, wasm modules, the provider reliability wrapper, and ACP
 /// session limits), so any change to them rejects the whole reload. The
@@ -1248,6 +1263,66 @@ impl BudgetConfig {
     /// Returns the per-tool timeout as a duration.
     pub fn tool_timeout(&self) -> Duration {
         Duration::from_millis(self.tool_timeout_ms)
+    }
+}
+
+/// Context-window budget and compression trigger settings.
+///
+/// The context window is separate from `[budget].max_tokens`, which caps the
+/// total tokens charged across a turn. Disabled by default. Enabling it makes
+/// the engine observe the estimated prompt size before each provider call and
+/// log whether the configured trigger would be crossed; it does not compress
+/// messages or change the turn's trace.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ContextConfig {
+    /// Whether per-turn context-budget observation is enabled.
+    pub enabled: bool,
+    /// Maximum tokens the model's context window can hold.
+    pub max_context_tokens: u64,
+    /// Tokens reserved for the model's response.
+    pub reserve_output_tokens: u64,
+    /// Fraction of the usable window at which compression would be triggered.
+    ///
+    /// Must be finite and between `0.0` and `1.0` inclusive.
+    pub compression_threshold: f64,
+    /// Number of most recent turns a future compression pass preserves.
+    pub keep_recent_turns: u32,
+    /// Maximum tokens a future compression summary may produce.
+    pub summary_max_tokens: u64,
+}
+
+impl Default for ContextConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            max_context_tokens: DEFAULT_MAX_CONTEXT_TOKENS,
+            reserve_output_tokens: DEFAULT_RESERVE_OUTPUT_TOKENS,
+            compression_threshold: DEFAULT_COMPRESSION_THRESHOLD,
+            keep_recent_turns: DEFAULT_KEEP_RECENT_TURNS,
+            summary_max_tokens: DEFAULT_SUMMARY_MAX_TOKENS,
+        }
+    }
+}
+
+impl ContextConfig {
+    /// Converts the CLI section into the engine's immutable configuration.
+    pub(crate) fn to_engine_context(&self) -> EngineContextConfig {
+        EngineContextConfig {
+            enabled: self.enabled,
+            max_context_tokens: self.max_context_tokens,
+            reserve_output_tokens: self.reserve_output_tokens,
+            compression_threshold: self.compression_threshold,
+            keep_recent_turns: self.keep_recent_turns,
+            summary_max_tokens: self.summary_max_tokens,
+        }
+    }
+
+    /// Validates the context budget through the engine's shared rules.
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        self.to_engine_context()
+            .validate()
+            .map_err(|error| invalid(error.to_string()))
     }
 }
 
@@ -2795,6 +2870,112 @@ mod tests {
     }
 
     #[test]
+    fn context_defaults_are_disabled_and_match_the_engine() {
+        let config = HarnessConfig::from_toml_str("").expect("empty config must parse");
+
+        assert!(!config.context.enabled);
+        assert_eq!(config.context.max_context_tokens, 128_000);
+        assert_eq!(config.context.reserve_output_tokens, 8_000);
+        assert_eq!(config.context.compression_threshold, 0.8);
+        assert_eq!(config.context.keep_recent_turns, 4);
+        assert_eq!(config.context.summary_max_tokens, 2_000);
+        assert_eq!(
+            config.context.to_engine_context(),
+            EngineContextConfig::default(),
+            "the CLI and engine must agree on the disabled defaults"
+        );
+    }
+
+    #[test]
+    fn context_fields_map_to_the_engine_configuration() {
+        let config = HarnessConfig::from_toml_str(
+            "[context]\n\
+             enabled = true\n\
+             max_context_tokens = 64_000\n\
+             reserve_output_tokens = 4_000\n\
+             compression_threshold = 0.9\n\
+             keep_recent_turns = 3\n\
+             summary_max_tokens = 1_500\n",
+        )
+        .expect("an enabled context budget must parse");
+
+        let engine = config.context.to_engine_context();
+        assert!(engine.enabled);
+        assert_eq!(engine.max_context_tokens, 64_000);
+        assert_eq!(engine.reserve_output_tokens, 4_000);
+        assert_eq!(engine.compression_threshold, 0.9);
+        assert_eq!(engine.keep_recent_turns, 3);
+        assert_eq!(engine.summary_max_tokens, 1_500);
+    }
+
+    #[test]
+    fn context_threshold_accepts_both_boundaries() {
+        for threshold in ["0.0", "1.0"] {
+            HarnessConfig::from_toml_str(&format!(
+                "[context]\ncompression_threshold = {threshold}\n"
+            ))
+            .expect("the inclusive threshold boundaries must parse");
+        }
+    }
+
+    #[test]
+    fn invalid_context_values_are_rejected_at_load_time() {
+        let cases = [
+            ("[context]\nmax_context_tokens = 0\n", "max_context_tokens"),
+            (
+                "[context]\nmax_context_tokens = 1_000\nreserve_output_tokens = 1_000\n",
+                "reserve_output_tokens",
+            ),
+            (
+                "[context]\ncompression_threshold = -0.1\n",
+                "compression_threshold",
+            ),
+            (
+                "[context]\ncompression_threshold = 1.1\n",
+                "compression_threshold",
+            ),
+            (
+                "[context]\ncompression_threshold = nan\n",
+                "compression_threshold",
+            ),
+            ("[context]\nkeep_recent_turns = 0\n", "keep_recent_turns"),
+            ("[context]\nsummary_max_tokens = 0\n", "summary_max_tokens"),
+        ];
+
+        for (toml, field) in cases {
+            let error = HarnessConfig::from_toml_str(toml)
+                .expect_err("invalid context configuration must fail");
+            assert!(
+                error.to_string().contains(field),
+                "expected `{field}` in: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn unknown_context_fields_are_rejected() {
+        let error = HarnessConfig::from_toml_str("[context]\nmax_context_token = 1_000\n")
+            .expect_err("a misspelled context field must fail");
+        assert!(error.to_string().contains("max_context_token"), "{error}");
+    }
+
+    #[test]
+    fn context_changes_are_hot_reloadable() {
+        let current = HarnessConfig::from_toml_str("[context]\nenabled = false\n")
+            .expect("current context config must parse");
+        let next = HarnessConfig::from_toml_str(
+            "[context]\nenabled = true\nmax_context_tokens = 64_000\n",
+        )
+        .expect("next context config must parse");
+
+        assert_eq!(
+            changed_immutable_section(&current, &next),
+            None,
+            "the context budget is rebuilt for every turn"
+        );
+    }
+
+    #[test]
     fn effective_config_serializes_the_resolved_profile_and_trace_path() {
         let config = HarnessConfig::from_toml_str("[profile]\npreset = \"safe\"\n")
             .expect("safe preset must parse");
@@ -2814,6 +2995,12 @@ mod tests {
         );
         assert_eq!(json["memory"]["enabled"], false);
         assert_eq!(json["skills"]["enabled"], false);
+        assert_eq!(json["context"]["enabled"], false);
+        assert_eq!(json["context"]["max_context_tokens"], 128_000);
+        assert_eq!(json["context"]["reserve_output_tokens"], 8_000);
+        assert_eq!(json["context"]["compression_threshold"], 0.8);
+        assert_eq!(json["context"]["keep_recent_turns"], 4);
+        assert_eq!(json["context"]["summary_max_tokens"], 2_000);
         assert_eq!(json["tools"]["bash"]["enabled"], false);
         assert_eq!(json["tools"]["bash"]["sandbox"], "process");
     }

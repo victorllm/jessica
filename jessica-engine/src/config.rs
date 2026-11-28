@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use jessica_core::types::Budget;
 use jessica_runtime::DelegationLimits;
+use thiserror::Error;
 
 use crate::tooling::CatalogProfile;
 
@@ -32,6 +33,16 @@ const DEFAULT_MAX_STUCK_ROUNDS: u32 = 3;
 const DEFAULT_MAX_EXPOSED_TOOLS: usize = 64;
 /// Default maximum total canonical schema bytes exposed in one turn.
 const DEFAULT_MAX_TOOL_SCHEMA_BYTES: usize = 128 * 1024;
+/// Default context-window budget used once context observation is enabled.
+const DEFAULT_MAX_CONTEXT_TOKENS: u64 = 128_000;
+/// Default number of context tokens reserved for the model's response.
+const DEFAULT_RESERVE_OUTPUT_TOKENS: u64 = 8_000;
+/// Default fraction of the usable context window that triggers observation.
+const DEFAULT_COMPRESSION_THRESHOLD: f64 = 0.8;
+/// Default number of most recent turns a future compression pass preserves.
+const DEFAULT_KEEP_RECENT_TURNS: u32 = 4;
+/// Default token cap for a future compression summary.
+const DEFAULT_SUMMARY_MAX_TOKENS: u64 = 2_000;
 
 /// Durability policy for the turn trace.
 ///
@@ -256,6 +267,115 @@ impl Default for ResultConfig {
     }
 }
 
+/// Invalid context-window budget configuration.
+///
+/// The enum is non-exhaustive so later versions can add validation failures
+/// without breaking embedders that match on it.
+#[derive(Debug, Clone, PartialEq, Error)]
+#[non_exhaustive]
+pub enum ContextConfigError {
+    /// The context window must have room for at least one token.
+    #[error("context.max_context_tokens must be at least 1")]
+    ZeroMaxContextTokens,
+    /// The output reservation consumes the entire context window.
+    #[error(
+        "context.reserve_output_tokens ({reserve_output_tokens}) must be less than \
+         context.max_context_tokens ({max_context_tokens})"
+    )]
+    ReserveOutputNotBelowMax {
+        /// Configured output reservation.
+        reserve_output_tokens: u64,
+        /// Configured context-window budget.
+        max_context_tokens: u64,
+    },
+    /// The threshold is not a finite fraction between zero and one.
+    #[error(
+        "context.compression_threshold must be a finite number between 0.0 and 1.0, got \
+         {compression_threshold}"
+    )]
+    InvalidCompressionThreshold {
+        /// Rejected threshold.
+        compression_threshold: f64,
+    },
+    /// A future compression pass must preserve at least one recent turn.
+    #[error("context.keep_recent_turns must be at least 1")]
+    ZeroKeepRecentTurns,
+    /// A future summary must allow at least one token.
+    #[error("context.summary_max_tokens must be at least 1")]
+    ZeroSummaryMaxTokens,
+}
+
+/// Context-window budget and compression trigger settings.
+///
+/// The budget is separate from [`Budget::max_tokens`], which caps the total
+/// tokens charged across a turn. `max_context_tokens` models one provider
+/// request's window, and `reserve_output_tokens` is subtracted from it so the
+/// model has room to answer.
+///
+/// Task 12.1 only observes the estimated prompt size and whether the configured
+/// threshold would be crossed. Enabling this configuration does not call the
+/// provider an extra time, emit trace events, or change the messages sent to
+/// the model.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ContextConfig {
+    /// Whether per-turn context-budget observation is enabled.
+    pub enabled: bool,
+    /// Maximum tokens the model's context window can hold.
+    pub max_context_tokens: u64,
+    /// Tokens reserved for the model's response.
+    pub reserve_output_tokens: u64,
+    /// Fraction of the usable window at which compression would be triggered.
+    ///
+    /// Must be finite and between `0.0` and `1.0` inclusive.
+    pub compression_threshold: f64,
+    /// Number of most recent turns a future compression pass preserves.
+    pub keep_recent_turns: u32,
+    /// Maximum tokens a future compression summary may produce.
+    pub summary_max_tokens: u64,
+}
+
+impl ContextConfig {
+    /// Validates the context budget and compression trigger fields.
+    pub fn validate(&self) -> Result<(), ContextConfigError> {
+        if self.max_context_tokens == 0 {
+            return Err(ContextConfigError::ZeroMaxContextTokens);
+        }
+        if self.reserve_output_tokens >= self.max_context_tokens {
+            return Err(ContextConfigError::ReserveOutputNotBelowMax {
+                reserve_output_tokens: self.reserve_output_tokens,
+                max_context_tokens: self.max_context_tokens,
+            });
+        }
+        if !self.compression_threshold.is_finite()
+            || !(0.0..=1.0).contains(&self.compression_threshold)
+        {
+            return Err(ContextConfigError::InvalidCompressionThreshold {
+                compression_threshold: self.compression_threshold,
+            });
+        }
+        if self.keep_recent_turns == 0 {
+            return Err(ContextConfigError::ZeroKeepRecentTurns);
+        }
+        if self.summary_max_tokens == 0 {
+            return Err(ContextConfigError::ZeroSummaryMaxTokens);
+        }
+        Ok(())
+    }
+}
+
+impl Default for ContextConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            max_context_tokens: DEFAULT_MAX_CONTEXT_TOKENS,
+            reserve_output_tokens: DEFAULT_RESERVE_OUTPUT_TOKENS,
+            compression_threshold: DEFAULT_COMPRESSION_THRESHOLD,
+            keep_recent_turns: DEFAULT_KEEP_RECENT_TURNS,
+            summary_max_tokens: DEFAULT_SUMMARY_MAX_TOKENS,
+        }
+    }
+}
+
 /// One immutable configuration snapshot for a turn.
 ///
 /// The engine takes this snapshot once at the start of a turn. Configuration
@@ -271,6 +391,7 @@ pub struct EngineConfig {
     tools: ToolExecutionConfig,
     acceptance: Option<AcceptanceConfig>,
     result: ResultConfig,
+    context: ContextConfig,
     catalog_limits: CatalogLimits,
     catalog_profile: CatalogProfile,
     delegation: Option<DelegationLimits>,
@@ -294,6 +415,7 @@ impl EngineConfig {
             tools: ToolExecutionConfig::default(),
             acceptance: None,
             result: ResultConfig::default(),
+            context: ContextConfig::default(),
             catalog_limits: CatalogLimits::default(),
             catalog_profile: CatalogProfile::Full,
             delegation: None,
@@ -351,6 +473,16 @@ impl EngineConfig {
     /// Replaces the result-management and artifact settings.
     pub fn with_result(mut self, result: ResultConfig) -> Self {
         self.result = result;
+        self
+    }
+
+    /// Replaces the context-window budget and compression trigger settings.
+    ///
+    /// The engine validates the configuration at assembly time
+    /// ([`EngineBuilder::build`](crate::EngineBuilder::build)) and rejects
+    /// invalid values with [`ContextConfigError`].
+    pub fn with_context(mut self, context: ContextConfig) -> Self {
+        self.context = context;
         self
     }
 
@@ -420,6 +552,11 @@ impl EngineConfig {
     /// Returns the result-management and artifact settings.
     pub fn result(&self) -> &ResultConfig {
         &self.result
+    }
+
+    /// Returns the context-window budget and compression trigger settings.
+    pub fn context(&self) -> &ContextConfig {
+        &self.context
     }
 
     /// Returns the tool-catalog exposure budgets.
@@ -526,5 +663,108 @@ mod tests {
             explicit: false,
         });
         assert!(!legacy.requires_approval_gate());
+    }
+
+    #[test]
+    fn context_observation_is_disabled_by_default() {
+        let config = EngineConfig::new(TracePolicy::Disabled);
+        let context = config.context();
+
+        assert!(!context.enabled);
+        assert_eq!(context.max_context_tokens, 128_000);
+        assert_eq!(context.reserve_output_tokens, 8_000);
+        assert_eq!(context.compression_threshold, 0.8);
+        assert_eq!(context.keep_recent_turns, 4);
+        assert_eq!(context.summary_max_tokens, 2_000);
+    }
+
+    #[test]
+    fn context_configuration_is_snapshotted_by_value() {
+        let context = ContextConfig {
+            enabled: true,
+            max_context_tokens: 32_000,
+            reserve_output_tokens: 4_000,
+            compression_threshold: 0.75,
+            keep_recent_turns: 2,
+            summary_max_tokens: 1_000,
+        };
+        let config = EngineConfig::new(TracePolicy::Disabled).with_context(context.clone());
+
+        assert_eq!(config.context(), &context);
+    }
+
+    #[test]
+    fn context_threshold_accepts_both_boundaries() {
+        for threshold in [0.0, 1.0] {
+            let config = ContextConfig {
+                compression_threshold: threshold,
+                ..ContextConfig::default()
+            };
+            assert_eq!(
+                config.validate(),
+                Ok(()),
+                "threshold {threshold} is inside the inclusive range"
+            );
+        }
+    }
+
+    #[test]
+    fn context_validation_rejects_every_invalid_field() {
+        let cases = [
+            (
+                ContextConfig {
+                    max_context_tokens: 0,
+                    reserve_output_tokens: 0,
+                    ..ContextConfig::default()
+                },
+                "max_context_tokens",
+            ),
+            (
+                ContextConfig {
+                    max_context_tokens: 1_000,
+                    reserve_output_tokens: 1_000,
+                    ..ContextConfig::default()
+                },
+                "reserve_output_tokens",
+            ),
+            (
+                ContextConfig {
+                    compression_threshold: 1.01,
+                    ..ContextConfig::default()
+                },
+                "compression_threshold",
+            ),
+            (
+                ContextConfig {
+                    compression_threshold: f64::NAN,
+                    ..ContextConfig::default()
+                },
+                "compression_threshold",
+            ),
+            (
+                ContextConfig {
+                    keep_recent_turns: 0,
+                    ..ContextConfig::default()
+                },
+                "keep_recent_turns",
+            ),
+            (
+                ContextConfig {
+                    summary_max_tokens: 0,
+                    ..ContextConfig::default()
+                },
+                "summary_max_tokens",
+            ),
+        ];
+
+        for (config, field) in cases {
+            let error = config
+                .validate()
+                .expect_err("invalid context configuration must fail");
+            assert!(
+                error.to_string().contains(field),
+                "expected `{field}` in: {error}"
+            );
+        }
     }
 }

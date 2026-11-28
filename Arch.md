@@ -1237,6 +1237,7 @@ Preset 不会自动启用 memory、skills 或 reliability；这些子系统写�
 可热重载：
 
 - `[budget]`
+- `[context]`
 - `[policy]`
 - `[tools]`（含 `[tools.bash]` 和 `[tools.supervisor]`）
 - `[sensor]`

@@ -23,6 +23,13 @@
 //! turn and lets `read_artifact` results bypass management. The CLI supplies
 //! [`ResultConfig`] and uses the same manager and tool.
 //!
+//! [`ContextConfig`] opts into per-turn context-window observation. The engine
+//! estimates the prompt from UTF-8 byte lengths before each provider call,
+//! reports the estimate and trigger decision through `tracing`, and calibrates
+//! later estimates from provider-reported prompt-token usage. Observation does
+//! not change messages, add provider calls, emit trace events, or compress
+//! context.
+//!
 //! [`Engine::run_turn_request`] and [`Engine::resume_turn`] are the complete
 //! turn entry points: fixed initial message ordering, one memory and one skill
 //! recall per turn, acceptance retries with per-attempt sessions, the outer
@@ -56,6 +63,7 @@
 mod api;
 mod artifacts;
 mod config;
+mod context;
 mod error;
 mod governance;
 mod journal;
@@ -72,8 +80,9 @@ pub use artifacts::{
     ReadArtifactTool, ResultManager, StoredArtifact,
 };
 pub use config::{
-    AcceptanceConfig, ApprovalConfig, ApprovalMode, CatalogLimits, EngineConfig, PolicyConfig,
-    PolicyRule, ResultConfig, RuleAction, ToolExecutionConfig, ToolSelector, TracePolicy,
+    AcceptanceConfig, ApprovalConfig, ApprovalMode, CatalogLimits, ContextConfig,
+    ContextConfigError, EngineConfig, PolicyConfig, PolicyRule, ResultConfig, RuleAction,
+    ToolExecutionConfig, ToolSelector, TracePolicy,
 };
 pub use error::EngineError;
 pub use governance::{GovernanceState, GovernedTool, TokenCountingProvider};

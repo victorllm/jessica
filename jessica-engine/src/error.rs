@@ -2,6 +2,7 @@
 
 use thiserror::Error;
 
+use crate::config::ContextConfigError;
 use crate::policy::PolicyError;
 
 /// Failure while configuring or assembling the governed engine.
@@ -20,6 +21,9 @@ pub enum EngineError {
     /// The builder was not given an engine configuration.
     #[error("engine requires an engine configuration")]
     MissingConfig,
+    /// The context-window budget configuration is invalid.
+    #[error(transparent)]
+    InvalidContextConfig(#[from] ContextConfigError),
     /// The policy can require one-time approval, but no gate was installed.
     #[error("engine policy requires approval but no permission gate was installed")]
     MissingApprovalGate,

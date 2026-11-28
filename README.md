@@ -230,6 +230,31 @@ opening a provider, event store, memory or skills database, or wasm module:
 jessica --config ~/.jessica/harness.toml config
 ```
 
+### Context-window budget
+
+`[context]` is separate from `[budget].max_tokens`: the budget caps the tokens
+charged across a turn, while the context window describes one provider request.
+
+```toml
+[context]
+enabled = false             # observation is opt-in
+max_context_tokens = 128000 # model context window
+reserve_output_tokens = 8000 # room left for the response
+compression_threshold = 0.8 # fraction of the usable window
+keep_recent_turns = 4       # preserved by a future compression pass
+summary_max_tokens = 2000   # cap for a future summary
+```
+
+`reserve_output_tokens` must be smaller than `max_context_tokens`, and
+`compression_threshold` must be finite and between `0.0` and `1.0`; invalid
+values fail configuration loading. With `enabled = true`, the engine estimates
+the prompt from UTF-8 byte lengths before each provider call, compares the
+estimate with the threshold, and calibrates later estimates from the provider's
+reported prompt-token usage. Observation uses `tracing` and adds no provider
+calls, trace events, or message changes. This version does not compress
+context; the trigger is diagnostic only. The section is hot-reloadable and
+applies to the next turn.
+
 ## Tool catalog and exposure
 
 Every turn rebuilds a host-side tool catalog. A tool is exposed to the model
@@ -963,8 +988,9 @@ past `max_sessions` returns `-32602` with
 prompt returns `-32602` with a stable, actionable message.
 
 The `[acp]` section is startup-only. ACP reuses the REPL configuration watcher:
-changes to reloadable sections such as `[budget]`, `[policy]`, `[tools]`,
-`[sensor]`, `[acceptance]`, and `[delegation]` apply to the next prompt, while changes to
+changes to reloadable sections such as `[budget]`, `[context]`, `[policy]`,
+`[tools]`, `[sensor]`, `[acceptance]`, and `[delegation]` apply to the next
+prompt, while changes to
 `profile`, `events`, `memory`, `skills`, `wasm`, `reliability`, or `acp` reject
 the whole reload and keep the startup value. WASM tools are loaded once at
 startup.

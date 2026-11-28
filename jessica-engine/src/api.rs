@@ -28,6 +28,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::artifacts::ResultManager;
 use crate::config::{EngineConfig, TracePolicy};
+use crate::context::ContextBudgetProvider;
 use crate::error::EngineError;
 use crate::governance::{GovernanceState, GovernedTool, TokenCountingProvider};
 use crate::journal::TurnJournal;
@@ -397,11 +398,10 @@ impl Engine {
             GovernanceState::new(events.clone(), cancel.clone()).with_event_sink(sink.clone()),
         );
 
-        let provider: Arc<dyn LlmProvider> = Arc::new(TokenCountingProvider::new(
-            Arc::clone(&self.dependencies.provider),
+        let provider = self.governed_provider(
             Arc::clone(&governance),
             Arc::new(TokenBudgetGuard::new(self.config.budget().max_tokens)),
-        ));
+        );
         let context = ToolContext {
             workspace_root: &workspace_root,
             cancellation: &cancel,
@@ -992,11 +992,7 @@ impl Engine {
         let governance = Arc::new(
             GovernanceState::new(events.clone(), cancel.clone()).with_event_sink(journal.sink()),
         );
-        let provider: Arc<dyn LlmProvider> = Arc::new(TokenCountingProvider::new(
-            Arc::clone(&self.dependencies.provider),
-            Arc::clone(&governance),
-            Arc::clone(&token_guard),
-        ));
+        let provider = self.governed_provider(Arc::clone(&governance), Arc::clone(&token_guard));
 
         let context = ToolContext {
             workspace_root,
@@ -1207,6 +1203,29 @@ impl Engine {
                 SessionId::new(format!("session-{sequence}"))
             }
         }
+    }
+
+    /// Wraps the host provider with the per-turn context observer and token
+    /// accounting, in that order.
+    ///
+    /// The context observer is installed only when [`ContextConfig::enabled`]
+    /// is true; the disabled path returns the base provider unchanged.
+    ///
+    /// [`ContextConfig::enabled`]: crate::ContextConfig::enabled
+    fn governed_provider(
+        &self,
+        governance: Arc<GovernanceState>,
+        token_guard: Arc<TokenBudgetGuard>,
+    ) -> Arc<dyn LlmProvider> {
+        let provider = ContextBudgetProvider::wrap(
+            Arc::clone(&self.dependencies.provider),
+            self.config.context(),
+        );
+        Arc::new(TokenCountingProvider::new(
+            provider,
+            governance,
+            token_guard,
+        ))
     }
 
     /// Wraps one host tool in the complete E1 governance chain.
@@ -2037,6 +2056,7 @@ impl EngineBuilder {
         let provider = self.provider.ok_or(EngineError::MissingProvider)?;
         let tool_provider = self.tool_provider.ok_or(EngineError::MissingToolProvider)?;
         let config = self.config.ok_or(EngineError::MissingConfig)?;
+        config.context().validate()?;
         if config.trace_policy() == TracePolicy::Required
             && self.trace_store.is_none()
             && self.event_journal.is_none()
@@ -2102,8 +2122,9 @@ mod tests {
 
     use super::*;
     use crate::config::{
-        AcceptanceConfig, ApprovalConfig, ApprovalMode, CatalogLimits, PolicyConfig, PolicyRule,
-        ResultConfig, RuleAction, ToolExecutionConfig, ToolSelector, TracePolicy,
+        AcceptanceConfig, ApprovalConfig, ApprovalMode, CatalogLimits, ContextConfig,
+        ContextConfigError, PolicyConfig, PolicyRule, ResultConfig, RuleAction,
+        ToolExecutionConfig, ToolSelector, TracePolicy,
     };
     use crate::ports::{
         IdSource, MemoryPort, SessionStore, SkillPort, SystemPromptSource, ToolContext,
@@ -2261,6 +2282,43 @@ mod tests {
 
         assert_eq!(engine.config().result(), &result_config);
         assert_eq!(engine.config().trace_policy(), TracePolicy::Disabled);
+    }
+
+    #[test]
+    fn an_invalid_context_budget_fails_assembly_before_any_turn_starts() {
+        let configured = config().with_context(ContextConfig {
+            max_context_tokens: 1_000,
+            reserve_output_tokens: 1_000,
+            ..ContextConfig::default()
+        });
+
+        let error = base_builder()
+            .config(configured)
+            .build()
+            .expect_err("a context reservation covering the whole window is invalid");
+
+        assert!(matches!(
+            error,
+            EngineError::InvalidContextConfig(ContextConfigError::ReserveOutputNotBelowMax { .. })
+        ));
+    }
+
+    #[test]
+    fn a_valid_context_budget_is_exposed_on_the_built_engine() {
+        let context = ContextConfig {
+            enabled: true,
+            max_context_tokens: 64_000,
+            reserve_output_tokens: 4_000,
+            compression_threshold: 0.9,
+            keep_recent_turns: 3,
+            summary_max_tokens: 1_500,
+        };
+        let engine = base_builder()
+            .config(config().with_context(context.clone()))
+            .build()
+            .expect("a valid context budget must assemble");
+
+        assert_eq!(engine.config().context(), &context);
     }
 
     static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -3576,6 +3634,53 @@ mod tests {
         assert_eq!(outcome.messages[2].role, Role::Tool);
         assert_eq!(outcome.messages[2].content, "tool-output");
         assert_eq!(inner.calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn context_observation_never_changes_the_model_visible_request() {
+        let temp = TempDir::new("context-transparent");
+        let disabled_provider = Arc::new(RecordingProvider::new(vec![text_events("same answer")]));
+        let enabled_provider = Arc::new(RecordingProvider::new(vec![text_events("same answer")]));
+        let disabled = build_engine(
+            Arc::clone(&disabled_provider) as Arc<dyn LlmProvider>,
+            Arc::new(EmptyTools),
+            run_config(&[], Vec::new(), 100),
+        );
+        let enabled = build_engine(
+            Arc::clone(&enabled_provider) as Arc<dyn LlmProvider>,
+            Arc::new(EmptyTools),
+            run_config(&[], Vec::new(), 100).with_context(ContextConfig {
+                enabled: true,
+                max_context_tokens: 1_000,
+                reserve_output_tokens: 100,
+                compression_threshold: 0.5,
+                ..ContextConfig::default()
+            }),
+        );
+
+        let request = || TurnRequest::new("same input").with_workspace_root(&temp.path);
+        let disabled_outcome = disabled
+            .run_turn(request())
+            .await
+            .expect("disabled observation must complete");
+        let enabled_outcome = enabled
+            .run_turn(request())
+            .await
+            .expect("enabled observation must complete");
+
+        assert_eq!(disabled_provider.call_count(), 1);
+        assert_eq!(
+            enabled_provider.call_count(),
+            1,
+            "observation must not add a provider call"
+        );
+        assert_eq!(
+            disabled_provider.prompts(),
+            enabled_provider.prompts(),
+            "observation must not change the messages sent to the model"
+        );
+        assert_eq!(disabled_outcome.messages, enabled_outcome.messages);
+        assert_eq!(disabled_outcome.last_output, enabled_outcome.last_output);
     }
 
     #[tokio::test]
