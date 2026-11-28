@@ -2948,7 +2948,7 @@ Phase 11 Deferred（不在 E0–E5 内提前实现）：
 
 Phase 12（2026-11-28 规划，目标版本 v0.13.0；进行中）：上下文窗口治理与长任务可验证性
 
-当前状态：2026-11-28 用户确认调整版本主题，v0.13.0 先补上下文窗口/长任务短板，v0.14.0 再做多 Agent 治理与子轨迹可验证。12.1 已完成（2026-11-28）；其余任务尚未开工，以下任务须逐个确认，一次会话只做一个 Task。
+当前状态：2026-11-28 用户确认调整版本主题，v0.13.0 先补上下文窗口/长任务短板，v0.14.0 再做多 Agent 治理与子轨迹可验证。12.1 已完成（2026-11-28），12.2 已完成（2026-11-29）；其余任务尚未开工，以下任务须逐个确认，一次会话只做一个 Task。
 
 背景：v0.12.0 已把受治理 turn 收归 `jessica-engine`，但长任务仍只有工具结果 artifact 溢出，没有对话级上下文预算与压缩。历史消息、memory/skill 注入与多轮工具结果持续增长，最终会超过模型窗口；若直接摘要/裁剪而不记录证据，又会破坏 trace verify/replay 与“只信可验证轨迹”的信条。
 
@@ -2973,7 +2973,7 @@ Phase 12 任务序列（依赖顺序；每项仍须单独确认后实施）：
 | Task | 内容 | 改 core | 新依赖 | 依赖 | 状态 |
 | --- | --- | --- | --- | --- | --- |
 | **12.1** | 上下文预算、`[context]` 配置与观测 | 否 | 无 | v0.12.0 | ☑ |
-| **12.2** | 压缩策略与消息选择（默认关闭） | 否 | 无 | 12.1 | ☐ |
+| **12.2** | 压缩策略与消息选择（默认关闭） | 否 | 无 | 12.1 | ☑ |
 | **12.3** | 压缩轨迹证据与 replay（需 core 审批） | **是** | 无 | 12.2 | ☐ |
 | **12.4** | 缓存友好前缀与 provider 缓存（可选） | 否 | 无 | 12.1 | ☐ |
 | **12.5** | 长会话 E2E、resume 与文档 | 否 | 无 | 12.3/12.4 | ☐ |
@@ -3004,7 +3004,7 @@ Task 12.1（2026-11-28 完成）：上下文预算、配置与观测
 - 验收：`cargo fmt --check` 通过；`cargo clippy --workspace --all-targets -- -D warnings` 通过；`cargo test --workspace` 全部通过（engine lib 155 项、CLI bin 309 项）；`cargo tree -p jessica-engine --edges normal` 仅含 core/runtime/harness/memory；`cargo run -p jessica-engine --example governed_turn` 完成并输出 12 个 durable events；额外 `RUSTDOCFLAGS="-D warnings" cargo doc -p jessica-engine --no-deps` 通过。
 - 偏离/说明：1) 计划原本优先“内部类型与现有配置承载”，但 CLI 需要把每轮配置快照传入 engine，且预算必须由 engine 在 provider 边界执行，故采用已获用户批准的 additive engine 公共 API；2) 新增 `ContextConfigError` 作为结构化校验错误，而非仅返回字符串；3) 未新增 `tracing-subscriber`（禁止新增依赖），日志内容通过纯函数状态与 provider 透明性行为测试覆盖，而非捕获日志文本；4) 按 PLAN 字段范围提前校验 `keep_recent_turns` 与 `summary_max_tokens`，虽在 12.1 尚未使用，避免 12.2 才暴露配置错误。
 
-Task 12.2（2026-11-28 规划，未开始）：压缩策略与消息选择
+Task 12.2（2026-11-28 规划，2026-11-29 完成）：压缩策略与消息选择
 
 范围与约束：
 
@@ -3018,6 +3018,19 @@ Task 12.2（2026-11-28 规划，未开始）：压缩策略与消息选择
 - 不修改 `jessica-core`；engine 公开 API 变更需单独确认。
 
 完成标准：tool 对完整性、前缀与最近 turn 保留、阈值边界、fail-open、摘要调用无 tools、无递归压缩、disabled 零调用测试；fmt/clippy/test 全绿。
+
+完成记录（2026-11-29，实际耗时约 70 分钟，估算；未精确计时）：
+
+- 实现：在 engine 内部 `context` 模块加入压缩 decorator，不修改 `jessica-core`，不新增第三方 crate，不新增公开 API。`ContextConfig.enabled = true` 现在表示“观测 + 压缩”，默认仍为 `false`；压缩在 12.3 记录证据前保持实验性，CLI/README/`examples/harness.toml` 明确说明不可 replay。
+- 选择：以首个 user message 之前的消息为固定前缀（system、memory/skill 注入）；以 user message 划分 turn，最后一个 user turn 为当前 turn，另保留最近 `keep_recent_turns` 个已完成 turn；只替换最老的连续已完成 turn。选择范围只依赖消息与配置，确定性可测。替换前用 assistant tool-call id 集合与 tool result id 集合相等来验证 tool 对完整，异常时 fail-open。
+- 摘要：使用同一底层 provider（经 token 计数的内层 provider），固定 system 提示词、无 tools、30 秒内部超时；`summary_max_tokens` 因冻结的 `LlmProvider::stream_chat` 没有生成上限参数，按 3 bytes/token 在收集后按 UTF-8 边界截断。摘要请求走 token 计数，因此摘要用量计入 `[budget].max_tokens`；摘要调用不经过 context decorator，结构上不可能递归压缩。
+- 替换：用一条 `Role::System`、以 `[jessica:compressed-context]` 开头并明确声明“系统提供的早期 turn 摘要、非原始用户输入”的消息替换被选范围；只构造当前 provider 调用的消息视图，`AgentLoop` transcript 与 legacy 事件流保持原样。摘要成功但压缩后估算没有下降时也放弃压缩。
+- fail-open：provider 请求错误、流错误、超时、空摘要、缺少 `Done`、tool 对不完整、无可压缩 turn、摘要未减小估算均保留原上下文；除“无可压缩 turn”用 debug 外均 `tracing::warn!`。
+- 缓存：同一 turn 内按“被替换范围 + 被替换消息的 SHA-256 digest”缓存摘要，后续 provider 调用复用；范围变化才重新摘要；resume 重建原始消息后使用新的 per-turn 缓存，不承诺复用旧摘要。
+- 装配：把 context manager 调整到 `TokenCountingProvider` 外层（12.1 为内层），使摘要调用经过 token 计数、主调用先压缩后计数，同时让摘要的 inner provider 不含 context manager。delegation 复用同一 provider，子 Agent 调用同为被治理的压缩视图。
+- 测试：engine lib 167 项通过（新增 12 项），覆盖选择确定性、前缀保留、最近 turn/当前输入保留、tool 对完整性（含不完整 fail-open）、阈值 39/40 边界、摘要请求无 tools、恰好两次调用证明无递归、五类摘要失败 fail-open、UTF-8 截断、同范围摘要缓存、disabled 零摘要调用，以及 API 级端到端压缩只影响模型视图、不改 outcome。CLI/workspace 回归全绿。
+- 验收：`cargo fmt --check` 通过；`cargo clippy --workspace --all-targets -- -D warnings` 通过；`cargo test --workspace` 全部通过（engine lib 167 项、CLI bin 309 项、其余 crate 与 E2E 全绿）；`cargo tree -p jessica-engine --edges normal` 仅含 core/runtime/harness/memory；`cargo run -p jessica-engine --example governed_turn` 完成并输出 12 个 durable events；`RUSTDOCFLAGS="-D warnings" cargo doc -p jessica-engine --no-deps` 通过。
+- 偏离/说明：1) 沿用已冻结的 `ContextConfig`，把 `enabled` 的语义从“仅观测”扩展为“观测 + 压缩”，未新增公开项；默认值仍为 `false`，若用户认为这属于需单独批准的语义变更，12.3 前可回退为内部开关；2) provider 包装顺序由 12.1 的 context 内层改为 context 外层，以便摘要 usage 进入预算且结构上禁止递归；3) `summary_max_tokens` 只能在收集后截断，无法限制 provider 实际生成量，已在公开字段文档中说明；4) 摘要超时为内部 30 秒常量，未新增公开配置字段；5) 增加 per-turn 摘要缓存以避免同一 turn 内每轮重复摘要，缓存不跨 turn/resume 复用。
 
 Task 12.3（2026-11-28 规划，未开始；需 core 审批）：压缩轨迹证据与 replay
 
@@ -3195,7 +3208,7 @@ Task 9.1 ☑ 耗时未精确计时（含方案确认、实现、测试与全量�
 
 Deferred（待办，由用户决定是否单开 Task）
 
-· Phase 12（2026-11-28 规划，目标 v0.13.0；进行中）：上下文窗口治理与长任务可验证性。用户已确认版本主题对调：v0.13.0 先补上下文窗口/长任务短板，v0.14.0 再做多 Agent 治理与子轨迹可验证。12.1 已完成（2026-11-28）：`[context]` 配置、每轮预算快照、保守估算、usage 校正与 `tracing` 观测，默认 disabled 且不压缩、不改 trace。计划其余包含 12.2 压缩策略、12.3 压缩 trace 证据与 replay（需 core 审批）、12.4 缓存友好前缀（可选）、12.5 长会话 E2E/resume、12.6 发布 v0.13.0；12.7 的 9.3b/9.7b 依赖审批，不阻塞本版。12.3 未获批准前不得默认开启或发布压缩。详见 Phase 12 章；各 Task 仍须逐个确认后实施。
+· Phase 12（2026-11-28 规划，目标 v0.13.0；进行中）：上下文窗口治理与长任务可验证性。用户已确认版本主题对调：v0.13.0 先补上下文窗口/长任务短板，v0.14.0 再做多 Agent 治理与子轨迹可验证。12.1 已完成（2026-11-28）：`[context]` 配置、每轮预算快照、保守估算、usage 校正与 `tracing` 观测。12.2 已完成（2026-11-29）：最老连续已完成 turn 的摘要式压缩、tool 对完整性、前缀/最近 turn 保留、fail-open、无递归摘要与 disabled 零调用；默认仍 disabled，且因尚未记录 trace 证据而不可 replay。计划其余包含 12.3 压缩 trace 证据与 replay（需 core 审批）、12.4 缓存友好前缀（可选）、12.5 长会话 E2E/resume、12.6 发布 v0.13.0；12.7 的 9.3b/9.7b 依赖审批，不阻塞本版。12.3 未获批准前不得默认开启或发布压缩。详见 Phase 12 章；各 Task 仍须逐个确认后实施。
 
 · Phase 11（E0、E1a–E1g、E2、E3a–E3b、E4 与 E5 已完成）：`jessica-engine` 受治理运行时抽取。2026-11-28 用户确认方向并要求作为候选写入 `PLAN.md`，随后完成 E0 行为基线；E1 获授权后按计划拆分，E1a 已交付 crate/API/端口/配置骨架，E1b 已交付 engine 侧 `PolicyV2`/`ArtifactStore`/`ResultManager`/`GovernanceState`/`GovernedTool` 与最小 `run_turn` 垂直切片，E1c 已交付 `EventSink` 兼容面、`ToolPolicy`/`ToolResultManager` 端口与 CLI 治理适配层，E1d 已交付 descriptor 元数据迁移、CLI/engine patch 解析等价性测试与 engine artifact retention/GC；E2 已交付 journal/pump/EventRecorder 迁入、`TraceStore` 与 `TracePolicy::Required`；E3 按 E3a/E3b 拆分，E3a 交付 engine 侧 `run_turn_request`/`resume_turn`、acceptance、memory/skills 后处理与固定初始消息顺序，E3b 交付 delegation、CLI 委托与 config 拆分；E4 交付 CLI/ACP 单一装配，删除 `events`/`pump`/`replay` 垫片并把离线 replay 迁入 engine；E5 冻结 engine 公共 API，新增 3 个 `compile_fail` doctest、公开示例与 `cargo tree` 依赖检查。E1e 已完成（2026-11-28）：`policy simulate` 改用 engine `PolicyV2` 并删除 CLI 重复实现；E1f 已完成（2026-11-28）：catalog profile 表与过滤归 engine（workspace 0.12.0）；E1g 已完成（2026-11-28）：artifact sidecar v1、`ResultManager`/`ReadArtifactTool` 归 engine，CLI `artifacts.rs` 已删除。CLI 已依赖 engine 并通过 ports 复用 engine 的治理顺序；仅保留 catalog 候选装配/hidden reason 的宿主实现，E1 已完成。E5 已于 2026-11-28 完成；冻结后 engine API 变更需单开 Task。详见 Phase 11 章；engine 现为 CLI/ACP 唯一受治理 turn 路径。
 · Phase 10 Web Search（2026-11-22 用户决定暂缓）：当前没有 Brave Search API key，10.1a/10.1b 均未开始。暂缓期间不得向 `jessica-tools` 增加 `reqwest`/`tracing` 引用，不得新增 `web_search` 工具、配置、审批项、测试或文档承诺。恢复条件：用户提供可用 Brave API key，或明确选择 SearXNG endpoint/自托管方案，并重新确认后端顺序、审批与父 Agent 隔离边界；恢复后仍按 Phase 10 的两个 Task 拆分验收。

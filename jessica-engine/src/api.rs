@@ -1205,11 +1205,15 @@ impl Engine {
         }
     }
 
-    /// Wraps the host provider with the per-turn context observer and token
-    /// accounting, in that order.
+    /// Wraps the host provider with token accounting and per-turn context
+    /// management, in that order.
     ///
-    /// The context observer is installed only when [`ContextConfig::enabled`]
-    /// is true; the disabled path returns the base provider unchanged.
+    /// The context manager is installed only when [`ContextConfig::enabled`]
+    /// is true; the disabled path returns the token-counted base provider
+    /// unchanged. Because the manager wraps the token-counting provider, both
+    /// the main request and any compression summary are charged against the
+    /// turn budget. A summary call uses the manager's inner provider, which has
+    /// no context manager of its own, so it cannot recursively compress.
     ///
     /// [`ContextConfig::enabled`]: crate::ContextConfig::enabled
     fn governed_provider(
@@ -1217,15 +1221,12 @@ impl Engine {
         governance: Arc<GovernanceState>,
         token_guard: Arc<TokenBudgetGuard>,
     ) -> Arc<dyn LlmProvider> {
-        let provider = ContextBudgetProvider::wrap(
+        let provider: Arc<dyn LlmProvider> = Arc::new(TokenCountingProvider::new(
             Arc::clone(&self.dependencies.provider),
-            self.config.context(),
-        );
-        Arc::new(TokenCountingProvider::new(
-            provider,
             governance,
             token_guard,
-        ))
+        ));
+        ContextBudgetProvider::wrap(provider, self.config.context())
     }
 
     /// Wraps one host tool in the complete E1 governance chain.
@@ -2126,6 +2127,7 @@ mod tests {
         ContextConfigError, PolicyConfig, PolicyRule, ResultConfig, RuleAction,
         ToolExecutionConfig, ToolSelector, TracePolicy,
     };
+    use crate::context::COMPRESSED_CONTEXT_MARKER;
     use crate::ports::{
         IdSource, MemoryPort, SessionStore, SkillPort, SystemPromptSource, ToolContext,
         ToolPermissionDecision, TraceStore, TurnObserver, TurnTrace,
@@ -3637,7 +3639,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn context_observation_never_changes_the_model_visible_request() {
+    async fn enabled_context_below_the_threshold_is_transparent() {
         let temp = TempDir::new("context-transparent");
         let disabled_provider = Arc::new(RecordingProvider::new(vec![text_events("same answer")]));
         let enabled_provider = Arc::new(RecordingProvider::new(vec![text_events("same answer")]));
@@ -3662,25 +3664,110 @@ mod tests {
         let disabled_outcome = disabled
             .run_turn(request())
             .await
-            .expect("disabled observation must complete");
+            .expect("disabled context management must complete");
         let enabled_outcome = enabled
             .run_turn(request())
             .await
-            .expect("enabled observation must complete");
+            .expect("enabled context management must complete");
 
         assert_eq!(disabled_provider.call_count(), 1);
         assert_eq!(
             enabled_provider.call_count(),
             1,
-            "observation must not add a provider call"
+            "a request below the threshold must not add a provider call"
         );
         assert_eq!(
             disabled_provider.prompts(),
             enabled_provider.prompts(),
-            "observation must not change the messages sent to the model"
+            "a request below the threshold must not change the messages sent to the model"
         );
         assert_eq!(disabled_outcome.messages, enabled_outcome.messages);
         assert_eq!(disabled_outcome.last_output, enabled_outcome.last_output);
+    }
+
+    #[tokio::test]
+    async fn enabled_context_compresses_old_history_for_the_provider_only() {
+        let temp = TempDir::new("context-compression");
+        let provider = Arc::new(RecordingProvider::new(vec![
+            text_events("condensed older turns"),
+            text_events("final answer"),
+        ]));
+        let engine = build_engine(
+            Arc::clone(&provider) as Arc<dyn LlmProvider>,
+            Arc::new(EmptyTools),
+            run_config(&[], Vec::new(), 1_000).with_context(ContextConfig {
+                enabled: true,
+                max_context_tokens: 80,
+                reserve_output_tokens: 8,
+                compression_threshold: 0.5,
+                keep_recent_turns: 1,
+                summary_max_tokens: 50,
+            }),
+        );
+
+        let old_user = format!("old user 0 {}", "a".repeat(160));
+        let old_answer = format!("old answer 0 {}", "b".repeat(160));
+        let recent_user = format!("old user 1 {}", "c".repeat(160));
+        let recent_answer = format!("old answer 1 {}", "d".repeat(160));
+        let request = TurnRequest::new("current input")
+            .with_workspace_root(&temp.path)
+            .with_history(vec![
+                Message::user(old_user.clone()),
+                Message::assistant(old_answer),
+                Message::user(recent_user.clone()),
+                Message::assistant(recent_answer.clone()),
+            ]);
+
+        let outcome = engine
+            .run_turn_request(request)
+            .await
+            .expect("compressed turn must complete");
+
+        let prompts = provider.prompts();
+        assert_eq!(
+            prompts.len(),
+            2,
+            "one summary request and one model request"
+        );
+        assert_eq!(
+            prompts[0].len(),
+            2,
+            "the summary request carries an instruction and a transcript"
+        );
+        assert_eq!(prompts[0][0].role, Role::System);
+
+        let sent = &prompts[1];
+        assert_eq!(sent[0].role, Role::System);
+        assert!(
+            sent.iter()
+                .any(|message| message.content.starts_with(COMPRESSED_CONTEXT_MARKER)),
+            "the model-visible view must contain the marked summary"
+        );
+        assert!(
+            !sent.iter().any(|message| message.content == old_user),
+            "the oldest completed turn must not reach the model"
+        );
+        assert!(
+            sent.iter().any(|message| message.content == recent_user),
+            "the most recent completed turn must be preserved"
+        );
+        assert!(
+            sent.iter().any(|message| message.content == recent_answer),
+            "the most recent completed turn must be preserved"
+        );
+        assert_eq!(
+            sent.last().map(|message| message.content.as_str()),
+            Some("current input")
+        );
+
+        assert!(
+            outcome
+                .messages
+                .iter()
+                .any(|message| message.content == old_user),
+            "compression must not rewrite the runtime transcript"
+        );
+        assert_eq!(outcome.last_output, "final answer");
     }
 
     #[tokio::test]

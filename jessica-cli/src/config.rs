@@ -53,15 +53,15 @@ const DEFAULT_ARTIFACT_MAX_BYTES: u64 = 256 * 1024 * 1024;
 
 /// Default token budget for a session (prompt plus completion tokens).
 const DEFAULT_MAX_TOKENS: u64 = 1_000_000;
-/// Default context-window budget once context observation is enabled.
+/// Default context-window budget once context management is enabled.
 const DEFAULT_MAX_CONTEXT_TOKENS: u64 = 128_000;
 /// Default number of context tokens reserved for the model's response.
 const DEFAULT_RESERVE_OUTPUT_TOKENS: u64 = 8_000;
-/// Default fraction of the usable context window that triggers observation.
+/// Default fraction of the usable context window that triggers compression.
 const DEFAULT_COMPRESSION_THRESHOLD: f64 = 0.8;
-/// Default number of most recent turns a future compression pass preserves.
+/// Default number of most recent completed turns compression preserves.
 const DEFAULT_KEEP_RECENT_TURNS: u32 = 4;
-/// Default token cap for a future compression summary.
+/// Default token cap for a compression summary.
 const DEFAULT_SUMMARY_MAX_TOKENS: u64 = 2_000;
 /// Default per-tool wall-clock timeout.
 const DEFAULT_TOOL_TIMEOUT_MS: u64 = 10_000;
@@ -933,7 +933,7 @@ pub struct HarnessConfig {
     pub profile: ProfileConfig,
     /// Session budgets enforced by the runtime and harness guards.
     pub budget: BudgetConfig,
-    /// Context-window budget and compression trigger observation.
+    /// Context-window budget and compression settings.
     pub context: ContextConfig,
     /// Tool allowlist and parameter-level policy rules.
     pub policy: PolicyConfig,
@@ -1266,29 +1266,32 @@ impl BudgetConfig {
     }
 }
 
-/// Context-window budget and compression trigger settings.
+/// Context-window budget and compression settings.
 ///
 /// The context window is separate from `[budget].max_tokens`, which caps the
 /// total tokens charged across a turn. Disabled by default. Enabling it makes
-/// the engine observe the estimated prompt size before each provider call and
-/// log whether the configured trigger would be crossed; it does not compress
-/// messages or change the turn's trace.
+/// the engine estimate the prompt before each provider call and, when the
+/// configured trigger is reached, replace the oldest completed turns with one
+/// system-provided summary for that request. The summary is not recorded in
+/// the turn trace in this build, so compression is experimental and cannot be
+/// replayed until trace evidence is added.
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ContextConfig {
-    /// Whether per-turn context-budget observation is enabled.
+    /// Whether per-turn context-budget observation and compression are enabled.
     pub enabled: bool,
     /// Maximum tokens the model's context window can hold.
     pub max_context_tokens: u64,
     /// Tokens reserved for the model's response.
     pub reserve_output_tokens: u64,
-    /// Fraction of the usable window at which compression would be triggered.
+    /// Fraction of the usable window at which compression is triggered.
     ///
     /// Must be finite and between `0.0` and `1.0` inclusive.
     pub compression_threshold: f64,
-    /// Number of most recent turns a future compression pass preserves.
+    /// Number of most recent completed turns compression preserves before the
+    /// current turn.
     pub keep_recent_turns: u32,
-    /// Maximum tokens a future compression summary may produce.
+    /// Maximum tokens a compression summary may produce.
     pub summary_max_tokens: u64,
 }
 

@@ -237,22 +237,34 @@ charged across a turn, while the context window describes one provider request.
 
 ```toml
 [context]
-enabled = false             # observation is opt-in
+enabled = false             # context management is opt-in
 max_context_tokens = 128000 # model context window
 reserve_output_tokens = 8000 # room left for the response
 compression_threshold = 0.8 # fraction of the usable window
-keep_recent_turns = 4       # preserved by a future compression pass
-summary_max_tokens = 2000   # cap for a future summary
+keep_recent_turns = 4       # completed turns compression preserves
+summary_max_tokens = 2000   # cap for one compression summary
 ```
 
 `reserve_output_tokens` must be smaller than `max_context_tokens`, and
 `compression_threshold` must be finite and between `0.0` and `1.0`; invalid
 values fail configuration loading. With `enabled = true`, the engine estimates
-the prompt from UTF-8 byte lengths before each provider call, compares the
-estimate with the threshold, and calibrates later estimates from the provider's
-reported prompt-token usage. Observation uses `tracing` and adds no provider
-calls, trace events, or message changes. This version does not compress
-context; the trigger is diagnostic only. The section is hot-reloadable and
+the prompt from UTF-8 byte lengths before each provider call and calibrates
+later estimates from the provider's reported prompt-token usage. When the
+calibrated estimate reaches the trigger, the oldest completed turns are
+replaced for that request by one marked, system-provided summary. The system
+prompt, memory and skill injections, the most recent `keep_recent_turns`
+completed turns, the current input, and complete assistant tool-call/tool-result
+pairs are preserved. The summary request uses the same provider with no tools
+and a fixed prompt; both it and the main request are charged against
+`[budget].max_tokens`.
+
+Compression is fail-open: a provider error, timeout, empty summary, incomplete
+tool pair, or summary that does not reduce the estimate leaves the original
+context in place. It affects only the messages of the current provider call —
+the runtime transcript and trace keep the original history. This build does not
+record the summary in the turn trace, so replay cannot reproduce a compressed
+request; compression is therefore disabled by default and should be treated as
+experimental until trace evidence lands. The section is hot-reloadable and
 applies to the next turn.
 
 ## Tool catalog and exposure

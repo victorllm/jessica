@@ -33,15 +33,15 @@ const DEFAULT_MAX_STUCK_ROUNDS: u32 = 3;
 const DEFAULT_MAX_EXPOSED_TOOLS: usize = 64;
 /// Default maximum total canonical schema bytes exposed in one turn.
 const DEFAULT_MAX_TOOL_SCHEMA_BYTES: usize = 128 * 1024;
-/// Default context-window budget used once context observation is enabled.
+/// Default context-window budget used once context management is enabled.
 const DEFAULT_MAX_CONTEXT_TOKENS: u64 = 128_000;
 /// Default number of context tokens reserved for the model's response.
 const DEFAULT_RESERVE_OUTPUT_TOKENS: u64 = 8_000;
-/// Default fraction of the usable context window that triggers observation.
+/// Default fraction of the usable context window that triggers compression.
 const DEFAULT_COMPRESSION_THRESHOLD: f64 = 0.8;
-/// Default number of most recent turns a future compression pass preserves.
+/// Default number of most recent completed turns compression preserves.
 const DEFAULT_KEEP_RECENT_TURNS: u32 = 4;
-/// Default token cap for a future compression summary.
+/// Default token cap for a compression summary.
 const DEFAULT_SUMMARY_MAX_TOKENS: u64 = 2_000;
 
 /// Durability policy for the turn trace.
@@ -297,40 +297,66 @@ pub enum ContextConfigError {
         /// Rejected threshold.
         compression_threshold: f64,
     },
-    /// A future compression pass must preserve at least one recent turn.
+    /// A compression pass must preserve at least one recent turn.
     #[error("context.keep_recent_turns must be at least 1")]
     ZeroKeepRecentTurns,
-    /// A future summary must allow at least one token.
+    /// A compression summary must allow at least one token.
     #[error("context.summary_max_tokens must be at least 1")]
     ZeroSummaryMaxTokens,
 }
 
-/// Context-window budget and compression trigger settings.
+/// Context-window budget and compression settings.
 ///
 /// The budget is separate from [`Budget::max_tokens`], which caps the total
 /// tokens charged across a turn. `max_context_tokens` models one provider
 /// request's window, and `reserve_output_tokens` is subtracted from it so the
 /// model has room to answer.
 ///
-/// Task 12.1 only observes the estimated prompt size and whether the configured
-/// threshold would be crossed. Enabling this configuration does not call the
-/// provider an extra time, emit trace events, or change the messages sent to
-/// the model.
+/// When enabled, the engine estimates the prompt before every provider call.
+/// If the calibrated estimate reaches `ceil((max_context_tokens -
+/// reserve_output_tokens) * compression_threshold)`, the oldest completed turns
+/// are replaced for that request by one system-provided summary. The summary
+/// request uses the same provider without tools, and both the summary and the
+/// main request are charged against [`Budget::max_tokens`].
+///
+/// Compression is disabled by default and experimental in this build: the
+/// summary is not recorded in the turn trace, so replay cannot reproduce a
+/// compressed request until trace evidence is added. Only the current provider
+/// call sees the compressed view; the runtime transcript and legacy event
+/// stream keep the original messages.
+///
+/// ```
+/// use jessica_engine::ContextConfig;
+///
+/// let context = ContextConfig {
+///     enabled: true,
+///     max_context_tokens: 64_000,
+///     reserve_output_tokens: 4_000,
+///     compression_threshold: 0.75,
+///     keep_recent_turns: 2,
+///     summary_max_tokens: 1_000,
+/// };
+/// assert!(context.validate().is_ok());
+/// ```
 #[derive(Debug, Clone, PartialEq)]
 pub struct ContextConfig {
-    /// Whether per-turn context-budget observation is enabled.
+    /// Whether per-turn context-budget observation and compression are enabled.
     pub enabled: bool,
     /// Maximum tokens the model's context window can hold.
     pub max_context_tokens: u64,
     /// Tokens reserved for the model's response.
     pub reserve_output_tokens: u64,
-    /// Fraction of the usable window at which compression would be triggered.
+    /// Fraction of the usable window at which compression is triggered.
     ///
     /// Must be finite and between `0.0` and `1.0` inclusive.
     pub compression_threshold: f64,
-    /// Number of most recent turns a future compression pass preserves.
+    /// Number of most recent completed turns compression preserves before the
+    /// current turn.
     pub keep_recent_turns: u32,
-    /// Maximum tokens a future compression summary may produce.
+    /// Maximum tokens a compression summary may produce.
+    ///
+    /// The provider contract has no generation-limit parameter, so the engine
+    /// truncates a longer summary at a conservative bytes-per-token ratio.
     pub summary_max_tokens: u64,
 }
 
@@ -476,7 +502,7 @@ impl EngineConfig {
         self
     }
 
-    /// Replaces the context-window budget and compression trigger settings.
+    /// Replaces the context-window budget and compression settings.
     ///
     /// The engine validates the configuration at assembly time
     /// ([`EngineBuilder::build`](crate::EngineBuilder::build)) and rejects
@@ -554,7 +580,7 @@ impl EngineConfig {
         &self.result
     }
 
-    /// Returns the context-window budget and compression trigger settings.
+    /// Returns the context-window budget and compression settings.
     pub fn context(&self) -> &ContextConfig {
         &self.context
     }
@@ -666,7 +692,7 @@ mod tests {
     }
 
     #[test]
-    fn context_observation_is_disabled_by_default() {
+    fn context_management_is_disabled_by_default() {
         let config = EngineConfig::new(TracePolicy::Disabled);
         let context = config.context();
 

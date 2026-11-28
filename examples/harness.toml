@@ -24,10 +24,12 @@ max_stuck_rounds = 3
 # Maximum size of one tool result.
 max_result_bytes = 65_536
 
-# Context-window budgeting is separate from the session token budget above.
+# Context-window management is separate from the session token budget above.
 # It is disabled by default. When enabled, the engine estimates the prompt
-# before each provider call, logs the estimate, and calibrates it from reported
-# prompt-token usage. This version only observes; it never compresses messages.
+# before each provider call, calibrates it from reported prompt-token usage,
+# and replaces the oldest completed turns with one system-provided summary
+# when the trigger is reached. The summary is not recorded in the turn trace
+# yet, so compression cannot be replayed and should be treated as experimental.
 [context]
 enabled = false
 max_context_tokens = 128_000
