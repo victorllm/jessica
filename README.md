@@ -289,6 +289,32 @@ supported, so Jessica sends no client-side marker there and never claims a
 cache hit. Cached-token counters reported by either provider are written to the
 `tracing` log and are not added to the provider-neutral `TokenUsage`.
 
+#### Long sessions and limits
+
+A long session keeps its original transcript in the event store. Compression
+only changes the messages of one provider call; it never rewrites the runtime
+transcript, the legacy event stream, or the ACP history. `session/load` and
+`--resume` therefore rebuild the uncompressed committed conversation, and the
+next turn compresses that view again. Within one turn, a summary for the same
+replaced range and digest is computed once and reused by later provider calls,
+such as tool rounds.
+
+Limits worth planning for:
+
+- compression requires `enabled = true` and a trace sink on the turn;
+- each summary is an additional provider request that counts against
+  `[budget].max_tokens`, is bounded by `summary_max_tokens`, and is truncated
+  rather than streamed into the transcript;
+- token counts are upper-biased estimates from UTF-8 byte lengths and
+  per-message/tool-schema overhead, calibrated from reported prompt usage, not
+  a model tokenizer;
+- `[acp] max_history_messages` and `max_history_bytes` trim committed history
+  before the engine runs, so compression cannot recover turns the ACP adapter
+  has already dropped;
+- every compressed provider call stores its full summary text in trace
+  evidence, so event stores and exported bundles grow with each compression and
+  must be treated as conversation data.
+
 ## Tool catalog and exposure
 
 Every turn rebuilds a host-side tool catalog. A tool is exposed to the model

@@ -450,6 +450,158 @@ impl Drop for MockProvider {
     }
 }
 
+/// Fragment that identifies the engine's background summary request.
+const SUMMARY_REQUEST_MARKER: &str = "You compress conversation history";
+/// Marker that identifies a compressed-context summary message.
+const COMPRESSED_CONTEXT_MARKER: &str = "[jessica:compressed-context]";
+
+/// Mock provider that answers compression summaries separately from model calls.
+///
+/// A model call whose last user message is `read the big file` receives one
+/// `read_file` tool call and then a final answer; every other model call echoes
+/// its last user message. Summary calls receive a short summary, except the
+/// one selected by `fail_summary_at`, which receives HTTP 500 to exercise the
+/// fail-open path.
+struct CompressionProvider {
+    /// Bound server address.
+    address: SocketAddr,
+    /// Request bodies observed in order.
+    requests: Arc<Mutex<Vec<String>>>,
+    /// Signals the server thread to stop.
+    stop: Arc<AtomicBool>,
+    /// Server thread handle.
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl CompressionProvider {
+    /// Starts a server that fails the given one-based summary request.
+    fn start(fail_summary_at: usize) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("mock provider must bind");
+        listener
+            .set_nonblocking(true)
+            .expect("mock provider must become non-blocking");
+        let address = listener.local_addr().expect("mock provider address");
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let recorded = Arc::clone(&requests);
+        let flag = Arc::clone(&stop);
+        let handle = thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(120);
+            let mut summaries = 0_usize;
+            while !flag.load(Ordering::Relaxed) {
+                assert!(
+                    Instant::now() < deadline,
+                    "compression mock provider timed out"
+                );
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        stream
+                            .set_nonblocking(false)
+                            .expect("accepted stream must become blocking");
+                        stream
+                            .set_read_timeout(Some(Duration::from_secs(5)))
+                            .expect("accepted stream must have a read timeout");
+                        let Some(body) = read_http_request(&mut stream) else {
+                            continue;
+                        };
+                        recorded
+                            .lock()
+                            .expect("request log must not be poisoned")
+                            .push(body.clone());
+                        let response = if body.contains(SUMMARY_REQUEST_MARKER) {
+                            summaries += 1;
+                            if summaries == fail_summary_at {
+                                internal_server_error()
+                            } else {
+                                text_response(&format!("condensed summary {summaries}"))
+                            }
+                        } else {
+                            model_response(&body)
+                        };
+                        stream
+                            .write_all(response.as_bytes())
+                            .expect("mock response must be written");
+                        stream.flush().expect("mock response must be flushed");
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(error) => panic!("mock provider accept failed: {error}"),
+                }
+            }
+        });
+        Self {
+            address,
+            requests,
+            stop,
+            handle: Some(handle),
+        }
+    }
+
+    /// Returns the provider base URL for `OPENAI_BASE_URL`.
+    fn url(&self) -> String {
+        format!("http://{}/v1", self.address)
+    }
+
+    /// Stops the server thread and returns the observed request bodies.
+    fn finish(mut self) -> Vec<String> {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(handle) = self.handle.take() {
+            handle.join().expect("mock provider thread must finish");
+        }
+        self.requests
+            .lock()
+            .expect("request log must not be poisoned")
+            .clone()
+    }
+}
+
+impl Drop for CompressionProvider {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+/// Builds the model-side response for one request body.
+fn model_response(body: &str) -> String {
+    let request: Value = serde_json::from_str(body).expect("provider request must be JSON");
+    let messages = request["messages"]
+        .as_array()
+        .expect("provider request must carry messages");
+    let last_user = messages
+        .iter()
+        .rev()
+        .find(|message| message["role"] == "user")
+        .and_then(|message| message["content"].as_str())
+        .unwrap_or_default();
+    let has_tool_result = messages.iter().any(|message| {
+        message["role"] == "tool" && message["tool_call_id"].as_str() == Some("call_big")
+    });
+
+    if last_user == "read the big file" {
+        if has_tool_result {
+            text_response("big file answer")
+        } else {
+            tool_calls_response(&[("call_big", "read_file", json!({"path": "BIG.txt"}))])
+        }
+    } else {
+        text_response(&format!("answer: {last_user}"))
+    }
+}
+
+/// Extracts the 64-hex digest from an artifact envelope.
+fn artifact_hex(content: &str) -> Option<&str> {
+    let marker = "digest: sha256:";
+    let start = content.find(marker)? + marker.len();
+    let hex = content.get(start..start + 64)?;
+    hex.chars()
+        .all(|character| character.is_ascii_hexdigit())
+        .then_some(hex)
+}
+
 /// Reads one HTTP request and returns its body.
 fn read_http_request(stream: &mut TcpStream) -> Option<String> {
     let mut data = Vec::new();
@@ -1581,6 +1733,357 @@ async fn acp_session_load_after_restart_replays_history_and_continues_context() 
             .any(|message| message["role"] == "assistant"
                 && message["content"] == "read result answer"),
         "the restored assistant answer must reach the provider: {messages:?}"
+    );
+}
+
+/// Configuration for the long compressed ACP session.
+const LONG_SESSION_CONFIG: &str = "\
+[budget]
+max_rounds = 4
+max_tokens = 10000000
+max_result_bytes = 65536
+
+[policy]
+allowed_tools = [\"read_file\"]
+
+[events]
+path = \"events.db\"
+
+[acp]
+state_dir = \"acp-state\"
+max_history_messages = 200
+max_history_bytes = 2097152
+
+[context]
+enabled = true
+max_context_tokens = 400
+reserve_output_tokens = 40
+compression_threshold = 0.5
+keep_recent_turns = 1
+summary_max_tokens = 50
+";
+
+#[tokio::test]
+async fn acp_long_session_compresses_fails_open_resumes_and_verifies() {
+    let workspace = TempDir::new("long-session");
+    std::fs::write(workspace.path.join("BIG.txt"), "x".repeat(100 * 1024))
+        .expect("big fixture must be written");
+    let config = workspace.path.join("harness.toml");
+    std::fs::write(&config, LONG_SESSION_CONFIG).expect("harness configuration must be written");
+
+    let provider = CompressionProvider::start(1);
+    let environment = [
+        ("OPENAI_API_KEY", "test-key".to_owned()),
+        ("OPENAI_BASE_URL", provider.url()),
+        ("OPENAI_MODEL", "test-model".to_owned()),
+    ];
+    let mut acp = AcpProcess::spawn_in(
+        Some(&workspace.path),
+        &environment,
+        &["--config", config.to_str().expect("utf-8 config path")],
+    )
+    .await;
+    handshake(&mut acp).await;
+    let session = create_session(&mut acp, 2, &workspace.path).await;
+
+    for turn in 0..30_u64 {
+        let prompt = if turn == 5 {
+            "read the big file".to_owned()
+        } else {
+            format!("question {turn}")
+        };
+        let (updates, response) = prompt_until_response(
+            &mut acp,
+            3 + turn,
+            &session,
+            json!([{"type": "text", "text": prompt}]),
+        )
+        .await;
+        assert_eq!(
+            response["result"]["stopReason"], "end_turn",
+            "turn {turn} must complete: {response}"
+        );
+        if turn == 5 {
+            assert!(
+                updates
+                    .iter()
+                    .any(|update| update_kind(update) == "tool_call"),
+                "the big-file turn must expose its tool call: {updates:?}"
+            );
+        }
+    }
+
+    acp.close_stdin();
+    assert_eq!(acp.wait().await.code(), Some(0));
+    let requests = provider.finish();
+    let summary_indices: Vec<usize> = requests
+        .iter()
+        .enumerate()
+        .filter(|(_, body)| body.contains(SUMMARY_REQUEST_MARKER))
+        .map(|(index, _)| index)
+        .collect();
+    assert!(
+        summary_indices.len() >= 4,
+        "a 30-turn session must compress repeatedly, saw {} summaries",
+        summary_indices.len()
+    );
+    let compressed_requests = requests
+        .iter()
+        .filter(|body| {
+            !body.contains(SUMMARY_REQUEST_MARKER) && body.contains(COMPRESSED_CONTEXT_MARKER)
+        })
+        .count();
+    assert!(
+        compressed_requests >= 2,
+        "multiple provider calls must carry a compressed view, saw {compressed_requests}"
+    );
+
+    let failed_summary = summary_indices[0];
+    let uncompressed = &requests[failed_summary + 1];
+    assert!(
+        !uncompressed.contains(COMPRESSED_CONTEXT_MARKER),
+        "a failed summary must leave the request uncompressed"
+    );
+    assert!(
+        uncompressed.contains("question 0") && uncompressed.contains("answer: question 0"),
+        "fail-open must keep the full original history"
+    );
+
+    let first_main: Value = serde_json::from_str(&requests[0]).expect("first request must be JSON");
+    let last_main: Value = serde_json::from_str(requests.last().expect("main request"))
+        .expect("last request must be JSON");
+    let last_body = requests.last().expect("main request");
+    assert!(
+        last_body.contains(COMPRESSED_CONTEXT_MARKER),
+        "the final request must carry a compressed view"
+    );
+    assert!(
+        last_body.contains("question 28") && last_body.contains("answer: question 28"),
+        "the most recent completed turn must be preserved"
+    );
+    assert!(
+        !last_body.contains("question 0"),
+        "old turns must be replaced by the summary"
+    );
+    assert_eq!(
+        last_main["messages"][0], first_main["messages"][0],
+        "compression must not rewrite the system prefix"
+    );
+    assert_eq!(
+        last_main["tools"], first_main["tools"],
+        "compression must not reorder the tool prefix"
+    );
+
+    let tool_request = requests
+        .iter()
+        .map(|body| serde_json::from_str::<Value>(body).expect("request must be JSON"))
+        .find(|request| {
+            request["messages"].as_array().is_some_and(|messages| {
+                messages.iter().any(|message| {
+                    message["role"] == "tool" && message["tool_call_id"] == "call_big"
+                })
+            })
+        })
+        .expect("the tool round must reach the provider");
+    let messages = tool_request["messages"]
+        .as_array()
+        .expect("tool request must carry messages");
+    assert!(
+        messages.iter().any(|message| {
+            message["role"] == "assistant"
+                && message["tool_calls"]
+                    .as_array()
+                    .is_some_and(|calls| calls.iter().any(|call| call["id"] == "call_big"))
+        }),
+        "the assistant tool call must stay paired with its result"
+    );
+    let tool_content = messages
+        .iter()
+        .find(|message| message["role"] == "tool" && message["tool_call_id"] == "call_big")
+        .and_then(|message| message["content"].as_str())
+        .expect("the tool result must be a string");
+    assert!(
+        tool_content.contains("[result artifact]"),
+        "an oversized tool result must keep its artifact envelope: {tool_content}"
+    );
+    let hex = artifact_hex(tool_content).expect("the artifact envelope must carry a digest");
+    let artifact = workspace
+        .path
+        .join(".jessica")
+        .join("artifacts")
+        .join(&hex[..2])
+        .join(hex);
+    assert!(
+        artifact.is_file(),
+        "artifact overflow must still write {}",
+        artifact.display()
+    );
+    assert!(
+        std::fs::metadata(&artifact)
+            .expect("artifact metadata")
+            .len()
+            >= 100 * 1024,
+        "the artifact must retain the oversized tool result"
+    );
+
+    let provider = CompressionProvider::start(0);
+    let mut resumed = AcpProcess::spawn_in(
+        Some(&workspace.path),
+        &[
+            ("OPENAI_API_KEY", "test-key".to_owned()),
+            ("OPENAI_BASE_URL", provider.url()),
+            ("OPENAI_MODEL", "test-model".to_owned()),
+        ],
+        &["--config", config.to_str().expect("utf-8 config path")],
+    )
+    .await;
+    handshake(&mut resumed).await;
+    let (replayed, load_response) =
+        load_session_until_response(&mut resumed, 2, &session, &workspace.path).await;
+    assert!(
+        load_response.get("result").is_some(),
+        "the persisted session must load after restart: {load_response}"
+    );
+    assert!(
+        replayed.iter().any(|update| {
+            update["content"]["text"]
+                .as_str()
+                .is_some_and(|text| text.contains("question 29"))
+        }),
+        "session/load must replay the committed conversation: {replayed:?}"
+    );
+
+    let (_, response) = prompt_until_response(
+        &mut resumed,
+        3,
+        &session,
+        json!([{"type": "text", "text": "after restart"}]),
+    )
+    .await;
+    assert_eq!(
+        response["result"]["stopReason"], "end_turn",
+        "a compressed session must continue after resume: {response}"
+    );
+    resumed.close_stdin();
+    assert_eq!(resumed.wait().await.code(), Some(0));
+
+    let resumed_requests = provider.finish();
+    let resumed_main = resumed_requests
+        .iter()
+        .rev()
+        .find(|body| !body.contains(SUMMARY_REQUEST_MARKER))
+        .expect("the resumed turn must reach the model");
+    assert!(
+        resumed_main.contains("after restart")
+            && resumed_main.contains("question 29")
+            && resumed_main.contains(COMPRESSED_CONTEXT_MARKER),
+        "the resumed turn must restore history and compress it again"
+    );
+    assert!(
+        !resumed_main.contains("question 0"),
+        "resume must reload the original transcript, not stale summaries"
+    );
+    let resumed_main: Value =
+        serde_json::from_str(resumed_main).expect("resumed request must be JSON");
+    assert_eq!(
+        resumed_main["messages"][0], first_main["messages"][0],
+        "the system prefix must stay byte-stable across a restart"
+    );
+
+    let verified = std::process::Command::new(env!("CARGO_BIN_EXE_jessica"))
+        .current_dir(&workspace.path)
+        .arg("--config")
+        .arg(&config)
+        .arg("trace")
+        .arg("verify")
+        .arg("--all")
+        .arg("--replay")
+        .arg("--json")
+        .output()
+        .expect("trace verification must run");
+    let stdout = String::from_utf8_lossy(&verified.stdout);
+    let stderr = String::from_utf8_lossy(&verified.stderr);
+    assert!(
+        verified.status.success(),
+        "the long compressed session must verify and replay\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    let report: Value = serde_json::from_str(&stdout).expect("trace report must be JSON");
+    let turns = report["turns"]
+        .as_array()
+        .expect("the trace report must carry turns");
+    assert_eq!(
+        turns.len(),
+        31,
+        "30 prompts plus one resumed prompt must record 31 turns"
+    );
+    for turn in turns {
+        assert_eq!(turn["status"], "ok", "turn must verify: {turn}");
+        assert_eq!(
+            turn["replay"]["status"], "ok",
+            "turn must replay without a provider: {turn}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn acp_default_context_stays_uncompressed_with_persistence() {
+    let workspace = TempDir::new("default-context");
+    let config = workspace.path.join("harness.toml");
+    std::fs::write(&config, PERSISTENCE_CONFIG).expect("harness configuration must be written");
+    let provider = MockProvider::start(vec![
+        text_response("first answer"),
+        text_response("second answer"),
+    ]);
+    let mut acp = AcpProcess::spawn_in(
+        Some(&workspace.path),
+        &[
+            ("OPENAI_API_KEY", "test-key".to_owned()),
+            ("OPENAI_BASE_URL", provider.url()),
+            ("OPENAI_MODEL", "test-model".to_owned()),
+        ],
+        &["--config", config.to_str().expect("utf-8 config path")],
+    )
+    .await;
+    handshake(&mut acp).await;
+    let session = create_session(&mut acp, 2, &workspace.path).await;
+
+    let (_, first) = prompt_until_response(
+        &mut acp,
+        3,
+        &session,
+        json!([{"type": "text", "text": "first question"}]),
+    )
+    .await;
+    assert_eq!(first["result"]["stopReason"], "end_turn");
+    let (_, second) = prompt_until_response(
+        &mut acp,
+        4,
+        &session,
+        json!([{"type": "text", "text": "second question"}]),
+    )
+    .await;
+    assert_eq!(second["result"]["stopReason"], "end_turn");
+
+    acp.close_stdin();
+    assert_eq!(acp.wait().await.code(), Some(0));
+    let requests = provider.finish();
+    assert_eq!(
+        requests.len(),
+        2,
+        "compression disabled by default must not issue summary requests"
+    );
+    assert!(
+        requests
+            .iter()
+            .all(|body| !body.contains(SUMMARY_REQUEST_MARKER)
+                && !body.contains(COMPRESSED_CONTEXT_MARKER)),
+        "default configuration must send no compression markers"
+    );
+    assert!(
+        requests[1].contains("first question")
+            && requests[1].contains("first answer")
+            && requests[1].contains("second question"),
+        "the second request must carry the full uncompressed history"
     );
 }
 

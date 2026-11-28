@@ -1031,6 +1031,20 @@ Provider 在启动时只包一次可靠性层；不会在轮次或子 Agent 中�
 
 缓存只影响计费提示，不改变请求语义、模型输出或预算语义；`TokenUsage` 仍只有 prompt/completion 两个计数。
 
+### 10.1.2 上下文预算与压缩
+
+`[context]` 描述单个 provider 请求的窗口，独立于 `[budget].max_tokens`（后者约束一轮累计 token）。默认 `enabled = false`。启用且该 turn 有 trace sink 时，engine 在每个 provider 调用前做保守估算：
+
+- 每条消息、每个 tool call 与 tool schema 有固定开销，文本按 UTF-8 字节近似（每 token 3 字节），tool 参数与 schema 也计入；
+- 估算用 provider 报告的 prompt token 在本轮校正，系数夹在 0.25–4.0；
+- 触发点为 `ceil((max_context_tokens - reserve_output_tokens) * compression_threshold)`。
+
+触发后选择最老的连续已完成 turn，用一条带 `[jessica:compressed-context]` 标记的 system 摘要替换；system prompt、memory/skill 注入、最近 `keep_recent_turns` 个已完成 turn、当前输入与完整 tool 对始终保留。摘要请求走同一 provider、无工具、固定 prompt，受 `summary_max_tokens` 截断与摘要超时限制；同一 turn 内相同范围与 digest 的摘要只计算一次并复用。失败路径 fail-open：provider 错误、超时、空摘要、不减少估算或不完整 tool 对都保留原始上下文。
+
+压缩只改变当前 provider 调用的消息视图，不改写 runtime transcript、legacy 事件流或 ACP 会话历史。因此 `session/load` 与 `--resume` 恢复的仍是存储中的未压缩历史，下一 turn 可以重新压缩；ACP 恢复受其历史上限约束。ACP 的 `max_history_messages`/`max_history_bytes` 在提交时先裁剪历史，engine 只能看到裁剪后的内容，压缩无法找回被 ACP 丢弃的 turn。
+
+每个被压缩的 provider 调用在 trace 中写入 `ContextCompressed`（schema v4，trace-only）：调用序号、策略版本、被替换范围与 digest、完整摘要文本与 digest、压缩后视图 digest、前后估算、触发原因与摘要 provider/model。`trace verify --replay` 把该证据作为输入重建视图，不调用 provider、不重新摘要；缺失、未使用或被篡改即 fail closed。摘要正文与普通消息同级敏感，事件库和导出 bundle 会随每次压缩增长；没有 trace sink 的 turn 不压缩。
+
 ### 10.2 预算计数
 
 `TokenCountingProvider` 位于 engine 治理层：
