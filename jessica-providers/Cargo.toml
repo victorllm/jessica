@@ -15,6 +15,10 @@ thiserror = { workspace = true }
 # third-party crate: tokio is already a workspace dependency and provides the
 # runtime used by reqwest.
 tokio = { workspace = true }
+# Task 12.4: provider-reported prompt-cache usage is logged through tracing and
+# never folded into TokenUsage. No new third-party crate: tracing is already a
+# workspace dependency.
+tracing = { workspace = true }
 
 [dev-dependencies]
 # Task 5.4.1: paused-clock timeout tests. This only adds a tokio feature; tokio

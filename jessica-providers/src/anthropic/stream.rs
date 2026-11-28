@@ -346,6 +346,8 @@ enum BlockState {
 struct UsageAccumulator {
     prompt_tokens: Option<u64>,
     completion_tokens: Option<u64>,
+    cache_creation_tokens: u64,
+    cache_read_tokens: u64,
 }
 
 impl UsageAccumulator {
@@ -356,9 +358,22 @@ impl UsageAccumulator {
         if let Some(tokens) = usage.output_tokens {
             self.completion_tokens = Some(tokens);
         }
+        if let Some(tokens) = usage.cache_creation_input_tokens {
+            self.cache_creation_tokens = tokens;
+        }
+        if let Some(tokens) = usage.cache_read_input_tokens {
+            self.cache_read_tokens = tokens;
+        }
     }
 
     fn token_usage(&self) -> Option<TokenUsage> {
+        if self.cache_creation_tokens > 0 || self.cache_read_tokens > 0 {
+            tracing::debug!(
+                cache_creation_input_tokens = self.cache_creation_tokens,
+                cache_read_input_tokens = self.cache_read_tokens,
+                "provider reported Anthropic prompt cache usage"
+            );
+        }
         match (self.prompt_tokens, self.completion_tokens) {
             (None, None) => None,
             (prompt_tokens, completion_tokens) => Some(TokenUsage::new(
@@ -511,6 +526,59 @@ mod tests {
                     usage: Some(TokenUsage::new(3, 7)),
                 },
             ]
+        );
+    }
+
+    #[test]
+    fn anthropic_cache_usage_is_reported_but_not_folded_into_token_usage() {
+        let sse = [
+            frame(
+                "message_start",
+                json!({
+                    "type": "message_start",
+                    "message": {"usage": {
+                        "input_tokens": 3,
+                        "output_tokens": 1,
+                        "cache_creation_input_tokens": 400,
+                        "cache_read_input_tokens": 900,
+                    }},
+                }),
+            ),
+            frame(
+                "content_block_start",
+                json!({
+                    "type": "content_block_start",
+                    "index": 0,
+                    "content_block": {"type": "text", "text": "ok"},
+                }),
+            ),
+            frame(
+                "content_block_stop",
+                json!({"type": "content_block_stop", "index": 0}),
+            ),
+            frame(
+                "message_delta",
+                json!({
+                    "type": "message_delta",
+                    "delta": {"stop_reason": "end_turn"},
+                    "usage": {"output_tokens": 5},
+                }),
+            ),
+            frame("message_stop", json!({"type": "message_stop"})),
+        ]
+        .concat();
+
+        assert_eq!(
+            collect(&sse, 7),
+            vec![
+                LlmEvent::TextDelta {
+                    text: "ok".to_owned(),
+                },
+                LlmEvent::Done {
+                    usage: Some(TokenUsage::new(3, 5)),
+                },
+            ],
+            "cache counters must stay out of the provider-neutral usage"
         );
     }
 

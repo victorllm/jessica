@@ -2556,6 +2556,7 @@ mod tests {
     struct RecordingProvider {
         outputs: Mutex<Vec<Vec<LlmEvent>>>,
         prompts: Mutex<Vec<Vec<Message>>>,
+        schemas: Mutex<Vec<Vec<ToolSchema>>>,
         calls: AtomicU32,
     }
 
@@ -2564,6 +2565,7 @@ mod tests {
             Self {
                 outputs: Mutex::new(outputs),
                 prompts: Mutex::new(Vec::new()),
+                schemas: Mutex::new(Vec::new()),
                 calls: AtomicU32::new(0),
             }
         }
@@ -2572,6 +2574,13 @@ mod tests {
             self.prompts
                 .lock()
                 .expect("prompts must not be poisoned")
+                .clone()
+        }
+
+        fn schemas(&self) -> Vec<Vec<ToolSchema>> {
+            self.schemas
+                .lock()
+                .expect("schemas must not be poisoned")
                 .clone()
         }
 
@@ -2596,12 +2605,16 @@ mod tests {
         async fn stream_chat(
             &self,
             messages: &[Message],
-            _tools: &[ToolSchema],
+            tools: &[ToolSchema],
         ) -> Result<LlmStream, LlmError> {
             self.prompts
                 .lock()
                 .expect("prompts must not be poisoned")
                 .push(messages.to_vec());
+            self.schemas
+                .lock()
+                .expect("schemas must not be poisoned")
+                .push(tools.to_vec());
             self.calls.fetch_add(1, Ordering::SeqCst);
             let mut outputs = self.outputs.lock().expect("outputs must not be poisoned");
             let events = if outputs.is_empty() {
@@ -4040,6 +4053,68 @@ mod tests {
                 reason: SessionEndReason::Completed
             })
         ));
+    }
+
+    #[tokio::test]
+    async fn consecutive_turns_send_a_byte_stable_request_prefix() {
+        let temp = TempDir::new("prefix-stability");
+        let provider = Arc::new(RecordingProvider::new(vec![
+            text_events("first answer"),
+            text_events("second answer"),
+        ]));
+        let memory = Arc::new(MemoryMock::with_recall(Message::system("memory guidance")));
+        let skills = Arc::new(SkillMock::with_recall(Message::system("skill guidance")));
+        let engine = EngineBuilder::new()
+            .provider(Arc::clone(&provider) as Arc<dyn LlmProvider>)
+            .tool_provider(Arc::new(StaticTools {
+                catalog: catalog_from(&[
+                    ("read_file", ToolSource::Native),
+                    ("write_file", ToolSource::Native),
+                ]),
+            }))
+            .config(run_config(&["read_file", "write_file"], Vec::new(), 10_000))
+            .system_prompt(Arc::new(StaticPrompt("test system prompt")))
+            .id_source(Arc::new(SequentialIds::default()))
+            .memory(Arc::clone(&memory) as Arc<dyn MemoryPort>)
+            .skills(Arc::clone(&skills) as Arc<dyn SkillPort>)
+            .build()
+            .expect("the prefix engine must assemble");
+
+        engine
+            .run_turn_request(TurnRequest::new("first question").with_workspace_root(&temp.path))
+            .await
+            .expect("the first turn must complete");
+        engine
+            .run_turn_request(
+                TurnRequest::new("second question")
+                    .with_workspace_root(&temp.path)
+                    .with_history(vec![
+                        Message::user("first question"),
+                        Message::assistant("first answer"),
+                    ]),
+            )
+            .await
+            .expect("the second turn must complete");
+
+        let prompts = provider.prompts();
+        assert_eq!(prompts.len(), 2, "each turn calls the model once");
+        assert_eq!(prompts[0].len(), 4);
+        assert_eq!(prompts[1].len(), 6);
+        assert_eq!(
+            serde_json::to_vec(&prompts[1][..prompts[0].len()]).expect("prefix must serialize"),
+            serde_json::to_vec(&prompts[0]).expect("prefix must serialize"),
+            "system, memory, skill, and history must keep their order and bytes"
+        );
+        assert_eq!(prompts[1][4], Message::assistant("first answer"));
+        assert_eq!(prompts[1][5], Message::user("second question"));
+
+        let schemas = provider.schemas();
+        assert_eq!(schemas.len(), 2);
+        assert_eq!(
+            serde_json::to_vec(&schemas[1]).expect("schemas must serialize"),
+            serde_json::to_vec(&schemas[0]).expect("schemas must serialize"),
+            "the sorted tool prefix must stay byte-identical between turns"
+        );
     }
 
     #[tokio::test]

@@ -2975,7 +2975,7 @@ Phase 12 任务序列（依赖顺序；每项仍须单独确认后实施）：
 | **12.1** | 上下文预算、`[context]` 配置与观测 | 否 | 无 | v0.12.0 | ☑ |
 | **12.2** | 压缩策略与消息选择（默认关闭） | 否 | 无 | 12.1 | ☑ |
 | **12.3** | 压缩轨迹证据与 replay（需 core 审批） | **是** | 无 | 12.2 | ☑ |
-| **12.4** | 缓存友好前缀与 provider 缓存（可选） | 否 | 无 | 12.1 | ☐ |
+| **12.4** | 缓存友好前缀与 provider 缓存（可选） | 否 | 无 | 12.1 | ☑ |
 | **12.5** | 长会话 E2E、resume 与文档 | 否 | 无 | 12.3/12.4 | ☐ |
 | **12.6** | 发布 v0.13.0 | 否 | 无 | 12.5 | ☐ |
 | **12.7** | 9.3b 进程组/rlimits、9.7b glob/regex（可选，依赖审批） | 否 | `libc`/`nix`、`globset`/`regex` | 独立 | ☐ |
@@ -3060,7 +3060,7 @@ Task 12.3（2026-11-28 规划，2026-11-29 完成；core 变更已获用户批�
 - 验收：`cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`、`cargo tree -p jessica-engine --edges normal`、`cargo run -p jessica-engine --example governed_turn`、`RUSTDOCFLAGS="-D warnings" cargo doc -p jessica-engine --no-deps` 全绿（详见会话验收输出）。
 - 偏离/说明：1) 压缩从 12.2 的“无 trace 也可运行”收紧为“无 trace sink 不压缩”，并关闭子 Agent 压缩，均按本轮批准范围执行；2) 摘要以完整正文持久化而非外部引用，满足离线 replay 并明确与普通消息同等隐私；3) verifier 在缺失 transcript 时会从匹配 session 的 `turn_start` 播种，仅用于兼容不含 `SessionStarted` 的旧轨迹，压缩证据仍要求匹配的 transcript；4) 12.2 文档中“delegation 复用压缩视图”的描述已随实现更正；5) 长会话多次压缩、resume 与脚本化 SSE E2E 留给 12.5。
 
-Task 12.4（2026-11-28 规划，未开始；可选）：缓存友好前缀与 provider 缓存
+Task 12.4（2026-11-28 规划，2026-11-29 完成；可选）：缓存友好前缀与 provider 缓存
 
 范围与约束：
 
@@ -3070,6 +3070,18 @@ Task 12.4（2026-11-28 规划，未开始；可选）：缓存友好前缀与 pr
 - 不新增第三方 crate；不改变请求语义与模型输出。
 
 完成标准：连续 turn 前缀字节稳定、压缩前后前缀不被无关重排、disabled 行为不变；mock provider 请求体断言；fmt/clippy/test 全绿。
+
+完成记录（2026-11-29，实际耗时约 1 小时，跨上下文估算）：
+
+- 范围：仅 `jessica-providers`、engine/context 测试与 README/Arch/PLAN；未修改 `jessica-core`、`jessica-engine` 公共 API。`jessica-providers` 新增对 `tracing` 的依赖（workspace 既有批准依赖，非新增第三方 crate）。
+- 前缀顺序：确认 engine `fresh_conversation` 保持 system prompt → memory → skill → history → user，tool schema 由目录按名称排序。新增 engine 行为测试 `consecutive_turns_send_a_byte_stable_request_prefix`：连续两轮 system/memory/skill/history 消息序列化字节完全一致，tool schema 字节一致，第二轮只追加 assistant 与当前输入。
+- 压缩前缀：`compression_preserves_the_system_memory_and_skill_prefix` 增加序列化字节断言；provider 请求体测试断言摘要只插入被保留前缀之后，前三块字节不变。
+- Anthropic 显式缓存：新增可选环境变量 `ANTHROPIC_PROMPT_CACHE`（默认 `false`；接受 `1`/`true`/`on`、`0`/`false`/`off`，其他值启动期返回 `ApiConfigError::InvalidBool`）。启用时 system 变为 text block 数组，并在第一个 system block 与最后一个 tool 定义上写 `cache_control: {"type": "ephemeral"}`；memory/skill 块不标记。未启用时请求体与旧版一致（system 仍为字符串、无 `cache_control`）。
+- OpenAI：确认没有客户端显式缓存标记；请求体测试断言不含 `cache_control`/`prompt_cache_key`，连续 turn 与压缩后的前缀字节稳定。
+- cache usage：Anthropic 解析 `cache_creation_input_tokens`/`cache_read_input_tokens`，OpenAI 解析 `prompt_tokens_details.cached_tokens`；仅大于 0 时经 `tracing::debug!` 记录。`TokenUsage` 保持 prompt/completion 两字段不变，测试断言缓存计数不进入 `Done` usage。
+- 测试：`jessica-providers` 127 passed（含新增请求体与流解析测试）、`jessica-engine` lib 179 passed（新增前缀测试）；workspace 全绿。
+- 验收：`cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`、`cargo tree -p jessica-engine --edges normal`（无 `jessica-cli`/`jessica-providers`/`jessica-tools`/`jessica-sandbox`；`rusqlite` 仅经允许的 `jessica-memory` 传递）、`cargo run -p jessica-engine --example governed_turn`（12 durable events）、`RUSTDOCFLAGS="-D warnings" cargo doc -p jessica-engine --no-deps` 全绿。
+- 偏离/说明：1) 显式缓存做成 opt-in 而非默认开启，避免对不接受 `cache_control` 的第三方 Anthropic 兼容网关改变请求体；2) 只标记第一个 system block 与最后一个 tool，不标记 memory/skill，避免易变指导使稳定前缀失效；3) 未实现 Anthropic 1 小时 TTL beta header；4) `TokenUsage` 未扩展，缓存命中只走 tracing，符合“不伪造命中、不改 core”约束。
 
 Task 12.5（2026-11-28 规划，未开始）：长会话 E2E、resume 与文档
 

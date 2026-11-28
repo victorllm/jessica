@@ -40,6 +40,29 @@ pub enum ApiConfigError {
         /// Name of the invalid setting.
         name: &'static str,
     },
+    /// A boolean environment value is not recognized.
+    #[error("`{name}` must be `true` or `false`, got `{value}`")]
+    InvalidBool {
+        /// Name of the invalid setting.
+        name: &'static str,
+        /// Value that could not be parsed.
+        value: String,
+    },
+}
+
+/// Parses a strict boolean environment value.
+///
+/// `1`, `true`, and `on` enable the setting; `0`, `false`, and `off` disable
+/// it. Any other value is rejected instead of silently falling back.
+pub(crate) fn parse_boolean(name: &'static str, value: &str) -> Result<bool, ApiConfigError> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "on" => Ok(true),
+        "0" | "false" | "off" => Ok(false),
+        _ => Err(ApiConfigError::InvalidBool {
+            name,
+            value: value.to_owned(),
+        }),
+    }
 }
 
 /// Configuration for an OpenAI-compatible provider.
@@ -172,5 +195,22 @@ mod tests {
     fn error_messages_name_the_problem() {
         let error = ApiConfigError::MissingEnv { name: API_KEY_ENV };
         assert!(error.to_string().contains(API_KEY_ENV));
+    }
+
+    #[test]
+    fn booleans_accept_only_explicit_forms() {
+        for value in ["1", "true", "TRUE", " on "] {
+            assert!(parse_boolean("FLAG", value).expect("recognized boolean"));
+        }
+        for value in ["0", "false", "Off"] {
+            assert!(!parse_boolean("FLAG", value).expect("recognized boolean"));
+        }
+        assert_eq!(
+            parse_boolean("FLAG", "yes").unwrap_err(),
+            ApiConfigError::InvalidBool {
+                name: "FLAG",
+                value: "yes".to_owned(),
+            }
+        );
     }
 }

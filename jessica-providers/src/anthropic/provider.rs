@@ -75,7 +75,12 @@ impl LlmProvider for AnthropicProvider {
         messages: &[Message],
         tools: &[ToolSchema],
     ) -> Result<LlmStream, LlmError> {
-        let body = build_anthropic_request(self.config.model(), messages, tools)?;
+        let body = build_anthropic_request(
+            self.config.model(),
+            messages,
+            tools,
+            self.config.prompt_cache(),
+        )?;
         let url = messages_url(self.config.base_url());
 
         let response = self
@@ -113,8 +118,13 @@ impl ClassifiedProvider for AnthropicProvider {
         messages: &[Message],
         tools: &[ToolSchema],
     ) -> Result<ClassifiedStream, ProviderFailure> {
-        let body =
-            build_anthropic_request(self.config.model(), messages, tools).map_err(local_failure)?;
+        let body = build_anthropic_request(
+            self.config.model(),
+            messages,
+            tools,
+            self.config.prompt_cache(),
+        )
+        .map_err(local_failure)?;
         let url = messages_url(self.config.base_url());
 
         let response = self

@@ -13,10 +13,17 @@ use super::config::DEFAULT_MAX_TOKENS;
 /// system messages move to a top-level `system` field, messages carry content
 /// blocks instead of strings, and tools use `input_schema` rather than the
 /// OpenAI `function.parameters` wrapper.
+///
+/// When `prompt_cache` is set, the stable prefix is marked with ephemeral
+/// cache breakpoints: one on the last tool definition and one on the first
+/// system block. Memory and skill guidance follow the system prompt, so they
+/// do not invalidate the system-prompt breakpoint when they change. Anthropic
+/// still decides whether the prefix is long enough to cache.
 pub(crate) fn build_anthropic_request(
     model: &str,
     messages: &[Message],
     tools: &[ToolSchema],
+    prompt_cache: bool,
 ) -> Result<Value, LlmError> {
     let (system, messages) = convert_messages(messages)?;
 
@@ -28,22 +35,53 @@ pub(crate) fn build_anthropic_request(
     });
 
     if !system.is_empty() {
-        body["system"] = Value::String(system);
+        body["system"] = if prompt_cache {
+            cached_system_blocks(system)
+        } else {
+            Value::String(system.join("\n\n"))
+        };
     }
 
     if !tools.is_empty() {
-        let tools = tools
+        let mut tools = tools
             .iter()
             .map(tool_schema_to_anthropic)
             .collect::<Result<Vec<_>, _>>()?;
+        if prompt_cache {
+            mark_last_tool_for_cache(&mut tools);
+        }
         body["tools"] = Value::Array(tools);
     }
 
     Ok(body)
 }
 
+/// Converts system messages to Anthropic text blocks with a stable prefix
+/// breakpoint on the first block.
+fn cached_system_blocks(system: Vec<String>) -> Value {
+    let mut blocks = Vec::with_capacity(system.len());
+    for (index, text) in system.into_iter().enumerate() {
+        let mut block = json!({"type": "text", "text": text});
+        if index == 0 {
+            block["cache_control"] = json!({"type": "ephemeral"});
+        }
+        blocks.push(block);
+    }
+    Value::Array(blocks)
+}
+
+/// Marks the end of the tool-definition prefix as cacheable.
+///
+/// Anthropic places tool definitions before the system prompt, so this
+/// breakpoint caches tools independently of later system or message changes.
+fn mark_last_tool_for_cache(tools: &mut [Value]) {
+    if let Some(Value::Object(tool)) = tools.last_mut() {
+        tool.insert("cache_control".to_owned(), json!({"type": "ephemeral"}));
+    }
+}
+
 /// Separates the system prompt from conversation messages.
-fn convert_messages(messages: &[Message]) -> Result<(String, Vec<Value>), LlmError> {
+fn convert_messages(messages: &[Message]) -> Result<(Vec<String>, Vec<Value>), LlmError> {
     let mut system = Vec::new();
     let mut converted = Vec::new();
     let mut previous_was_tool_result = false;
@@ -103,7 +141,7 @@ fn convert_messages(messages: &[Message]) -> Result<(String, Vec<Value>), LlmErr
         }
     }
 
-    Ok((system.join("\n\n"), converted))
+    Ok((system, converted))
 }
 
 /// Maps a core tool call to an Anthropic `tool_use` content block.
@@ -168,6 +206,17 @@ mod tests {
         })
     }
 
+    fn second_schema() -> ToolSchema {
+        json!({
+            "type": "function",
+            "function": {
+                "name": "list_dir",
+                "description": "List a directory",
+                "parameters": {"type": "object"},
+            }
+        })
+    }
+
     #[test]
     fn anthropic_system_messages_move_to_the_top_level() {
         let messages = vec![
@@ -176,7 +225,7 @@ mod tests {
             Message::user("hello"),
         ];
 
-        let body = build_anthropic_request("claude-test", &messages, &[])
+        let body = build_anthropic_request("claude-test", &messages, &[], false)
             .expect("request should be constructed");
 
         assert_eq!(body["system"], "be careful\n\nanswer in Chinese");
@@ -188,6 +237,109 @@ mod tests {
     }
 
     #[test]
+    fn prompt_cache_marks_only_the_stable_system_and_tool_prefix() {
+        let messages = vec![
+            Message::system("system prompt"),
+            Message::system("memory guidance"),
+            Message::system("skill guidance"),
+            Message::user("current"),
+        ];
+        let body = build_anthropic_request(
+            "claude-test",
+            &messages,
+            &[sample_schema(), second_schema()],
+            true,
+        )
+        .expect("request should be constructed");
+
+        let system = body["system"].as_array().expect("system blocks");
+        assert_eq!(system.len(), 3);
+        assert_eq!(system[0]["text"], "system prompt");
+        assert_eq!(system[0]["cache_control"], json!({"type": "ephemeral"}));
+        assert_eq!(system[1]["text"], "memory guidance");
+        assert!(system[1].get("cache_control").is_none());
+        assert_eq!(system[2]["text"], "skill guidance");
+        assert!(system[2].get("cache_control").is_none());
+
+        let tools = body["tools"].as_array().expect("tools array");
+        assert_eq!(tools.len(), 2);
+        assert!(tools[0].get("cache_control").is_none());
+        assert_eq!(
+            tools[1]["cache_control"],
+            json!({"type": "ephemeral"}),
+            "the last tool closes the cacheable tool prefix"
+        );
+
+        let sent = body["messages"].as_array().expect("messages array");
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0]["content"][0]["text"], "current");
+        assert!(sent[0]["content"][0].get("cache_control").is_none());
+    }
+
+    #[test]
+    fn prompt_cache_disabled_leaves_the_wire_shape_unchanged() {
+        let messages = vec![Message::system("system"), Message::user("hello")];
+        let body = build_anthropic_request("claude-test", &messages, &[sample_schema()], false)
+            .expect("request should be constructed");
+
+        assert_eq!(body["system"], "system");
+        assert!(body["tools"][0].get("cache_control").is_none());
+    }
+
+    #[test]
+    fn anthropic_prefix_bytes_stay_stable_across_turns_and_compression() {
+        let messages = vec![
+            Message::system("system prompt"),
+            Message::system("memory guidance"),
+            Message::system("skill guidance"),
+            Message::user("first question"),
+        ];
+        let tools = vec![sample_schema(), second_schema()];
+        let first = build_anthropic_request("claude-test", &messages, &tools, true)
+            .expect("first request should be constructed");
+
+        let mut second_messages = messages.clone();
+        second_messages.push(Message::assistant("first answer"));
+        second_messages.push(Message::user("second question"));
+        let second = build_anthropic_request("claude-test", &second_messages, &tools, true)
+            .expect("second request should be constructed");
+
+        assert_eq!(
+            serde_json::to_vec(&second["system"]).expect("system must serialize"),
+            serde_json::to_vec(&first["system"]).expect("system must serialize"),
+            "recall and tool changes must not rewrite the stable system prefix"
+        );
+        assert_eq!(
+            serde_json::to_vec(&second["tools"]).expect("tools must serialize"),
+            serde_json::to_vec(&first["tools"]).expect("tools must serialize")
+        );
+        assert_eq!(
+            &second["messages"].as_array().expect("messages")[..1],
+            &first["messages"].as_array().expect("messages")[..]
+        );
+
+        let compressed = vec![
+            Message::system("system prompt"),
+            Message::system("memory guidance"),
+            Message::system("skill guidance"),
+            Message::system("[jessica:compressed-context] earlier turns"),
+            Message::user("second question"),
+        ];
+        let compressed = build_anthropic_request("claude-test", &compressed, &tools, true)
+            .expect("compressed request should be constructed");
+        assert_eq!(
+            &compressed["system"].as_array().expect("system blocks")[..3],
+            &first["system"].as_array().expect("system blocks")[..3],
+            "compression inserts after the preserved prefix"
+        );
+        assert_eq!(
+            compressed["system"][3]["text"],
+            "[jessica:compressed-context] earlier turns"
+        );
+        assert!(compressed["system"][3].get("cache_control").is_none());
+    }
+
+    #[test]
     fn anthropic_tool_use_and_tool_result_round_trip() {
         let call = ToolCall::new("toolu_1", "read_file", json!({"path": "Cargo.toml"}));
         let messages = vec![
@@ -196,7 +348,7 @@ mod tests {
             Message::tool("toolu_1", "file contents"),
         ];
 
-        let body = build_anthropic_request("claude-test", &messages, &[])
+        let body = build_anthropic_request("claude-test", &messages, &[], false)
             .expect("request should be constructed");
         let sent = body["messages"].as_array().expect("messages array");
         assert_eq!(sent.len(), 3);
@@ -241,7 +393,7 @@ mod tests {
             Message::tool("toolu_2", "b contents"),
         ];
 
-        let body = build_anthropic_request("claude-test", &messages, &[])
+        let body = build_anthropic_request("claude-test", &messages, &[], false)
             .expect("request should be constructed");
         let sent = body["messages"].as_array().expect("messages array");
         assert_eq!(sent.len(), 2);
@@ -253,9 +405,13 @@ mod tests {
 
     #[test]
     fn anthropic_tool_schemas_are_unwrapped() {
-        let body =
-            build_anthropic_request("claude-test", &[Message::user("hi")], &[sample_schema()])
-                .expect("request should be constructed");
+        let body = build_anthropic_request(
+            "claude-test",
+            &[Message::user("hi")],
+            &[sample_schema()],
+            false,
+        )
+        .expect("request should be constructed");
 
         assert_eq!(
             body["tools"],
@@ -273,7 +429,7 @@ mod tests {
 
     #[test]
     fn anthropic_empty_tool_list_is_omitted() {
-        let body = build_anthropic_request("claude-test", &[Message::user("hi")], &[])
+        let body = build_anthropic_request("claude-test", &[Message::user("hi")], &[], false)
             .expect("request should be constructed");
         assert!(body.get("tools").is_none());
         assert_eq!(body["stream"], true);
@@ -288,7 +444,7 @@ mod tests {
             tool_calls: Vec::new(),
             tool_call_id: None,
         };
-        let error = build_anthropic_request("claude-test", &[message], &[])
+        let error = build_anthropic_request("claude-test", &[message], &[], false)
             .expect_err("orphan tool message must be rejected");
         assert!(matches!(error, LlmError::Request { .. }));
         assert!(error.to_string().contains("tool_call_id"));
@@ -300,6 +456,7 @@ mod tests {
             "claude-test",
             &[Message::user("hi")],
             &[json!({"type": "function", "function": {"parameters": {}}})],
+            false,
         )
         .expect_err("nameless schema must be rejected");
         assert!(matches!(error, LlmError::Request { .. }));

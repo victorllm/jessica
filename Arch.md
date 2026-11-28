@@ -1009,6 +1009,7 @@ OPENAI_MODEL
 
 JESSICA_PROVIDER=anthropic
 ANTHROPIC_API_KEY / ANTHROPIC_BASE_URL / ANTHROPIC_MODEL 等
+ANTHROPIC_PROMPT_CACHE        # 可选，true/1/on 开启显式 prompt caching；默认关闭
 ```
 
 具体变量名由各 provider 的 `from_env` 校验。凭据只来自环境。
@@ -1020,6 +1021,15 @@ ANTHROPIC_API_KEY / ANTHROPIC_BASE_URL / ANTHROPIC_MODEL 等
 - `ReliableProvider`：重试、请求超时、stream idle timeout、熔断、速率限制和并发限制。
 
 Provider 在启动时只包一次可靠性层；不会在轮次或子 Agent 中重复包装。
+
+### 10.1.1 请求前缀与缓存
+
+请求前缀顺序固定为：system prompt → tool schemas → memory/skill 注入 → history → 当前 user 输入。engine 的 `fresh_conversation` 与 `ContextBudgetProvider` 都不重排该顺序；新 turn 只在前缀后追加内容，压缩摘要只插入到被保留前缀之后，因此两次压缩之间的前缀字节稳定。tool schema 由工具目录按名称排序，跨 turn 保持字节一致。
+
+- **Anthropic**：显式缓存需要 `ANTHROPIC_PROMPT_CACHE=true`（默认 false），provider 在第一个 system block 和最后一个 tool 定义上写 `cache_control: {"type": "ephemeral"}`。缓存断点只覆盖稳定前缀；memory/skill 位于 system prompt 之后，不参与该断点。Anthropic 仍可能因前缀低于模型最小长度而不缓存，provider 不伪造命中。响应中的 `cache_creation_input_tokens` / `cache_read_input_tokens` 只写 `tracing`，不进入 `TokenUsage`。
+- **OpenAI-compatible**：服务端在支持时自动缓存，没有客户端显式标记；Jessica 不发送 `cache_control` 或 `prompt_cache_key`。`prompt_tokens_details.cached_tokens` 只写 `tracing`，不进入 `TokenUsage`。
+
+缓存只影响计费提示，不改变请求语义、模型输出或预算语义；`TokenUsage` 仍只有 prompt/completion 两个计数。
 
 ### 10.2 预算计数
 

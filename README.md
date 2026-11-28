@@ -276,6 +276,19 @@ in the trace and its exports with the same privacy as ordinary messages.
 Compression remains disabled by default; `enabled = false` turns it off
 entirely. The section is hot-reloadable and applies to the next turn.
 
+Requests use one fixed prefix order: system prompt, tool schemas, memory
+guidance, skill guidance, conversation history, then the current input. The
+prefix is byte-stable between compressions and a new turn only appends to it;
+a compression summary is inserted once after the preserved prefix, never by
+reordering the prompt, tools, memory, or skill blocks. Anthropic explicit
+prompt caching is opt-in with `ANTHROPIC_PROMPT_CACHE=true` (default `false`):
+it adds ephemeral `cache_control` breakpoints to the stable system prompt and
+the last tool definition. Anthropic may still decline to cache a prefix below
+its model-specific minimum. OpenAI-compatible servers cache automatically where
+supported, so Jessica sends no client-side marker there and never claims a
+cache hit. Cached-token counters reported by either provider are written to the
+`tracing` log and are not added to the provider-neutral `TokenUsage`.
+
 ## Tool catalog and exposure
 
 Every turn rebuilds a host-side tool catalog. A tool is exposed to the model
@@ -998,7 +1011,9 @@ cargo build -p jessica-cli
 `--config` is optional. Provider credentials come from the process environment:
 `JESSICA_PROVIDER` selects `openai` (default) or `anthropic`; the matching
 provider reads `OPENAI_API_KEY` / `OPENAI_BASE_URL` / `OPENAI_MODEL` or the
-`ANTHROPIC_*` equivalents. `initialize`, `session/new`, `session/prompt`,
+`ANTHROPIC_*` equivalents. `ANTHROPIC_PROMPT_CACHE=true` optionally enables
+explicit Anthropic prompt caching (see the context-window section).
+`initialize`, `session/new`, `session/prompt`,
 `session/cancel`, and `session/close` are always implemented. `session/load`,
 `session/list`, `session/resume`, and `session/delete` are implemented when
 durable ACP state is configured (see below). Stdout carries JSON-RPC only;

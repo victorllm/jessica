@@ -1500,6 +1500,11 @@ mod tests {
         let calls = inner.calls();
         let sent = &calls[1].messages;
         assert_eq!(&sent[..3], &messages[..3]);
+        assert_eq!(
+            serde_json::to_vec(&sent[..3]).expect("prefix must serialize"),
+            serde_json::to_vec(&messages[..3]).expect("prefix must serialize"),
+            "compression must not rewrite the preserved prefix bytes"
+        );
         assert!(sent[3].content.starts_with(COMPRESSED_CONTEXT_MARKER));
         assert_eq!(&sent[4..], &messages[7..]);
     }
