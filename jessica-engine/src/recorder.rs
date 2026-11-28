@@ -54,7 +54,8 @@ pub trait EventJournal: Send + Sync {
     ///
     /// `legacy` must be present for agent events that belong to a session,
     /// except audit-only facts that replay cannot reconstruct: acceptance
-    /// failures, permission decisions, and child-session lifecycle.
+    /// failures, permission decisions, child-session lifecycle, and
+    /// context-compression evidence.
     async fn record_traced(
         &self,
         trace: TraceEvent,
@@ -370,14 +371,15 @@ impl TraceStore for SqliteTraceStore {
             AgentEvent::AcceptanceFailed { attempt, .. } => Some(*attempt),
             _ => trace.attempt,
         };
-        // Acceptance failures, permission decisions, and child lifecycle are
-        // trace-only: mirroring them into the legacy log would make replay
-        // observe facts it cannot reproduce.
+        // Acceptance failures, permission decisions, child lifecycle, and
+        // context compression are trace-only: mirroring them into the legacy
+        // log would make replay observe facts it cannot reproduce.
         let legacy = match &event {
             AgentEvent::AcceptanceFailed { .. }
             | AgentEvent::PermissionDecided { .. }
             | AgentEvent::ChildSessionStarted { .. }
-            | AgentEvent::ChildSessionEnded { .. } => None,
+            | AgentEvent::ChildSessionEnded { .. }
+            | AgentEvent::ContextCompressed { .. } => None,
             _ => Some((trace.session_id.clone(), event.clone())),
         };
         let trace_event = TraceEvent::new(

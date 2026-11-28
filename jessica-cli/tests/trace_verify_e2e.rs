@@ -19,6 +19,7 @@ use jessica_core::types::{
 };
 use jessica_memory::{EventStore, Timestamp};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 /// Overall budget for one child process.
 const CHILD_TIMEOUT: Duration = Duration::from_secs(30);
@@ -83,7 +84,7 @@ fn json_report_distinguishes_ok_open_gap_and_corrupt_turns() {
 
     let ok = report_turn(&report, "turn-ok");
     assert_eq!(ok["status"], "ok");
-    assert_eq!(ok["schema_version"], 3);
+    assert_eq!(ok["schema_version"], 4);
     assert_eq!(ok["entries"], 10);
     assert_eq!(
         ok["problems"]
@@ -105,7 +106,7 @@ fn json_report_distinguishes_ok_open_gap_and_corrupt_turns() {
 
     let open = report_turn(&report, "turn-open");
     assert_eq!(open["status"], "open");
-    assert_eq!(open["schema_version"], 3);
+    assert_eq!(open["schema_version"], 4);
     assert_eq!(open["entries"], 2);
     let open_digest = open["digest"]
         .as_str()
@@ -272,6 +273,77 @@ fn replay_reproduces_a_closed_fresh_trace_and_reports_it() {
     assert_eq!(turn["replay"]["attempts"], 1);
     assert_eq!(turn["replay"]["events"], 5);
     assert!(turn["replay"]["reason"].is_null());
+}
+
+#[test]
+fn replay_rebuilds_a_recorded_compressed_view_without_a_provider() {
+    let temp = TempDir::new("replay-compressed");
+    let database = temp.path.join("events.sqlite");
+    let mut store = EventStore::open(&database).expect("event store should open");
+    seed_compressed_turn(
+        &mut store,
+        "turn-compressed",
+        "session-compressed",
+        1_000,
+        false,
+    );
+    drop(store);
+    let config = write_config(&temp, &database);
+
+    let text = run_verify(&config, &["--turn", "turn-compressed", "--replay"]);
+    let stdout = String::from_utf8_lossy(&text.stdout);
+    let stderr = String::from_utf8_lossy(&text.stderr);
+    assert!(
+        text.status.success(),
+        "a trace with compression evidence must replay\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    // The evidence is a replay input, so it does not add a replayed event.
+    assert!(
+        stdout.contains("replay: ok attempts=1 events=5"),
+        "compression evidence must not alter execution parity:\n{stdout}"
+    );
+
+    let json = run_verify(
+        &config,
+        &["--turn", "turn-compressed", "--replay", "--json"],
+    );
+    assert!(json.status.success());
+    let report = json_report(&json);
+    let turn = report_turn(&report, "turn-compressed");
+    assert_eq!(turn["schema_version"], 4);
+    assert_eq!(turn["status"], "ok");
+    assert_eq!(turn["replay"]["status"], "ok");
+    assert_eq!(turn["replay"]["events"], 5);
+}
+
+#[test]
+fn tampered_compression_evidence_fails_the_real_verifier() {
+    let temp = TempDir::new("replay-compressed-tampered");
+    let database = temp.path.join("events.sqlite");
+    let mut store = EventStore::open(&database).expect("event store should open");
+    seed_compressed_turn(&mut store, "turn-tampered", "session-tampered", 1_000, true);
+    drop(store);
+    let config = write_config(&temp, &database);
+
+    let output = run_verify(&config, &["--turn", "turn-tampered", "--replay", "--json"]);
+    assert!(
+        !output.status.success(),
+        "a summary that disagrees with its digest must fail verification"
+    );
+    let report = json_report(&output);
+    let turn = report_turn(&report, "turn-tampered");
+    assert_eq!(turn["status"], "invalid", "unexpected report: {turn}");
+    assert_eq!(
+        turn["replay"]["status"], "unsupported",
+        "replay must not run on invalid evidence: {turn}"
+    );
+    assert_eq!(problem_kinds(turn), vec!["context_evidence"]);
+    assert!(
+        problem_messages(turn)
+            .iter()
+            .any(|message| message.contains("summary digest")),
+        "the verifier must name the tampered summary: {turn}"
+    );
 }
 
 #[test]
@@ -945,6 +1017,19 @@ fn problem_kinds(turn: &Value) -> Vec<&str> {
         .collect()
 }
 
+fn problem_messages(turn: &Value) -> Vec<&str> {
+    turn["problems"]
+        .as_array()
+        .expect("problems must be an array")
+        .iter()
+        .map(|problem| {
+            problem["message"]
+                .as_str()
+                .expect("every problem must have a string message")
+        })
+        .collect()
+}
+
 fn empty_stdout(output: &Output) -> bool {
     output.stdout.is_empty()
 }
@@ -1155,6 +1240,138 @@ fn seed_replayable_turn(store: &mut EventStore, turn: &str, session_name: &str, 
         ),
         None,
         base + 6,
+    );
+}
+
+/// Writes a closed fresh trace whose first provider call used a compressed
+/// view. When `tamper_summary_digest` is set, the recorded digest does not
+/// cover the recorded summary, so verification must fail closed.
+fn seed_compressed_turn(
+    store: &mut EventStore,
+    turn: &str,
+    session_name: &str,
+    base: i64,
+    tamper_summary_digest: bool,
+) {
+    let turn_id = TurnId::new(turn);
+    let session = SessionId::new(session_name);
+    let messages = vec![
+        Message::system("system"),
+        Message::user("old question"),
+        Message::assistant("old answer"),
+        Message::user("current"),
+    ];
+    append(
+        store,
+        &TraceEvent::new(
+            turn_id.clone(),
+            None,
+            Some(session.clone()),
+            TracePayload::TurnStarted {
+                mode: TraceTurnMode::Fresh,
+                messages: messages.clone(),
+            },
+        ),
+        None,
+        base,
+    );
+
+    let session_started = AgentEvent::SessionStarted {
+        session_id: session.clone(),
+        messages: messages.clone(),
+    };
+    append(
+        store,
+        &traced_agent(&turn_id, &session, 1, session_started.clone()),
+        Some((&session, &session_started)),
+        base + 1,
+    );
+
+    let round_started = AgentEvent::RoundStarted { round: 1 };
+    append(
+        store,
+        &traced_agent(&turn_id, &session, 1, round_started.clone()),
+        Some((&session, &round_started)),
+        base + 2,
+    );
+
+    let summary = "[jessica:compressed-context]\ncondensed history".to_owned();
+    let replaced = serde_json::to_vec(&messages[1..3]).expect("messages must serialize");
+    let mut compressed = Vec::with_capacity(messages.len() - 1);
+    compressed.push(messages[0].clone());
+    compressed.push(Message::system(summary.clone()));
+    compressed.extend_from_slice(&messages[3..]);
+    let summary_digest = if tamper_summary_digest {
+        sha256_hex(b"a different summary")
+    } else {
+        sha256_hex(summary.as_bytes())
+    };
+    let evidence = AgentEvent::ContextCompressed {
+        provider_call: 1,
+        strategy_version: 1,
+        range_start: 1,
+        range_end: 3,
+        replaced_digest: sha256_hex(&replaced),
+        summary,
+        summary_digest,
+        view_digest: sha256_hex(&serde_json::to_vec(&compressed).expect("messages must serialize")),
+        before_tokens: 100,
+        after_tokens: 50,
+        trigger: "threshold".to_owned(),
+        summary_provider: "host-provider".to_owned(),
+        summary_model: Some("test-model".to_owned()),
+    };
+    append(
+        store,
+        &traced_agent(&turn_id, &session, 1, evidence),
+        None,
+        base + 3,
+    );
+
+    let delta = AgentEvent::ModelDelta {
+        text: "done".to_owned(),
+    };
+    append(
+        store,
+        &traced_agent(&turn_id, &session, 1, delta.clone()),
+        Some((&session, &delta)),
+        base + 4,
+    );
+
+    let round_finished = AgentEvent::RoundFinished {
+        round: 1,
+        usage: Some(TokenUsage::new(5, 2)),
+    };
+    append(
+        store,
+        &traced_agent(&turn_id, &session, 1, round_finished.clone()),
+        Some((&session, &round_finished)),
+        base + 5,
+    );
+
+    let session_ended = AgentEvent::SessionEnded {
+        session_id: session.clone(),
+        reason: SessionEndReason::Completed,
+    };
+    append(
+        store,
+        &traced_agent(&turn_id, &session, 1, session_ended.clone()),
+        Some((&session, &session_ended)),
+        base + 6,
+    );
+
+    append(
+        store,
+        &TraceEvent::new(
+            turn_id,
+            None,
+            None,
+            TracePayload::TurnEnded {
+                reason: SessionEndReason::Completed,
+            },
+        ),
+        None,
+        base + 7,
     );
 }
 
@@ -1464,4 +1681,11 @@ fn append(
     store
         .append_traced(trace, legacy, Timestamp::from_millis(millis))
         .expect("trace append should satisfy the storage contract");
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    Sha256::digest(bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
 }

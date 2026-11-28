@@ -264,6 +264,10 @@ impl EventStore {
     /// [`AgentEvent::PermissionDecided`], [`AgentEvent::ChildSessionStarted`],
     /// and [`AgentEvent::ChildSessionEnded`] are trace-only because replay does
     /// not re-run permission gates or child sessions.
+    /// [`AgentEvent::ContextCompressed`] is trace-only because it describes a
+    /// provider-call view that never rewrites the runtime transcript; writing it
+    /// to the legacy log would make recovery load an event replay cannot
+    /// reproduce.
     /// [`TracePayload::ChildAgent`] entries are always trace-only. When a
     /// legacy event is supplied, both writes commit in one transaction or
     /// neither does.
@@ -1141,7 +1145,84 @@ fn validate_envelope(trace: &TraceEvent) -> Result<(), EventStoreError> {
                 ));
             }
         }
-        TracePayload::Agent { .. } => {}
+        TracePayload::Agent { event } => {
+            if let AgentEvent::ContextCompressed {
+                provider_call,
+                strategy_version,
+                range_start,
+                range_end,
+                replaced_digest,
+                summary,
+                summary_digest,
+                view_digest,
+                before_tokens,
+                after_tokens,
+                trigger,
+                summary_provider,
+                ..
+            } = event
+            {
+                if trace.attempt.is_none() || trace.session_id.is_none() {
+                    return Err(invalid_error(
+                        &turn_id,
+                        0,
+                        "context-compression evidence must be attributed to an attempt and session",
+                    ));
+                }
+                if *provider_call == 0 {
+                    return Err(invalid_error(
+                        &turn_id,
+                        0,
+                        "context-compression evidence must name a one-based provider call",
+                    ));
+                }
+                if *strategy_version == 0 {
+                    return Err(invalid_error(
+                        &turn_id,
+                        0,
+                        "context-compression strategy version must be non-zero",
+                    ));
+                }
+                if range_start >= range_end {
+                    return Err(invalid_error(
+                        &turn_id,
+                        0,
+                        "context-compression range must be non-empty",
+                    ));
+                }
+                if summary.is_empty() {
+                    return Err(invalid_error(
+                        &turn_id,
+                        0,
+                        "context-compression evidence must include the summary message",
+                    ));
+                }
+                if !is_sha256_hex(replaced_digest)
+                    || !is_sha256_hex(summary_digest)
+                    || !is_sha256_hex(view_digest)
+                {
+                    return Err(invalid_error(
+                        &turn_id,
+                        0,
+                        "context-compression digests must be lowercase SHA-256 hex",
+                    ));
+                }
+                if before_tokens <= after_tokens {
+                    return Err(invalid_error(
+                        &turn_id,
+                        0,
+                        "context compression must reduce the estimated token count",
+                    ));
+                }
+                if trigger.is_empty() || summary_provider.is_empty() {
+                    return Err(invalid_error(
+                        &turn_id,
+                        0,
+                        "context-compression evidence must name its trigger and summary provider",
+                    ));
+                }
+            }
+        }
         TracePayload::ChildAgent { call_id, event } => {
             if call_id.is_empty() {
                 return Err(invalid_error(
@@ -1188,6 +1269,14 @@ fn validate_envelope(trace: &TraceEvent) -> Result<(), EventStoreError> {
     Ok(())
 }
 
+/// Returns whether `value` is a lowercase SHA-256 hex digest.
+fn is_sha256_hex(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
 /// Enforces the relationship between a trace entry and its legacy mirror.
 fn validate_legacy_mirror(
     trace: &TraceEvent,
@@ -1197,13 +1286,13 @@ fn validate_legacy_mirror(
     match (&trace.payload, legacy) {
         (
             TracePayload::Agent {
-                event: AgentEvent::AcceptanceFailed { .. },
+                event: AgentEvent::AcceptanceFailed { .. } | AgentEvent::ContextCompressed { .. },
             },
             Some(_),
         ) => Err(invalid_error(
             &turn_id,
             0,
-            "an acceptance failure must be trace-only",
+            "this agent event must be trace-only",
         )),
         (TracePayload::Agent { event }, Some((session_id, legacy_event))) => {
             if Some(session_id) != trace.session_id.as_ref() {
@@ -1229,6 +1318,7 @@ fn validate_legacy_mirror(
                     | AgentEvent::PermissionDecided { .. }
                     | AgentEvent::ChildSessionStarted { .. }
                     | AgentEvent::ChildSessionEnded { .. }
+                    | AgentEvent::ContextCompressed { .. }
             ) {
                 return Ok(());
             }

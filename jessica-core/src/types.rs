@@ -407,6 +407,44 @@ pub enum AgentEvent {
         /// Child tool calls whose result was an error.
         tool_errors: u32,
     },
+    /// The engine replaced an older message range with a summary for one
+    /// provider call.
+    ///
+    /// This event is trace-only: it is never written to the legacy event log,
+    /// never broadcast to observers, and never rewrites the runtime transcript.
+    /// It carries the exact summary message and enough digests for replay to
+    /// reconstruct the compressed request without calling the provider again.
+    ContextCompressed {
+        /// One-based provider-call sequence within the attempt.
+        provider_call: u64,
+        /// Version of the context selection and summary strategy.
+        strategy_version: u16,
+        /// Start index, inclusive, in the uncompressed message view.
+        range_start: u64,
+        /// End index, exclusive, in the uncompressed message view.
+        range_end: u64,
+        /// Lowercase hex SHA-256 of the JSON-serialized replaced messages.
+        replaced_digest: String,
+        /// Exact content of the system message inserted in place of the range.
+        summary: String,
+        /// Lowercase hex SHA-256 of the summary content bytes.
+        summary_digest: String,
+        /// Lowercase hex SHA-256 of the JSON-serialized compressed message view.
+        view_digest: String,
+        /// Estimated prompt tokens before compression.
+        before_tokens: u64,
+        /// Estimated prompt tokens after compression.
+        after_tokens: u64,
+        /// Stable trigger reason; version 1 uses `threshold`.
+        trigger: String,
+        /// Stable identifier for the summary provider.
+        ///
+        /// The frozen provider contract exposes no vendor or model identity, so
+        /// this build records `host-provider` and leaves `summary_model` unset.
+        summary_provider: String,
+        /// Model that produced the summary, when the provider exposes it.
+        summary_model: Option<String>,
+    },
 }
 
 impl AgentEvent {
@@ -414,9 +452,11 @@ impl AgentEvent {
     ///
     /// A version-2 event cannot appear in a version-1 trace. An empty
     /// [`AgentEvent::SessionStarted`] remains version-1 compatible because old
-    /// JSON simply omitted its `messages` field.
+    /// JSON simply omitted its `messages` field. Context-compression evidence
+    /// requires version 4.
     pub fn required_trace_schema_version(&self) -> u16 {
         match self {
+            Self::ContextCompressed { .. } => 4,
             Self::SessionStarted { messages, .. } if messages.is_empty() => 1,
             Self::SessionStarted { .. }
             | Self::RoundStarted { .. }
@@ -659,6 +699,24 @@ mod tests {
                 },
                 "child_session_ended",
             ),
+            (
+                AgentEvent::ContextCompressed {
+                    provider_call: 2,
+                    strategy_version: 1,
+                    range_start: 1,
+                    range_end: 3,
+                    replaced_digest: "a".repeat(64),
+                    summary: "[jessica:compressed-context]\nsummary".into(),
+                    summary_digest: "b".repeat(64),
+                    view_digest: "c".repeat(64),
+                    before_tokens: 100,
+                    after_tokens: 40,
+                    trigger: "threshold".into(),
+                    summary_provider: "host-provider".into(),
+                    summary_model: None,
+                },
+                "context_compressed",
+            ),
         ];
 
         for (event, tag) in events {
@@ -773,6 +831,27 @@ mod tests {
                 "{event:?} must be rejected by a v1 trace"
             );
         }
+
+        let v4 = AgentEvent::ContextCompressed {
+            provider_call: 1,
+            strategy_version: 1,
+            range_start: 1,
+            range_end: 2,
+            replaced_digest: "a".repeat(64),
+            summary: "summary".into(),
+            summary_digest: "b".repeat(64),
+            view_digest: "c".repeat(64),
+            before_tokens: 10,
+            after_tokens: 5,
+            trigger: "threshold".into(),
+            summary_provider: "host-provider".into(),
+            summary_model: None,
+        };
+        assert_eq!(
+            v4.required_trace_schema_version(),
+            4,
+            "compression evidence must be rejected by every older trace schema"
+        );
     }
 
     #[test]

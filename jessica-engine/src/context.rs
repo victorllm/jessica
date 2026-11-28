@@ -12,13 +12,18 @@
 //! same provider, uses a fixed prompt, exposes no tools, and is bounded by a
 //! timeout and `summary_max_tokens`. A failed, timed-out, or empty summary
 //! leaves the original context untouched. The compressed view exists only for
-//! the current provider call; the runtime transcript and trace are never
-//! rewritten.
+//! the current provider call; the runtime transcript is never rewritten.
 //!
-//! Compression is opt-in and disabled by default. This build does not record
-//! the summary in the turn trace, so a compressed request cannot yet be
-//! reproduced by replay. Trace evidence is a later task; until it lands,
-//! enabling compression is an experimental choice.
+//! Every compressed call records an [`AgentEvent::ContextCompressed`] through
+//! the turn's producer-side event sink before the provider is called. The event
+//! carries the exact summary message, the replaced range, and digests of the
+//! replaced messages and full compressed view, which lets replay rebuild the
+//! request without another provider call. If no trace sink is installed, the
+//! wrapper is not installed and compression is not applied: the engine never
+//! sends a compressed request it cannot account for.
+//!
+//! Compression is opt-in and disabled by default. Summary content is persisted
+//! in the trace and carries the same privacy sensitivity as ordinary messages.
 //!
 //! When [`ContextConfig::enabled`] is false the wrapper is not installed at all.
 
@@ -26,14 +31,16 @@ use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::ops::Range;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use futures::StreamExt;
+use jessica_core::events::EventSink;
 use jessica_core::llm::{LlmError, LlmEvent, LlmProvider, LlmStream};
 use jessica_core::tool::ToolSchema;
-use jessica_core::types::{Message, Role, TokenUsage};
+use jessica_core::types::{AgentEvent, Message, Role, TokenUsage};
 use sha2::{Digest, Sha256};
 
 use crate::config::ContextConfig;
@@ -53,6 +60,14 @@ const MIN_CALIBRATION: f64 = 0.25;
 const MAX_CALIBRATION: f64 = 4.0;
 /// Marker that identifies a system-provided compressed-context message.
 pub(crate) const COMPRESSED_CONTEXT_MARKER: &str = "[jessica:compressed-context]";
+/// Version of the range-selection and summary strategy recorded in the trace.
+const CONTEXT_STRATEGY_VERSION: u16 = 1;
+/// Stable trigger reason recorded when compression is threshold-driven.
+const CONTEXT_TRIGGER_THRESHOLD: &str = "threshold";
+/// Stable provider label recorded in compression evidence.
+///
+/// The frozen [`LlmProvider`] contract exposes no vendor or model identity.
+const SUMMARY_PROVIDER_LABEL: &str = "host-provider";
 /// Fixed instruction for the summary request.
 const SUMMARY_PROMPT: &str = "You compress conversation history for an AI agent that must \
 continue the task. Preserve the user's goals and constraints, decisions already made, tool \
@@ -322,10 +337,44 @@ fn tool_pairs_are_intact(messages: &[Message], range: &Range<usize>) -> bool {
 /// Returns a digest of the messages that a summary would replace.
 fn digest_messages(messages: &[Message]) -> Option<[u8; 32]> {
     let bytes = serde_json::to_vec(messages).ok()?;
-    let digest = Sha256::digest(&bytes);
+    Some(digest_bytes(&bytes))
+}
+
+/// Returns the SHA-256 digest of `bytes`.
+fn digest_bytes(bytes: &[u8]) -> [u8; 32] {
+    let digest = Sha256::digest(bytes);
     let mut output = [0u8; 32];
     output.copy_from_slice(&digest);
-    Some(output)
+    output
+}
+
+/// Renders a digest as lowercase hexadecimal.
+fn digest_hex(digest: &[u8; 32]) -> String {
+    let mut encoded = String::with_capacity(64);
+    for byte in digest {
+        let _ = write!(encoded, "{byte:02x}");
+    }
+    encoded
+}
+
+/// The compressed view built for one provider call.
+struct CompressedView {
+    /// Messages sent to the provider.
+    messages: Vec<Message>,
+    /// Range in the uncompressed view replaced by `summary`.
+    range: Range<usize>,
+    /// Digest of the replaced messages.
+    replaced_digest: [u8; 32],
+    /// Exact system message content inserted in place of the range.
+    summary: String,
+    /// Digest of the summary content.
+    summary_digest: [u8; 32],
+    /// Digest of the full compressed message view.
+    view_digest: [u8; 32],
+    /// Estimated prompt tokens before compression.
+    before_tokens: u64,
+    /// Estimated prompt tokens after compression.
+    after_tokens: u64,
 }
 
 /// Renders the selected turns as plain text for the summary request.
@@ -403,23 +452,65 @@ pub(crate) struct ContextBudgetProvider {
     inner: Arc<dyn LlmProvider>,
     /// Shared budget for this turn.
     budget: Arc<ContextBudget>,
+    /// Producer-side sink that must accept compression evidence before a
+    /// compressed request is sent.
+    sink: Arc<dyn EventSink>,
+    /// One-based provider-call counter, reset at every acceptance attempt.
+    provider_call: AtomicU64,
 }
 
 impl ContextBudgetProvider {
-    /// Installs the context manager when `config` enables it, otherwise
-    /// returns the provider unchanged so the disabled path has no wrapper and
-    /// no side effects.
-    pub(crate) fn wrap(
+    /// Installs the context manager when `config` enables it and a trace sink
+    /// is available.
+    ///
+    /// Returns the original provider and no handle when compression is
+    /// disabled or cannot be recorded. Without trace evidence the engine never
+    /// compresses, so every compressed request is replayable.
+    pub(crate) fn install(
         inner: Arc<dyn LlmProvider>,
         config: &ContextConfig,
-    ) -> Arc<dyn LlmProvider> {
+        sink: Option<Arc<dyn EventSink>>,
+    ) -> (Arc<dyn LlmProvider>, Option<Arc<Self>>) {
         if !config.enabled {
-            return inner;
+            return (inner, None);
         }
-        Arc::new(Self {
+        let Some(sink) = sink else {
+            tracing::debug!(
+                "context compression is enabled but no trace sink is installed; \
+                 keeping the provider uncompressed"
+            );
+            return (inner, None);
+        };
+        let provider = Arc::new(Self {
             inner,
             budget: Arc::new(ContextBudget::new(config.clone())),
-        })
+            sink,
+            provider_call: AtomicU64::new(0),
+        });
+        (
+            Arc::clone(&provider) as Arc<dyn LlmProvider>,
+            Some(provider),
+        )
+    }
+
+    /// Resets the provider-call sequence before a new acceptance attempt.
+    pub(crate) fn begin_attempt(&self) {
+        self.provider_call.store(0, Ordering::Relaxed);
+    }
+
+    /// Returns the token-counted provider without context management.
+    ///
+    /// Delegated children use this provider so their compression cannot be
+    /// attributed to the parent attempt.
+    pub(crate) fn inner_provider(&self) -> Arc<dyn LlmProvider> {
+        Arc::clone(&self.inner)
+    }
+
+    /// Returns the next one-based provider-call number.
+    fn next_provider_call(&self) -> u64 {
+        self.provider_call
+            .fetch_add(1, Ordering::Relaxed)
+            .saturating_add(1)
     }
 
     /// Builds the compressed view for one provider call.
@@ -431,7 +522,7 @@ impl ContextBudgetProvider {
         &self,
         messages: &[Message],
         tools: &[ToolSchema],
-    ) -> Option<Vec<Message>> {
+    ) -> Option<CompressedView> {
         let range = match compression_range(messages, self.budget.config().keep_recent_turns) {
             Some(range) => range,
             None => {
@@ -472,9 +563,10 @@ impl ContextBudgetProvider {
             }
         };
 
+        let summary_content = summary_message(&summary).content;
         let mut compressed = Vec::with_capacity(messages.len() - range.len() + 1);
         compressed.extend_from_slice(&messages[..range.start]);
-        compressed.push(summary_message(&summary));
+        compressed.push(Message::system(summary_content.clone()));
         compressed.extend_from_slice(&messages[range.end..]);
 
         let before = estimate_tokens(messages, tools);
@@ -487,6 +579,7 @@ impl ContextBudgetProvider {
             );
             return None;
         }
+        let view_digest = digest_messages(&compressed)?;
         tracing::debug!(
             start = range.start,
             end = range.end,
@@ -495,7 +588,16 @@ impl ContextBudgetProvider {
             after,
             "compressed the oldest completed turns for this provider call"
         );
-        Some(compressed)
+        Some(CompressedView {
+            messages: compressed,
+            range,
+            replaced_digest: digest,
+            summary_digest: digest_bytes(summary_content.as_bytes()),
+            summary: summary_content,
+            view_digest,
+            before_tokens: before,
+            after_tokens: after,
+        })
     }
 
     /// Requests one summary for `messages` using the wrapped provider.
@@ -581,6 +683,7 @@ impl LlmProvider for ContextBudgetProvider {
         messages: &[Message],
         tools: &[ToolSchema],
     ) -> Result<LlmStream, LlmError> {
+        let provider_call = self.next_provider_call();
         let observation = self.budget.observe(messages, tools);
         let config = self.budget.config();
         tracing::debug!(
@@ -598,7 +701,45 @@ impl LlmProvider for ContextBudgetProvider {
 
         let sent = if observation.should_compress {
             match self.compressed_view(messages, tools).await {
-                Some(compressed) => Cow::Owned(compressed),
+                Some(view) => {
+                    let CompressedView {
+                        messages: compressed,
+                        range,
+                        replaced_digest,
+                        summary,
+                        summary_digest,
+                        view_digest,
+                        before_tokens,
+                        after_tokens,
+                    } = view;
+                    let event = AgentEvent::ContextCompressed {
+                        provider_call,
+                        strategy_version: CONTEXT_STRATEGY_VERSION,
+                        range_start: u64::try_from(range.start).unwrap_or(u64::MAX),
+                        range_end: u64::try_from(range.end).unwrap_or(u64::MAX),
+                        replaced_digest: digest_hex(&replaced_digest),
+                        summary,
+                        summary_digest: digest_hex(&summary_digest),
+                        view_digest: digest_hex(&view_digest),
+                        before_tokens,
+                        after_tokens,
+                        trigger: CONTEXT_TRIGGER_THRESHOLD.to_owned(),
+                        summary_provider: SUMMARY_PROVIDER_LABEL.to_owned(),
+                        summary_model: None,
+                    };
+                    match self.sink.emit(event).await {
+                        Ok(()) => Cow::Owned(compressed),
+                        Err(error) => {
+                            tracing::warn!(
+                                %error,
+                                provider_call,
+                                "context compression evidence was rejected; \
+                                 sending the original context"
+                            );
+                            Cow::Borrowed(messages)
+                        }
+                    }
+                }
                 None => Cow::Borrowed(messages),
             }
         } else {
@@ -626,6 +767,7 @@ mod tests {
     use std::collections::VecDeque;
     use std::sync::Mutex;
 
+    use jessica_core::events::EventSinkError;
     use jessica_core::types::{Role, ToolCall};
     use serde_json::json;
 
@@ -760,17 +902,63 @@ mod tests {
         }
     }
 
+    /// Sink double that records every accepted event.
+    #[derive(Default)]
+    struct RecordingSink {
+        /// Events accepted in emission order.
+        events: Mutex<Vec<AgentEvent>>,
+    }
+
+    impl RecordingSink {
+        /// Returns every accepted event.
+        fn events(&self) -> Vec<AgentEvent> {
+            self.events
+                .lock()
+                .expect("events mutex must not be poisoned")
+                .clone()
+        }
+    }
+
+    #[async_trait]
+    impl EventSink for RecordingSink {
+        async fn emit(&self, event: AgentEvent) -> Result<(), EventSinkError> {
+            self.events
+                .lock()
+                .expect("events mutex must not be poisoned")
+                .push(event);
+            Ok(())
+        }
+    }
+
+    /// Sink double that rejects every event.
+    struct FailingSink;
+
+    #[async_trait]
+    impl EventSink for FailingSink {
+        async fn emit(&self, _event: AgentEvent) -> Result<(), EventSinkError> {
+            Err(EventSinkError::new("sink unavailable"))
+        }
+    }
+
     /// Wraps a scripted provider and keeps a typed handle to its recordings.
     fn wrap_provider(
         budget: ContextBudget,
         replies: Vec<Reply>,
-    ) -> (Arc<ScriptedProvider>, ContextBudgetProvider) {
+    ) -> (
+        Arc<ScriptedProvider>,
+        Arc<ContextBudgetProvider>,
+        Arc<RecordingSink>,
+    ) {
         let inner = Arc::new(ScriptedProvider::new(replies));
-        let wrapped = ContextBudgetProvider {
-            inner: Arc::clone(&inner) as Arc<dyn LlmProvider>,
-            budget: Arc::new(budget),
-        };
-        (inner, wrapped)
+        let config = budget.config().clone();
+        let sink = Arc::new(RecordingSink::default());
+        let (_, provider) = ContextBudgetProvider::install(
+            Arc::clone(&inner) as Arc<dyn LlmProvider>,
+            &config,
+            Some(Arc::clone(&sink) as Arc<dyn EventSink>),
+        );
+        let provider = provider.expect("enabled context management must install a wrapper");
+        (inner, provider, sink)
     }
 
     /// Drains one provider stream.
@@ -932,6 +1120,8 @@ mod tests {
                 events: events.clone(),
             }),
             budget: Arc::clone(&budget),
+            sink: Arc::new(RecordingSink::default()),
+            provider_call: AtomicU64::new(0),
         };
         let mut stream = provider
             .stream_chat(&[user_message("abcdef")], &[])
@@ -969,17 +1159,28 @@ mod tests {
         }
 
         let inner: Arc<dyn LlmProvider> = Arc::new(UnusedProvider);
+        let sink = Arc::new(RecordingSink::default());
+        let sink: Arc<dyn EventSink> = sink;
+
         let disabled = ContextConfig::default();
-        let wrapped = ContextBudgetProvider::wrap(Arc::clone(&inner), &disabled);
+        let (wrapped, handle) =
+            ContextBudgetProvider::install(Arc::clone(&inner), &disabled, Some(Arc::clone(&sink)));
         assert!(
-            Arc::ptr_eq(&inner, &wrapped),
+            Arc::ptr_eq(&inner, &wrapped) && handle.is_none(),
             "disabled context management must return the original provider"
         );
 
-        let wrapped = ContextBudgetProvider::wrap(Arc::clone(&inner), &config());
+        let (wrapped, handle) =
+            ContextBudgetProvider::install(Arc::clone(&inner), &config(), Some(Arc::clone(&sink)));
         assert!(
-            !Arc::ptr_eq(&inner, &wrapped),
+            !Arc::ptr_eq(&inner, &wrapped) && handle.is_some(),
             "enabled context management must install a wrapper"
+        );
+
+        let (wrapped, handle) = ContextBudgetProvider::install(Arc::clone(&inner), &config(), None);
+        assert!(
+            Arc::ptr_eq(&inner, &wrapped) && handle.is_none(),
+            "an enabled manager without a trace sink must keep the provider uncompressed"
         );
     }
 
@@ -1015,7 +1216,7 @@ mod tests {
     #[tokio::test]
     async fn compression_replaces_only_the_oldest_completed_turns() {
         let budget = ContextBudget::new(compression_config());
-        let (inner, provider) = wrap_provider(
+        let (inner, provider, _sink) = wrap_provider(
             budget,
             vec![
                 Reply::Events(text_events("condensed history")),
@@ -1050,10 +1251,231 @@ mod tests {
         assert_eq!(calls[1].tools, tools);
     }
 
+    /// Returns the lowercase hexadecimal SHA-256 digest of `bytes`.
+    fn hex(bytes: &[u8]) -> String {
+        digest_hex(&digest_bytes(bytes))
+    }
+
+    #[tokio::test]
+    async fn compression_records_evidence_for_the_exact_view_sent() {
+        let budget = ContextBudget::new(compression_config());
+        let (inner, provider, sink) = wrap_provider(
+            budget,
+            vec![
+                Reply::Events(text_events("condensed history")),
+                Reply::Events(text_events("answer")),
+            ],
+        );
+        let messages = conversation();
+
+        drain(
+            provider
+                .stream_chat(&messages, &tools())
+                .await
+                .expect("the wrapped provider must start"),
+        )
+        .await;
+
+        let calls = inner.calls();
+        assert_eq!(calls.len(), 2, "one summary request and one model call");
+        let events = sink.events();
+        assert_eq!(events.len(), 1, "one record per compressed provider call");
+        let AgentEvent::ContextCompressed {
+            provider_call,
+            strategy_version,
+            range_start,
+            range_end,
+            replaced_digest,
+            summary,
+            summary_digest,
+            view_digest,
+            before_tokens,
+            after_tokens,
+            trigger,
+            summary_provider,
+            summary_model,
+        } = &events[0]
+        else {
+            panic!("the sink must receive compression evidence");
+        };
+
+        assert_eq!(*provider_call, 1);
+        assert_eq!(*strategy_version, CONTEXT_STRATEGY_VERSION);
+        assert_eq!(*range_start, 1);
+        assert_eq!(*range_end, 5);
+        assert_eq!(trigger, CONTEXT_TRIGGER_THRESHOLD);
+        assert_eq!(summary_provider, SUMMARY_PROVIDER_LABEL);
+        assert_eq!(*summary_model, None);
+        assert!(
+            summary.starts_with(COMPRESSED_CONTEXT_MARKER) && summary.contains("condensed history"),
+            "the record must carry the exact summary system message"
+        );
+        assert_eq!(
+            calls[1].messages[1],
+            Message::system(summary.clone()),
+            "the recorded summary must rebuild the sent system message"
+        );
+        assert_eq!(*summary_digest, hex(summary.as_bytes()));
+        assert_eq!(
+            *replaced_digest,
+            hex(&serde_json::to_vec(&messages[1..5]).expect("messages must serialize"))
+        );
+        assert_eq!(
+            *view_digest,
+            hex(&serde_json::to_vec(&calls[1].messages).expect("messages must serialize")),
+            "the view digest must cover the exact compressed request"
+        );
+        assert!(
+            *before_tokens > *after_tokens,
+            "recorded estimates must show a reduction"
+        );
+    }
+
+    #[tokio::test]
+    async fn compression_evidence_numbers_each_provider_call() {
+        let budget = ContextBudget::new(compression_config());
+        let (_inner, provider, sink) = wrap_provider(
+            budget,
+            vec![
+                Reply::Events(text_events("condensed history")),
+                Reply::Events(text_events("first answer")),
+                Reply::Events(text_events("second answer")),
+            ],
+        );
+        let messages = conversation();
+
+        for _ in 0..2 {
+            drain(
+                provider
+                    .stream_chat(&messages, &[])
+                    .await
+                    .expect("the wrapped provider must start"),
+            )
+            .await;
+        }
+
+        let events = sink.events();
+        assert_eq!(events.len(), 2, "each compressed call must be recorded");
+        let mut calls = Vec::new();
+        let mut summaries = Vec::new();
+        for event in &events {
+            if let AgentEvent::ContextCompressed {
+                provider_call,
+                summary,
+                ..
+            } = event
+            {
+                calls.push(*provider_call);
+                summaries.push(summary.clone());
+            }
+        }
+        assert_eq!(calls, vec![1, 2], "the counter is one-based and per call");
+        assert_eq!(
+            summaries[0], summaries[1],
+            "a cached summary must produce identical evidence"
+        );
+    }
+
+    #[tokio::test]
+    async fn begin_attempt_restarts_evidence_numbering() {
+        let budget = ContextBudget::new(compression_config());
+        let (_inner, provider, sink) = wrap_provider(
+            budget,
+            vec![
+                Reply::Events(text_events("condensed history")),
+                Reply::Events(text_events("first answer")),
+                Reply::Events(text_events("second answer")),
+            ],
+        );
+        let messages = conversation();
+
+        drain(
+            provider
+                .stream_chat(&messages, &[])
+                .await
+                .expect("the wrapped provider must start"),
+        )
+        .await;
+        provider.begin_attempt();
+        drain(
+            provider
+                .stream_chat(&messages, &[])
+                .await
+                .expect("the wrapped provider must start"),
+        )
+        .await;
+
+        let calls: Vec<u64> = sink
+            .events()
+            .iter()
+            .filter_map(|event| match event {
+                AgentEvent::ContextCompressed { provider_call, .. } => Some(*provider_call),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            calls,
+            vec![1, 1],
+            "a new acceptance attempt restarts provider-call numbering"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_rejected_evidence_event_keeps_the_original_context() {
+        let inner = Arc::new(ScriptedProvider::new(vec![
+            Reply::Events(text_events("condensed history")),
+            Reply::Events(text_events("answer")),
+        ]));
+        let sink: Arc<dyn EventSink> = Arc::new(FailingSink);
+        let (provider, handle) = ContextBudgetProvider::install(
+            Arc::clone(&inner) as Arc<dyn LlmProvider>,
+            &compression_config(),
+            Some(sink),
+        );
+        assert!(handle.is_some(), "compression must be installed");
+        let messages = conversation();
+
+        let events = drain(
+            provider
+                .stream_chat(&messages, &[])
+                .await
+                .expect("the wrapped provider must start"),
+        )
+        .await;
+
+        assert_eq!(events, text_events("answer"));
+        let calls = inner.calls();
+        assert_eq!(calls.len(), 2, "the summary request still ran");
+        assert_eq!(
+            calls[1].messages, messages,
+            "without accepted evidence the compressed view must not be sent"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_uncompressed_request_records_no_evidence() {
+        let budget = ContextBudget::new(config());
+        let (_inner, provider, sink) =
+            wrap_provider(budget, vec![Reply::Events(text_events("answer"))]);
+
+        drain(
+            provider
+                .stream_chat(&[user_message("abcdef")], &[])
+                .await
+                .expect("the wrapped provider must start"),
+        )
+        .await;
+
+        assert!(
+            sink.events().is_empty(),
+            "below the trigger there is nothing to record"
+        );
+    }
+
     #[tokio::test]
     async fn compression_preserves_the_system_memory_and_skill_prefix() {
         let budget = ContextBudget::new(compression_config());
-        let (inner, provider) = wrap_provider(
+        let (inner, provider, _sink) = wrap_provider(
             budget,
             vec![
                 Reply::Events(text_events("condensed history")),
@@ -1085,7 +1507,7 @@ mod tests {
     #[tokio::test]
     async fn compression_keeps_tool_calls_and_results_together() {
         let budget = ContextBudget::new(compression_config());
-        let (inner, provider) = wrap_provider(
+        let (inner, provider, _sink) = wrap_provider(
             budget,
             vec![
                 Reply::Events(text_events("condensed history")),
@@ -1136,7 +1558,8 @@ mod tests {
     #[tokio::test]
     async fn an_incomplete_tool_pair_fails_open() {
         let budget = ContextBudget::new(compression_config());
-        let (inner, provider) = wrap_provider(budget, vec![Reply::Events(text_events("answer"))]);
+        let (inner, provider, _sink) =
+            wrap_provider(budget, vec![Reply::Events(text_events("answer"))]);
         let messages = vec![
             Message::system("system prompt"),
             Message::user("old user"),
@@ -1170,7 +1593,7 @@ mod tests {
     #[tokio::test]
     async fn the_summary_request_is_tool_free_and_does_not_recurse() {
         let budget = ContextBudget::new(compression_config());
-        let (inner, provider) = wrap_provider(
+        let (inner, provider, _sink) = wrap_provider(
             budget,
             vec![
                 Reply::Events(text_events("summary")),
@@ -1237,7 +1660,7 @@ mod tests {
         for (label, reply) in scenarios {
             let budget = ContextBudget::new(compression_config())
                 .with_summary_timeout(Duration::from_millis(20));
-            let (inner, provider) =
+            let (inner, provider, _sink) =
                 wrap_provider(budget, vec![reply, Reply::Events(text_events("answer"))]);
             let messages = conversation();
 
@@ -1266,7 +1689,7 @@ mod tests {
             ..compression_config()
         };
         let budget = ContextBudget::new(context);
-        let (inner, provider) = wrap_provider(
+        let (inner, provider, _sink) = wrap_provider(
             budget,
             vec![
                 Reply::Events(text_events("你好世界")),
@@ -1294,7 +1717,7 @@ mod tests {
     #[tokio::test]
     async fn the_summary_is_reused_while_the_selected_range_is_unchanged() {
         let budget = ContextBudget::new(compression_config());
-        let (inner, provider) = wrap_provider(
+        let (inner, provider, _sink) = wrap_provider(
             budget,
             vec![
                 Reply::Events(text_events("summary")),
@@ -1340,8 +1763,13 @@ mod tests {
             enabled: false,
             ..compression_config()
         };
-        let wrapped =
-            ContextBudgetProvider::wrap(Arc::clone(&inner) as Arc<dyn LlmProvider>, &config);
+        let sink: Arc<dyn EventSink> = Arc::new(RecordingSink::default());
+        let (wrapped, handle) = ContextBudgetProvider::install(
+            Arc::clone(&inner) as Arc<dyn LlmProvider>,
+            &config,
+            Some(sink),
+        );
+        assert!(handle.is_none(), "disabled compression installs no wrapper");
         let messages = conversation();
 
         drain(
@@ -1374,7 +1802,7 @@ mod tests {
         // contribute 25 tokens; the last message contributes 4 + ceil(len / 3).
         let below = boundary_messages(28);
         assert_eq!(estimate_tokens(&below, &[]), 39);
-        let (inner, provider) = wrap_provider(
+        let (inner, provider, _sink) = wrap_provider(
             ContextBudget::new(config()),
             vec![Reply::Events(text_events("answer"))],
         );
@@ -1393,7 +1821,7 @@ mod tests {
 
         let at = boundary_messages(31);
         assert_eq!(estimate_tokens(&at, &[]), 40);
-        let (inner, provider) = wrap_provider(
+        let (inner, provider, _sink) = wrap_provider(
             ContextBudget::new(config()),
             vec![
                 Reply::Events(text_events("summary")),

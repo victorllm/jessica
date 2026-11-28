@@ -261,11 +261,20 @@ and a fixed prompt; both it and the main request are charged against
 Compression is fail-open: a provider error, timeout, empty summary, incomplete
 tool pair, or summary that does not reduce the estimate leaves the original
 context in place. It affects only the messages of the current provider call —
-the runtime transcript and trace keep the original history. This build does not
-record the summary in the turn trace, so replay cannot reproduce a compressed
-request; compression is therefore disabled by default and should be treated as
-experimental until trace evidence lands. The section is hot-reloadable and
-applies to the next turn.
+the runtime transcript and legacy event stream keep the original history.
+
+Every compressed provider call records a trace-only `ContextCompressed` event
+with the call number, strategy version, replaced range and digest, the exact
+summary system message, its digest, and the before/after estimates. Trace
+schema version 4 introduced this event; `trace verify --replay` uses the
+recorded summary to rebuild and check the compressed view, so it never calls a
+provider and never re-summarises. Missing evidence, a summary or range that
+does not match, or an unsent evidence event makes verification fail closed.
+Compressed requests are only sent when the turn has a trace sink: without one,
+compression is skipped and the original context is used. Summary text is stored
+in the trace and its exports with the same privacy as ordinary messages.
+Compression remains disabled by default; `enabled = false` turns it off
+entirely. The section is hot-reloadable and applies to the next turn.
 
 ## Tool catalog and exposure
 
@@ -815,12 +824,13 @@ jessica --config ~/.jessica/harness.toml trace verify --turn <turn_id> --expect 
 ```
 
 It checks structural completeness, v2 round/permission/child-session semantics,
-v3 nested child-agent evidence, and that every mirrored agent event still exists
-in the legacy event stream with the same session, timestamp, and payload. It also recomputes each turn's
+v3 nested child-agent evidence, v4 compression evidence, and that every mirrored
+agent event still exists in the legacy event stream with the same session,
+timestamp, and payload. It also recomputes each turn's
 SHA-256 hash chain from the stored column bytes, so an edited, deleted, or
 inserted trace row is reported as a structural failure instead of being
-verified. Trace schema version 3 is the current producer version; versions 1
-through 3 remain readable, while a version newer than the build is rejected.
+verified. Trace schema version 4 is the current producer version; versions 1
+through 4 remain readable, while a version newer than the build is rejected.
 `--turn` and `--all` are mutually exclusive; `--allow-open` accepts traces
 without a `turn_ended` marker but never accepts an invalid trace and is
 rejected with `--replay`.
@@ -842,6 +852,16 @@ counters match the observed prefix. Traces with lifecycle-only child evidence
 (for example version-2 traces or older version-3 producers) keep the earlier
 relaxed checks.
 
+Schema version 4 adds trace-only `context_compressed` evidence emitted before a
+provider call whose prompt was compressed. The event records the provider-call
+number, strategy version, replaced message range and digest, the exact summary
+system message, its digest, the full compressed-view digest, before/after token
+estimates, trigger, and summary provider/model. The verifier reconstructs the
+transcript from the trace, requires evidence inside an open round and before
+model output, and checks that the range, replaced digest, summary digest, and
+rebuilt view all match. A mismatch is a `context_evidence` problem and makes
+the turn invalid; replay is not attempted on invalid evidence.
+
 `--replay` accepts `--turn` or `--all` but cannot be combined with
 `--allow-open`. It rebuilds each fresh attempt from the trace's own bootstrap
 messages and recorded runtime events, drives the deterministic replay engine,
@@ -850,13 +870,16 @@ and requires the produced event sequence to match. Version-1 fresh traces use
 `AgentLoop` from the recorded checkpoint conversation; the first
 `round_started` supplies the checkpoint's completed-round offset, and replay
 uses the same total round budget so budget-exhaustion messages match. It covers
-closed fresh v1/v2/v3 traces ending `completed`, `error`, or on the max-rounds
-budget, plus closed single-attempt resumed v2/v3 traces with at least one model
+closed fresh v1–v4 traces ending `completed`, `error`, or on the max-rounds
+budget, plus closed single-attempt resumed v2–v4 traces with at least one model
 round; broader subsets report `unsupported` and exit `1` instead of being
-silently skipped. Nested child-agent entries are validated first and then
-ignored by replay: it never executes a delegated child or issues a child
-provider call, because the parent's recorded `delegate_task` tool result already
-reproduces the delegation boundary. `--all --replay` loads, verifies, and replays one turn at a
+silently skipped. Compression evidence is a replay input, not a replayed
+output: replay applies each recorded summary before the matching provider call,
+validates the reconstructed view, and never calls a provider or re-summarises.
+Unused, duplicate, misplaced, or tampered evidence fails the replay. Nested
+child-agent entries are validated first and then ignored by replay: it never
+executes a delegated child or issues a child provider call, because the parent's
+recorded `delegate_task` tool result already reproduces the delegation boundary. `--all --replay` loads, verifies, and replays one turn at a
 time so memory stays bounded by the largest single trace. A mismatch invalidates
 that turn and the batch continues; an unsupported but otherwise valid trace
 stays `ok` with `replay.status: "unsupported"`, and the run exits `1` naming the
@@ -869,13 +892,15 @@ error. `--json` emits a stable report with `report_version: 3`, per-turn
 statuses, per-turn `digest`, optional replay results, and machine-readable
 problem kinds.
 
-Child evidence is as sensitive as parent evidence: the child bootstrap contains
-the delegated task, and the trajectory records child model output, tool
-arguments, and tool results. These entries live in the same append-only trace
-database as the parent and appear in exported bundles, under the same access
-controls and retention. Trace retention and privacy deletion are not
-implemented yet, so treat the event database and every exported bundle as
-carrying the full child conversation.
+Child evidence and compression summaries are as sensitive as parent evidence:
+the child bootstrap contains the delegated task, the trajectory records child
+model output, tool arguments, and tool results, and compression evidence stores
+the exact model-written summary of earlier conversation. These entries live in
+the same append-only trace database as the parent and appear in exported
+bundles, under the same access controls and retention. Trace retention and
+privacy deletion are not implemented yet, so treat the event database and every
+exported bundle as carrying the full child conversation and every stored
+summary.
 
 Auditing requires event-store schema version 2, which adds the hash chain and
 backfills it for existing traces during migration. A version-1 database must be

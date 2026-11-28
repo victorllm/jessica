@@ -918,7 +918,7 @@ Artifact 存储：
 
 ### 9.2 Trace schema
 
-当前生产者版本 `TRACE_SCHEMA_VERSION = 3`，可读版本 1–3。
+当前生产者版本 `TRACE_SCHEMA_VERSION = 4`，可读版本 1–4。
 
 `TraceEvent` 是版本化信封：
 
@@ -932,12 +932,14 @@ Artifact 存储：
   - `ChildAgent { call_id, event }`（v3）
   - `Gap { skipped, reason }`：记录广播丢失，出现即表示证据不完整
 
+`AgentEvent::ContextCompressed`（v4）是 trace-only 证据，位于对应 provider 调用之前，记录调用序号、策略版本、被替换范围与 digest、完整摘要内容与 digest、压缩后视图 digest、前后估算 token、触发原因与摘要 provider/model。它不进入 legacy 事件流，也不广播。
+
 不变量：
 
 - 一个 trace 以 `turn_started` 开始；
 - 以 `turn_ended` 结束才算 closed；
 - 没有 terminal marker 的 trace 可读，但显式报告为不完整，绝不自动当作完整；
-- v1 trace 不得包含 v2-only 事件；v2 不得包含 `ChildAgent`；
+- v1 trace 不得包含 v2-only 事件；v2 不得包含 `ChildAgent`；v4 之前的 trace 不得包含 `ContextCompressed`；
 - 读取器拒绝比当前 build 更新的版本。
 
 ### 9.3 存储与哈希链
@@ -960,10 +962,10 @@ prev_hash  = 上一条 entry_hash；第一条为全零 genesis
 `jessica trace verify` 只读打开事件库，不创建、不迁移。检查三层：
 
 1. **结构完整性**：连续序号、信封与镜像列一致、开头/结尾 marker、closed 一致性；
-2. **v2/v3 语义**：attempt/session 归属、round 生命周期、权限决议、child-session 配对；
+2. **v2/v3/v4 语义**：attempt/session 归属、round 生命周期、权限决议、child-session 配对，以及压缩证据的顺序、范围、摘要与视图 digest；
 3. **镜像一致性**：每个镜像 agent 事件都能在 legacy 事件流中找到相同 session、timestamp、payload 的行（多重集匹配）。
 
-可选 `--replay` 再驱动确定性回放引擎，要求产出事件序列与记录一致；默认不执行回放。
+可选 `--replay` 再驱动确定性回放引擎，要求产出事件序列与记录一致；压缩证据作为 replay 输入在对应 provider 调用前应用，不调用 provider、不重新摘要，未使用或被篡改的证据 fail closed。默认不执行回放。
 
 其他证据命令：
 
@@ -989,7 +991,7 @@ prev_hash  = 上一条 entry_hash；第一条为全零 genesis
 - `--resume` 依赖 legacy 事件流 + bootstrap metadata；
 - trace 是审计证据，带有更完整的 turn 归属和哈希链；
 - ACP 恢复另有自己的会话索引（见第 14 节）；
-- 当前没有 trace 保留期和隐私删除机制；事件库和导出的 bundle 应视为包含完整对话与工具输出。
+- 当前没有 trace 保留期和隐私删除机制；事件库和导出的 bundle 应视为包含完整对话、工具输出、子 Agent 轨迹与压缩摘要正文。
 
 ---
 

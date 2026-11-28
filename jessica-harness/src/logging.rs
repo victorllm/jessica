@@ -54,5 +54,6 @@ fn event_name(event: &AgentEvent) -> &'static str {
         AgentEvent::AcceptanceFailed { .. } => "acceptance_failed",
         AgentEvent::Error { .. } => "error",
         AgentEvent::SessionEnded { .. } => "session_ended",
+        AgentEvent::ContextCompressed { .. } => "context_compressed",
     }
 }

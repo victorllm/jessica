@@ -28,8 +28,9 @@ max_result_bytes = 65_536
 # It is disabled by default. When enabled, the engine estimates the prompt
 # before each provider call, calibrates it from reported prompt-token usage,
 # and replaces the oldest completed turns with one system-provided summary
-# when the trigger is reached. The summary is not recorded in the turn trace
-# yet, so compression cannot be replayed and should be treated as experimental.
+# when the trigger is reached. Each compressed request records trace evidence
+# with the exact summary, so `trace verify --replay` can rebuild the provider
+# view without calling a model. Summary text is stored like any other message.
 [context]
 enabled = false
 max_context_tokens = 128_000

@@ -13,6 +13,11 @@
 //! excluded. Replay never re-runs a permission gate, child session, acceptance
 //! check, or CLI policy; their effects are already present in the recorded tool
 //! results and terminal reasons.
+//!
+//! [`AgentEvent::ContextCompressed`] is different: it is not compared as an
+//! output event, but it is passed into the replay engine so the engine can
+//! rebuild and validate the compressed view before each scripted provider call.
+//! Tampered or unused compression evidence fails the replay.
 
 use std::collections::BTreeMap;
 
@@ -124,7 +129,11 @@ pub(crate) async fn verify(entries: &[(u64, TraceEvent)]) -> ReplayOutcome {
 
     for attempt in &prepared.attempts {
         replayed += 1;
-        compared += attempt.events.len();
+        compared += attempt
+            .events
+            .iter()
+            .filter(|(_, event)| is_replayable(event))
+            .count();
         let stored = StoredSession {
             initial_messages: attempt.start.initial_messages().to_vec(),
             events: attempt
@@ -229,7 +238,8 @@ struct PreparedAttempt {
     start: AttemptStart,
     /// Terminal reason of the attempt's `SessionEnded`.
     reason: SessionEndReason,
-    /// Replayable events with their original trace sequences.
+    /// Replay inputs, including compression evidence, with their trace
+    /// sequences.
     events: Vec<(u64, AgentEvent)>,
 }
 
@@ -249,7 +259,7 @@ fn prepare(entries: &[(u64, TraceEvent)]) -> Result<Prepared, String> {
         return Err("the trace has no entries".to_owned());
     }
     let version = entries[0].1.schema_version;
-    if !(1..=3).contains(&version) {
+    if !(1..=4).contains(&version) {
         return Err(format!(
             "trace schema version {version} is not supported by replay"
         ));
@@ -398,7 +408,7 @@ fn prepare_attempt(
                 "attempt {number} contains a CLI `{kind:?}` budget event that replay cannot reproduce"
             ));
         }
-        if is_replayable(&event) {
+        if is_replay_input(&event) {
             events.push((seq, event));
         }
     }
@@ -564,8 +574,17 @@ fn is_replayable(event: &AgentEvent) -> bool {
         | AgentEvent::AcceptanceFailed { .. }
         | AgentEvent::PermissionDecided { .. }
         | AgentEvent::ChildSessionStarted { .. }
-        | AgentEvent::ChildSessionEnded { .. } => false,
+        | AgentEvent::ChildSessionEnded { .. }
+        | AgentEvent::ContextCompressed { .. } => false,
     }
+}
+
+/// Returns whether an event must enter the replay engine's input.
+///
+/// Compression evidence is not reproduced as output, but replay consumes it to
+/// validate the compressed provider view.
+fn is_replay_input(event: &AgentEvent) -> bool {
+    is_replayable(event) || matches!(event, AgentEvent::ContextCompressed { .. })
 }
 
 /// Compares one replay result with its recorded events.
@@ -574,7 +593,12 @@ fn compare_attempt(
     actual: &[AgentEvent],
     problems: &mut Vec<ReplayProblem>,
 ) {
-    let expected = &attempt.events;
+    let expected: Vec<(u64, &AgentEvent)> = attempt
+        .events
+        .iter()
+        .filter(|(_, event)| is_replayable(event))
+        .map(|(seq, event)| (*seq, event))
+        .collect();
     if expected.len() != actual.len() {
         problems.push(ReplayProblem::new(
             None,
@@ -587,7 +611,7 @@ fn compare_attempt(
         ));
     }
     for (index, ((seq, recorded), replayed)) in expected.iter().zip(actual).enumerate() {
-        if recorded != replayed {
+        if **recorded != *replayed {
             problems.push(ReplayProblem::new(
                 Some(*seq),
                 format!(
@@ -787,6 +811,56 @@ mod tests {
             AgentEvent::SessionEnded {
                 session_id: session.clone(),
                 reason,
+            },
+        )
+    }
+
+    /// Returns the lowercase hexadecimal SHA-256 digest of `bytes`.
+    fn hex(bytes: &[u8]) -> String {
+        use sha2::{Digest, Sha256};
+        let digest = Sha256::digest(bytes);
+        let mut encoded = String::with_capacity(64);
+        for byte in digest {
+            use std::fmt::Write as _;
+            let _ = write!(encoded, "{byte:02x}");
+        }
+        encoded
+    }
+
+    /// Builds compression evidence for `messages[start..end]`.
+    fn compression_event(
+        seq: u64,
+        attempt: u32,
+        session: &SessionId,
+        messages: &[Message],
+        start: usize,
+        end: usize,
+        provider_call: u64,
+    ) -> (u64, TraceEvent) {
+        let summary = "[jessica:compressed-context]\ncondensed history".to_owned();
+        let replaced = serde_json::to_vec(&messages[start..end]).expect("messages must serialize");
+        let mut compressed = Vec::with_capacity(messages.len() - (end - start) + 1);
+        compressed.extend_from_slice(&messages[..start]);
+        compressed.push(Message::system(summary.clone()));
+        compressed.extend_from_slice(&messages[end..]);
+        attempt_agent(
+            seq,
+            attempt,
+            session,
+            AgentEvent::ContextCompressed {
+                provider_call,
+                strategy_version: 1,
+                range_start: start as u64,
+                range_end: end as u64,
+                replaced_digest: hex(&replaced),
+                summary_digest: hex(summary.as_bytes()),
+                view_digest: hex(&serde_json::to_vec(&compressed).expect("messages must serialize")),
+                summary,
+                before_tokens: 100,
+                after_tokens: 20,
+                trigger: "threshold".to_owned(),
+                summary_provider: "host-provider".to_owned(),
+                summary_model: None,
             },
         )
     }
@@ -1042,6 +1116,99 @@ mod tests {
         assert_eq!(
             outcome.verification.events, 8,
             "policy, permission, and child events are excluded"
+        );
+    }
+
+    #[tokio::test]
+    async fn compression_evidence_is_validated_replay_input_not_output() {
+        let session = session("session-a");
+        let bootstrap = vec![Message::user("do it")];
+        let entries = vec![
+            started(TraceTurnMode::Fresh),
+            session_started(2, 1, &session, "do it"),
+            attempt_agent(3, 1, &session, AgentEvent::RoundStarted { round: 1 }),
+            compression_event(4, 1, &session, &bootstrap, 0, 1, 1),
+            attempt_agent(
+                5,
+                1,
+                &session,
+                AgentEvent::ModelDelta {
+                    text: "answer".to_owned(),
+                },
+            ),
+            attempt_agent(
+                6,
+                1,
+                &session,
+                AgentEvent::RoundFinished {
+                    round: 1,
+                    usage: None,
+                },
+            ),
+            session_ended(7, 1, &session, SessionEndReason::Completed),
+            ended(8, SessionEndReason::Completed),
+        ];
+
+        let outcome = verify(&entries).await;
+
+        assert_eq!(outcome.verification.status, ReplayStatus::Ok, "{outcome:?}");
+        assert_eq!(
+            outcome.verification.events, 5,
+            "compression evidence is replay input and is never compared as output"
+        );
+        assert!(outcome.problems.is_empty(), "{outcome:?}");
+    }
+
+    #[tokio::test]
+    async fn tampered_compression_evidence_fails_the_replay() {
+        let session = session("session-a");
+        let bootstrap = vec![Message::user("do it")];
+        let (seq, mut trace) = compression_event(4, 1, &session, &bootstrap, 0, 1, 1);
+        if let TracePayload::Agent {
+            event: AgentEvent::ContextCompressed { summary, .. },
+        } = &mut trace.payload
+        {
+            *summary = "tampered".to_owned();
+        }
+        let entries = vec![
+            started(TraceTurnMode::Fresh),
+            session_started(2, 1, &session, "do it"),
+            attempt_agent(3, 1, &session, AgentEvent::RoundStarted { round: 1 }),
+            (seq, trace),
+            attempt_agent(
+                5,
+                1,
+                &session,
+                AgentEvent::ModelDelta {
+                    text: "answer".to_owned(),
+                },
+            ),
+            attempt_agent(
+                6,
+                1,
+                &session,
+                AgentEvent::RoundFinished {
+                    round: 1,
+                    usage: None,
+                },
+            ),
+            session_ended(7, 1, &session, SessionEndReason::Completed),
+            ended(8, SessionEndReason::Completed),
+        ];
+
+        let outcome = verify(&entries).await;
+
+        assert_eq!(
+            outcome.verification.status,
+            ReplayStatus::Mismatch,
+            "{outcome:?}"
+        );
+        assert!(
+            outcome
+                .problems
+                .iter()
+                .any(|problem| problem.message.contains("summary digest")),
+            "{outcome:?}"
         );
     }
 

@@ -2974,7 +2974,7 @@ Phase 12 任务序列（依赖顺序；每项仍须单独确认后实施）：
 | --- | --- | --- | --- | --- | --- |
 | **12.1** | 上下文预算、`[context]` 配置与观测 | 否 | 无 | v0.12.0 | ☑ |
 | **12.2** | 压缩策略与消息选择（默认关闭） | 否 | 无 | 12.1 | ☑ |
-| **12.3** | 压缩轨迹证据与 replay（需 core 审批） | **是** | 无 | 12.2 | ☐ |
+| **12.3** | 压缩轨迹证据与 replay（需 core 审批） | **是** | 无 | 12.2 | ☑ |
 | **12.4** | 缓存友好前缀与 provider 缓存（可选） | 否 | 无 | 12.1 | ☐ |
 | **12.5** | 长会话 E2E、resume 与文档 | 否 | 无 | 12.3/12.4 | ☐ |
 | **12.6** | 发布 v0.13.0 | 否 | 无 | 12.5 | ☐ |
@@ -3032,7 +3032,7 @@ Task 12.2（2026-11-28 规划，2026-11-29 完成）：压缩策略与消息选�
 - 验收：`cargo fmt --check` 通过；`cargo clippy --workspace --all-targets -- -D warnings` 通过；`cargo test --workspace` 全部通过（engine lib 167 项、CLI bin 309 项、其余 crate 与 E2E 全绿）；`cargo tree -p jessica-engine --edges normal` 仅含 core/runtime/harness/memory；`cargo run -p jessica-engine --example governed_turn` 完成并输出 12 个 durable events；`RUSTDOCFLAGS="-D warnings" cargo doc -p jessica-engine --no-deps` 通过。
 - 偏离/说明：1) 沿用已冻结的 `ContextConfig`，把 `enabled` 的语义从“仅观测”扩展为“观测 + 压缩”，未新增公开项；默认值仍为 `false`，若用户认为这属于需单独批准的语义变更，12.3 前可回退为内部开关；2) provider 包装顺序由 12.1 的 context 内层改为 context 外层，以便摘要 usage 进入预算且结构上禁止递归；3) `summary_max_tokens` 只能在收集后截断，无法限制 provider 实际生成量，已在公开字段文档中说明；4) 摘要超时为内部 30 秒常量，未新增公开配置字段；5) 增加 per-turn 摘要缓存以避免同一 turn 内每轮重复摘要，缓存不跨 turn/resume 复用。
 
-Task 12.3（2026-11-28 规划，未开始；需 core 审批）：压缩轨迹证据与 replay
+Task 12.3（2026-11-28 规划，2026-11-29 完成；core 变更已获用户批准）：压缩轨迹证据与 replay
 
 范围与约束：
 
@@ -3045,6 +3045,20 @@ Task 12.3（2026-11-28 规划，未开始；需 core 审批）：压缩轨迹证
 - 不新增第三方 crate；不改变 CLI/ACP 用户可见输出，除非 trace verify 报告按设计新增字段。
 
 完成标准：压缩 trace verify/replay 逐事件一致且零 provider/tool 调用；篡改摘要/范围/digest 失败；缺失证据失败；v1–v3 回归；fmt/clippy/test 全绿。
+
+完成记录（2026-11-29，实际耗时约 2 小时，跨上下文估算）：
+
+- 审批：用户明确批准 v4 方案：`AgentEvent::ContextCompressed` 仅进 trace（不进 legacy 事件流、不广播），完整摘要内容写入 trace，trace schema 3→4，本轮关闭子 Agent 压缩。
+- core：`AgentEvent::ContextCompressed` 携带 `provider_call`、`strategy_version`、`range_start/range_end`、`replaced_digest`、完整 `summary`、`summary_digest`、`view_digest`、`before_tokens/after_tokens`、`trigger`、`summary_provider`、`summary_model`；`required_trace_schema_version` 返回 4。`TRACE_SCHEMA_VERSION = 4`，`MIN_SUPPORTED_TRACE_SCHEMA_VERSION` 仍为 1；v1–v3 可读，未来版本拒绝。
+- 证据产生：`ContextBudgetProvider` 仅在 `install` 收到 trace sink 时包装 provider；无 sink 时压缩完全不发生，保证不存在“已发送但不可 replay”的压缩请求。压缩成功后在对应 provider 调用前发出证据，只有 `sink.emit` 成功才使用压缩视图；发送失败则保留原上下文。证据按 attempt 内的 provider 调用序号编号，`begin_attempt` 重置。
+- 一致性：证据记录实际插入的完整系统摘要消息，不在 verifier/replay 中重新生成标记；`replaced_digest` 为被替换消息 JSON 的 SHA-256，`view_digest` 为压缩后完整消息视图 JSON 的 SHA-256，摘要自身另有 `summary_digest`。
+- 存储：`jessica-memory` 只接受 trace-only 证据（legacy mirror 被拒绝）；要求 attempt/session、非零 `provider_call`、`strategy_version`、合法范围、非空摘要、三个小写 SHA-256 digest、`before_tokens > after_tokens`、非空 trigger/provider；非法事件整体回滚。
+- replay：`ContextEvidence` 按 provider_call 收集并拒绝重复；每个 provider 调用前用记录中的摘要重建视图，并校验策略版本、trigger、provider、范围、摘要、replaced/view digest 与估算下降；未消费、重复、位置错误或篡改的证据 fail closed。`ScriptedProvider` 保持零 provider/tool 调用，摘要证据不作为 replay 输出比较。
+- verifier/CLI：`trace verify` 从 trace 重建 transcript，按 round 校验证据顺序（必须在 open round 内、模型输出之前），并校验归属、调用序号、范围、摘要与视图 digest；`trace replay` 将证据作为 replay 输入而不是输出，v1–v4 均接受。CLI/ACP 用户可见输出除 trace verifier 的新 problem kind 外不变。
+- 子 Agent：`GovernedProvider::child_provider()` 返回不含 context decorator 的内层 provider，子 Agent 本轮不压缩；journal 拒绝子轨迹携带 `ContextCompressed`（parent-only）。
+- 测试：workspace 全绿（engine lib 178、CLI bin 313）；engine context 24、journal 21、replay 10 含新证据测试；memory trace_store 24；CLI trace_verify 23、trace_replay 16；新增真实二进制 E2E：有效压缩轨迹 replay 为 `events=5` 且零 provider，篡改摘要 digest 被 verifier 以 `context_evidence` 拒绝；CLI trace E2E 的 schema 断言升为 4，v1 replay 回归保持。
+- 验收：`cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`、`cargo tree -p jessica-engine --edges normal`、`cargo run -p jessica-engine --example governed_turn`、`RUSTDOCFLAGS="-D warnings" cargo doc -p jessica-engine --no-deps` 全绿（详见会话验收输出）。
+- 偏离/说明：1) 压缩从 12.2 的“无 trace 也可运行”收紧为“无 trace sink 不压缩”，并关闭子 Agent 压缩，均按本轮批准范围执行；2) 摘要以完整正文持久化而非外部引用，满足离线 replay 并明确与普通消息同等隐私；3) verifier 在缺失 transcript 时会从匹配 session 的 `turn_start` 播种，仅用于兼容不含 `SessionStarted` 的旧轨迹，压缩证据仍要求匹配的 transcript；4) 12.2 文档中“delegation 复用压缩视图”的描述已随实现更正；5) 长会话多次压缩、resume 与脚本化 SSE E2E 留给 12.5。
 
 Task 12.4（2026-11-28 规划，未开始；可选）：缓存友好前缀与 provider 缓存
 

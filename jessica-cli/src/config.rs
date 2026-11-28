@@ -1272,9 +1272,11 @@ impl BudgetConfig {
 /// total tokens charged across a turn. Disabled by default. Enabling it makes
 /// the engine estimate the prompt before each provider call and, when the
 /// configured trigger is reached, replace the oldest completed turns with one
-/// system-provided summary for that request. The summary is not recorded in
-/// the turn trace in this build, so compression is experimental and cannot be
-/// replayed until trace evidence is added.
+/// system-provided summary for that request. Each compressed request records
+/// trace evidence containing the exact summary and the range it replaced, so
+/// `trace verify --replay` can rebuild the provider view without calling a
+/// model; compression is not applied when the turn has no trace sink. The
+/// summary is persisted with the same privacy as ordinary messages.
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ContextConfig {

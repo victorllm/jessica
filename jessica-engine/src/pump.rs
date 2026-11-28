@@ -487,6 +487,7 @@ impl EventPump {
             | AgentEvent::PermissionDecided { .. }
             | AgentEvent::ChildSessionStarted { .. }
             | AgentEvent::ChildSessionEnded { .. }
+            | AgentEvent::ContextCompressed { .. }
             | AgentEvent::PolicyDenied { .. }
             | AgentEvent::BudgetExceeded { .. }
             | AgentEvent::AcceptanceFailed { .. }
@@ -521,7 +522,8 @@ impl EventPump {
             | AgentEvent::RoundFinished { .. }
             | AgentEvent::PermissionDecided { .. }
             | AgentEvent::ChildSessionStarted { .. }
-            | AgentEvent::ChildSessionEnded { .. } => {}
+            | AgentEvent::ChildSessionEnded { .. }
+            | AgentEvent::ContextCompressed { .. } => {}
             AgentEvent::ModelDelta { text } => {
                 console.inline(text);
             }

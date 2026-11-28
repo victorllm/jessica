@@ -319,11 +319,13 @@ pub enum ContextConfigError {
 /// request uses the same provider without tools, and both the summary and the
 /// main request are charged against [`Budget::max_tokens`].
 ///
-/// Compression is disabled by default and experimental in this build: the
-/// summary is not recorded in the turn trace, so replay cannot reproduce a
-/// compressed request until trace evidence is added. Only the current provider
-/// call sees the compressed view; the runtime transcript and legacy event
-/// stream keep the original messages.
+/// Compression is disabled by default. Every compressed provider call records
+/// a trace-only `AgentEvent::ContextCompressed` carrying the exact summary and
+/// the evidence needed to rebuild the view that was sent, and compression is
+/// not applied at all when the turn has no trace sink. Only the current
+/// provider call sees the compressed view; the runtime transcript and legacy
+/// event stream keep the original messages. The summary is persisted with the
+/// same privacy as ordinary messages.
 ///
 /// ```
 /// use jessica_engine::ContextConfig;

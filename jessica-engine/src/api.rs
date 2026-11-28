@@ -398,10 +398,14 @@ impl Engine {
             GovernanceState::new(events.clone(), cancel.clone()).with_event_sink(sink.clone()),
         );
 
-        let provider = self.governed_provider(
+        let governed = self.governed_provider(
             Arc::clone(&governance),
             Arc::new(TokenBudgetGuard::new(self.config.budget().max_tokens)),
+            sink.clone(),
         );
+        if let Some(context) = &governed.context {
+            context.begin_attempt();
+        }
         let context = ToolContext {
             workspace_root: &workspace_root,
             cancellation: &cancel,
@@ -453,7 +457,7 @@ impl Engine {
         }
 
         let agent = jessica_runtime::AgentLoop::new(
-            provider,
+            governed.provider,
             Arc::new(registry),
             self.config.budget().clone(),
             events,
@@ -989,10 +993,13 @@ impl Engine {
         );
         let events = harness.events();
         let journal = TurnJournal::new(event_journal, cancel.clone());
+        let sink = journal.sink();
         let governance = Arc::new(
-            GovernanceState::new(events.clone(), cancel.clone()).with_event_sink(journal.sink()),
+            GovernanceState::new(events.clone(), cancel.clone()).with_event_sink(sink.clone()),
         );
-        let provider = self.governed_provider(Arc::clone(&governance), Arc::clone(&token_guard));
+        let governed =
+            self.governed_provider(Arc::clone(&governance), Arc::clone(&token_guard), sink);
+        let provider = Arc::clone(&governed.provider);
 
         let context = ToolContext {
             workspace_root,
@@ -1012,7 +1019,7 @@ impl Engine {
             self.add_delegation_tool(
                 &mut catalog,
                 &allowed,
-                Arc::clone(&provider),
+                governed.child_provider(),
                 &journal,
                 &events,
             )?;
@@ -1079,6 +1086,7 @@ impl Engine {
             pump,
             pump_task,
             stuck_guard,
+            context: governed.context,
         })
     }
 
@@ -1209,24 +1217,29 @@ impl Engine {
     /// management, in that order.
     ///
     /// The context manager is installed only when [`ContextConfig::enabled`]
-    /// is true; the disabled path returns the token-counted base provider
-    /// unchanged. Because the manager wraps the token-counting provider, both
-    /// the main request and any compression summary are charged against the
-    /// turn budget. A summary call uses the manager's inner provider, which has
-    /// no context manager of its own, so it cannot recursively compress.
+    /// is true and a trace sink can record compression evidence. Because the
+    /// manager wraps the token-counting provider, both the main request and any
+    /// compression summary are charged against the turn budget. A summary call
+    /// uses the manager's inner provider, which has no context manager of its
+    /// own, so it cannot recursively compress. Delegated children also use the
+    /// inner provider, so their requests are never attributed to the parent's
+    /// compression evidence.
     ///
     /// [`ContextConfig::enabled`]: crate::ContextConfig::enabled
     fn governed_provider(
         &self,
         governance: Arc<GovernanceState>,
         token_guard: Arc<TokenBudgetGuard>,
-    ) -> Arc<dyn LlmProvider> {
+        sink: Option<Arc<dyn EventSink>>,
+    ) -> GovernedProvider {
         let provider: Arc<dyn LlmProvider> = Arc::new(TokenCountingProvider::new(
             Arc::clone(&self.dependencies.provider),
             governance,
             token_guard,
         ));
-        ContextBudgetProvider::wrap(provider, self.config.context())
+        let (provider, context) =
+            ContextBudgetProvider::install(provider, self.config.context(), sink);
+        GovernedProvider { provider, context }
     }
 
     /// Wraps one host tool in the complete E1 governance chain.
@@ -1409,6 +1422,28 @@ impl Engine {
 /// System prompt used when an embedder does not supply a source.
 const DEFAULT_SYSTEM_PROMPT: &str = "You are Jessica, a deterministic coding agent.";
 
+/// The provider chain installed for one turn.
+struct GovernedProvider {
+    /// Provider used by the parent agent loop, including context compression.
+    provider: Arc<dyn LlmProvider>,
+    /// Context manager handle, absent when compression is disabled or cannot
+    /// be recorded.
+    context: Option<Arc<ContextBudgetProvider>>,
+}
+
+impl GovernedProvider {
+    /// Returns the token-counted provider without context compression.
+    ///
+    /// Delegated children must not appear in the parent attempt's compression
+    /// evidence, so they bypass the context wrapper.
+    fn child_provider(&self) -> Arc<dyn LlmProvider> {
+        match &self.context {
+            Some(context) => context.inner_provider(),
+            None => Arc::clone(&self.provider),
+        }
+    }
+}
+
 /// How a new attempt enters the agent loop.
 enum AttemptStart {
     /// A new session with a fresh conversation.
@@ -1440,6 +1475,8 @@ struct AttemptContext {
     stuck_guard: Arc<StuckDetectionGuard>,
     /// Producer-side journal for this turn.
     journal: Arc<TurnJournal>,
+    /// Context manager whose provider-call sequence is reset per attempt.
+    context: Option<Arc<ContextBudgetProvider>>,
     /// Cancellation token for the turn.
     cancel: CancellationToken,
 }
@@ -1454,6 +1491,7 @@ impl AttemptContext {
             governance: Arc::clone(&setup.governance),
             stuck_guard: Arc::clone(&setup.stuck_guard),
             journal: Arc::clone(&setup.journal),
+            context: setup.context.clone(),
             cancel: setup.cancel.clone(),
         }
     }
@@ -1479,6 +1517,8 @@ struct TurnSetup {
     pump_task: tokio::task::JoinHandle<()>,
     /// Stateful stuck guard reset per attempt.
     stuck_guard: Arc<StuckDetectionGuard>,
+    /// Context manager whose provider-call sequence is reset per attempt.
+    context: Option<Arc<ContextBudgetProvider>>,
 }
 
 impl TurnSetup {
@@ -1581,6 +1621,10 @@ async fn run_attempt(
             last_output: String::new(),
             reason: SessionEndReason::Error,
         };
+    }
+
+    if let Some(context) = &context.context {
+        context.begin_attempt();
     }
 
     context
@@ -3692,18 +3736,34 @@ mod tests {
             text_events("condensed older turns"),
             text_events("final answer"),
         ]));
-        let engine = build_engine(
-            Arc::clone(&provider) as Arc<dyn LlmProvider>,
-            Arc::new(EmptyTools),
-            run_config(&[], Vec::new(), 1_000).with_context(ContextConfig {
-                enabled: true,
-                max_context_tokens: 80,
-                reserve_output_tokens: 8,
-                compression_threshold: 0.5,
-                keep_recent_turns: 1,
-                summary_max_tokens: 50,
-            }),
-        );
+        let journal = Arc::new(RecordingJournal::default());
+        let engine = EngineBuilder::new()
+            .provider(Arc::clone(&provider) as Arc<dyn LlmProvider>)
+            .tool_provider(Arc::new(EmptyTools))
+            .event_journal(Arc::clone(&journal) as Arc<dyn EventJournal>)
+            .config(
+                EngineConfig::new(TracePolicy::Required)
+                    .with_budget(Budget::new(1_000, Duration::from_secs(1), 4))
+                    .with_policy(PolicyConfig {
+                        allowed_tools: Vec::new(),
+                        rules: Vec::new(),
+                    })
+                    .with_tools(ToolExecutionConfig {
+                        timeout: Duration::from_secs(1),
+                        max_args_bytes: None,
+                        max_result_bytes: 1024,
+                    })
+                    .with_context(ContextConfig {
+                        enabled: true,
+                        max_context_tokens: 80,
+                        reserve_output_tokens: 8,
+                        compression_threshold: 0.5,
+                        keep_recent_turns: 1,
+                        summary_max_tokens: 50,
+                    }),
+            )
+            .build()
+            .expect("the compression engine must assemble");
 
         let old_user = format!("old user 0 {}", "a".repeat(160));
         let old_answer = format!("old answer 0 {}", "b".repeat(160));
@@ -3768,6 +3828,31 @@ mod tests {
             "compression must not rewrite the runtime transcript"
         );
         assert_eq!(outcome.last_output, "final answer");
+
+        let evidence: Vec<(u64, String)> = journal
+            .trace()
+            .iter()
+            .filter_map(agent_event)
+            .filter_map(|event| match event {
+                AgentEvent::ContextCompressed {
+                    provider_call,
+                    summary,
+                    ..
+                } => Some((*provider_call, summary.clone())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            evidence.len(),
+            1,
+            "the compressed call must have exactly one trace record"
+        );
+        assert_eq!(evidence[0].0, 1, "the record names the provider call");
+        assert!(
+            sent.iter()
+                .any(|message| *message == Message::system(evidence[0].1.clone())),
+            "the recorded summary must be the system message the model received"
+        );
     }
 
     #[tokio::test]

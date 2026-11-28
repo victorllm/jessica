@@ -223,7 +223,7 @@ fn a_complete_turn_is_written_losslessly_and_reads_back_closed() {
 
     let raw: String = appended[3].payload_json().to_owned();
     let raw: serde_json::Value = serde_json::from_str(&raw).expect("payload must be JSON");
-    assert_eq!(raw["schema_version"], json!(3));
+    assert_eq!(raw["schema_version"], json!(4));
     assert_eq!(raw["attempt"], json!(1));
     assert_eq!(raw["session_id"], json!("cli-complete"));
     assert_eq!(raw["payload"]["kind"], json!("agent"));
@@ -412,7 +412,7 @@ fn child_agent_evidence_round_trips_as_trace_only_entries() {
         .expect("child payload should exist");
     let raw_payload: serde_json::Value =
         serde_json::from_str(&raw_payload).expect("payload must be JSON");
-    assert_eq!(raw_payload["schema_version"], json!(3));
+    assert_eq!(raw_payload["schema_version"], json!(4));
     assert_eq!(raw_payload["attempt"], json!(1));
     assert_eq!(raw_payload["session_id"], json!("child-session"));
     assert_eq!(raw_payload["payload"]["kind"], json!("child_agent"));
@@ -598,6 +598,251 @@ fn child_agent_envelopes_are_validated_before_storage() {
     );
 }
 
+/// Field overrides for compression evidence in storage tests.
+#[derive(Clone)]
+struct CompressionFields {
+    /// One-based provider call.
+    provider_call: u64,
+    /// Strategy version.
+    strategy_version: u16,
+    /// Replaced range start.
+    range_start: u64,
+    /// Replaced range end.
+    range_end: u64,
+    /// Digest of the replaced messages.
+    replaced_digest: String,
+    /// Exact summary system message.
+    summary: String,
+    /// Digest of the summary.
+    summary_digest: String,
+    /// Digest of the compressed view.
+    view_digest: String,
+    /// Estimate before compression.
+    before_tokens: u64,
+    /// Estimate after compression.
+    after_tokens: u64,
+    /// Trigger reason.
+    trigger: String,
+    /// Summary provider label.
+    summary_provider: String,
+    /// Summary model label.
+    summary_model: Option<String>,
+}
+
+impl CompressionFields {
+    /// Converts the fields into the recorded event.
+    fn event(&self) -> AgentEvent {
+        AgentEvent::ContextCompressed {
+            provider_call: self.provider_call,
+            strategy_version: self.strategy_version,
+            range_start: self.range_start,
+            range_end: self.range_end,
+            replaced_digest: self.replaced_digest.clone(),
+            summary: self.summary.clone(),
+            summary_digest: self.summary_digest.clone(),
+            view_digest: self.view_digest.clone(),
+            before_tokens: self.before_tokens,
+            after_tokens: self.after_tokens,
+            trigger: self.trigger.clone(),
+            summary_provider: self.summary_provider.clone(),
+            summary_model: self.summary_model.clone(),
+        }
+    }
+}
+
+/// Returns valid compression evidence fields.
+fn compression() -> CompressionFields {
+    CompressionFields {
+        provider_call: 1,
+        strategy_version: 1,
+        range_start: 1,
+        range_end: 3,
+        replaced_digest: "a".repeat(64),
+        summary: "[jessica:compressed-context]\ncondensed".to_owned(),
+        summary_digest: "b".repeat(64),
+        view_digest: "c".repeat(64),
+        before_tokens: 100,
+        after_tokens: 20,
+        trigger: "threshold".to_owned(),
+        summary_provider: "host-provider".to_owned(),
+        summary_model: None,
+    }
+}
+
+#[test]
+fn compression_evidence_is_validated_and_stored_as_trace_only() {
+    let mut store = EventStore::open_in_memory().expect("store should open");
+    let turn = TurnId::new("turn-compressed");
+    let session = SessionId::new("cli-compressed");
+    store
+        .append_traced(&started(&turn, &session), None, Timestamp::from_millis(1))
+        .expect("turn start");
+
+    let valid = compression().event();
+    let error = store
+        .append_traced(
+            &agent(&turn, 1, &session, valid.clone()),
+            Some((&session, &valid)),
+            Timestamp::from_millis(2),
+        )
+        .expect_err("compression evidence is trace-only");
+    assert!(
+        matches!(
+            &error,
+            EventStoreError::TraceInvalid { message, .. } if message.contains("trace-only")
+        ),
+        "unexpected error: {error:?}"
+    );
+
+    let stored = store
+        .append_traced(
+            &agent(&turn, 1, &session, valid.clone()),
+            None,
+            Timestamp::from_millis(3),
+        )
+        .expect("valid compression evidence must store");
+    assert_eq!(stored.event().payload.kind(), "agent");
+    assert_eq!(stored.seq(), 2);
+
+    let trace = store
+        .trace_turn(&turn)
+        .expect("trace should read")
+        .expect("trace should exist");
+    assert_eq!(
+        trace.events()[1].event().payload,
+        TracePayload::Agent { event: valid }
+    );
+}
+
+#[test]
+fn invalid_compression_evidence_is_rejected_without_partial_rows() {
+    let mut store = EventStore::open_in_memory().expect("store should open");
+    let turn = TurnId::new("turn-compressed-invalid");
+    let session = SessionId::new("cli-compressed-invalid");
+    store
+        .append_traced(&started(&turn, &session), None, Timestamp::from_millis(1))
+        .expect("turn start");
+
+    let missing_attempt = TraceEvent::new(
+        turn.clone(),
+        None,
+        Some(session.clone()),
+        TracePayload::Agent {
+            event: compression().event(),
+        },
+    );
+    let missing_session = TraceEvent::new(
+        turn.clone(),
+        Some(1),
+        None,
+        TracePayload::Agent {
+            event: compression().event(),
+        },
+    );
+    let mut cases = vec![
+        (
+            "missing attempt",
+            missing_attempt,
+            "attributed to an attempt and session",
+        ),
+        (
+            "missing session",
+            missing_session,
+            "attributed to an attempt and session",
+        ),
+    ];
+    let variants = [
+        (
+            "zero call",
+            CompressionFields {
+                provider_call: 0,
+                ..compression()
+            },
+            "one-based provider call",
+        ),
+        (
+            "zero strategy",
+            CompressionFields {
+                strategy_version: 0,
+                ..compression()
+            },
+            "strategy version must be non-zero",
+        ),
+        (
+            "empty range",
+            CompressionFields {
+                range_start: 3,
+                range_end: 3,
+                ..compression()
+            },
+            "range must be non-empty",
+        ),
+        (
+            "empty summary",
+            CompressionFields {
+                summary: String::new(),
+                ..compression()
+            },
+            "include the summary message",
+        ),
+        (
+            "uppercase digest",
+            CompressionFields {
+                replaced_digest: "A".repeat(64),
+                ..compression()
+            },
+            "lowercase SHA-256 hex",
+        ),
+        (
+            "no reduction",
+            CompressionFields {
+                after_tokens: 100,
+                ..compression()
+            },
+            "reduce the estimated token count",
+        ),
+        (
+            "empty trigger",
+            CompressionFields {
+                trigger: String::new(),
+                ..compression()
+            },
+            "name its trigger and summary provider",
+        ),
+        (
+            "empty provider",
+            CompressionFields {
+                summary_provider: String::new(),
+                ..compression()
+            },
+            "name its trigger and summary provider",
+        ),
+    ];
+    for (label, fields, expected) in variants {
+        cases.push((label, agent(&turn, 1, &session, fields.event()), expected));
+    }
+
+    for (label, trace, expected) in cases {
+        let error = store
+            .append_traced(&trace, None, Timestamp::from_millis(2))
+            .expect_err(label);
+        assert!(
+            matches!(&error, EventStoreError::TraceInvalid { message, .. } if message.contains(expected)),
+            "{label}: unexpected error {error:?}"
+        );
+    }
+
+    let trace = store
+        .trace_turn(&turn)
+        .expect("trace should read")
+        .expect("trace should exist");
+    assert_eq!(
+        trace.events().len(),
+        1,
+        "no invalid compression evidence may be stored"
+    );
+}
+
 #[test]
 fn an_unterminated_trace_is_readable_and_reports_incomplete() {
     let mut store = EventStore::open_in_memory().expect("store should open");
@@ -730,7 +975,7 @@ fn envelope_context_is_validated_before_storage() {
     ));
 
     let mut future = started(&turn, &session);
-    future.schema_version = 4;
+    future.schema_version = 5;
     let error = store
         .append_traced(&future, None, Timestamp::from_millis(2))
         .expect_err("an unknown schema version must be rejected");
@@ -901,7 +1146,7 @@ fn a_trace_append_and_its_legacy_mirror_roll_back_together() {
         .execute(
             "INSERT INTO trace_events \
              (turn_id, seq, schema_version, payload_kind, payload_json, timestamp) \
-             VALUES (?1, 3, 3, 'gap', '{}', 0)",
+             VALUES (?1, 3, 4, 'gap', '{}', 0)",
             [turn.as_str()],
         )
         .expect("the competing row should insert");
@@ -1233,7 +1478,7 @@ fn structurally_corrupt_traces_are_rejected_instead_of_partially_returned() {
         .execute(
             "INSERT INTO trace_events \
              (turn_id, seq, schema_version, payload_kind, event_type, payload_json, timestamp) \
-             VALUES (?1, 1, 3, 'agent', 'model_delta', ?2, 0)",
+             VALUES (?1, 1, 4, 'agent', 'model_delta', ?2, 0)",
             params![missing_start.as_str(), agent_payload],
         )
         .expect("row should insert");
@@ -1254,7 +1499,7 @@ fn structurally_corrupt_traces_are_rejected_instead_of_partially_returned() {
                 "INSERT INTO trace_events \
                  (turn_id, seq, schema_version, payload_kind, event_type, attempt, session_id, \
                   payload_json, timestamp) \
-                 VALUES (?1, ?2, 3, ?3, ?4, NULL, ?5, ?6, 0)",
+                 VALUES (?1, ?2, 4, ?3, ?4, NULL, ?5, ?6, 0)",
                 params![
                     gap_turn.as_str(),
                     seq,
@@ -1287,7 +1532,7 @@ fn structurally_corrupt_traces_are_rejected_instead_of_partially_returned() {
         .execute(
             "INSERT INTO trace_events \
              (turn_id, seq, schema_version, payload_kind, event_type, payload_json, timestamp) \
-             VALUES (?1, 1, 3, 'gap', NULL, ?2, 0)",
+             VALUES (?1, 1, 4, 'gap', NULL, ?2, 0)",
             params![wrong_kind_turn.as_str(), wrong_kind_payload],
         )
         .expect("row should insert");
@@ -1305,7 +1550,7 @@ fn structurally_corrupt_traces_are_rejected_instead_of_partially_returned() {
             "INSERT INTO trace_events \
              (turn_id, seq, schema_version, payload_kind, event_type, session_id, payload_json, \
               timestamp) \
-             VALUES (?1, 1, 3, 'turn_started', NULL, ?2, ?3, 0)",
+             VALUES (?1, 1, 4, 'turn_started', NULL, ?2, ?3, 0)",
             params![
                 wrong_closed_turn.as_str(),
                 session.as_str(),
@@ -1563,7 +1808,7 @@ fn traces_from_a_future_schema_version_are_rejected_on_read() {
     let turn = TurnId::new("turn-future-read");
     let session = SessionId::new("cli-future-read");
     let mut start = started(&turn, &session);
-    start.schema_version = 4;
+    start.schema_version = 5;
     connection
         .execute(
             "INSERT INTO trace_heads (turn_id, last_seq, closed, created_at) VALUES (?1, 1, 0, 0)",
@@ -1575,7 +1820,7 @@ fn traces_from_a_future_schema_version_are_rejected_on_read() {
             "INSERT INTO trace_events \
              (turn_id, seq, schema_version, payload_kind, event_type, session_id, payload_json, \
               timestamp) \
-             VALUES (?1, 1, 4, 'turn_started', NULL, ?2, ?3, 0)",
+             VALUES (?1, 1, 5, 'turn_started', NULL, ?2, ?3, 0)",
             params![
                 turn.as_str(),
                 session.as_str(),
@@ -1593,7 +1838,7 @@ fn traces_from_a_future_schema_version_are_rejected_on_read() {
         matches!(
             &error,
             EventStoreError::TraceInvalid { message, .. }
-                if message.contains("unsupported trace schema version 4")
+                if message.contains("unsupported trace schema version 5")
         ),
         "unexpected error: {error:?}"
     );

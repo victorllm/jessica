@@ -29,6 +29,7 @@ use jessica_runtime::{
     CHILD_AGENT_SYSTEM_PROMPT, DELEGATE_TASK_TOOL_NAME, parse_delegate_task_args,
 };
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 
 use crate::app::CliError;
 use crate::config::HarnessConfig;
@@ -838,9 +839,17 @@ pub(crate) fn verify_entries(
         TracePayload::TurnStarted { mode, .. } => Some(*mode),
         _ => None,
     });
+    let turn_start = entries.iter().find_map(|entry| match &entry.event.payload {
+        TracePayload::TurnStarted { messages, .. } => entry
+            .event
+            .session_id
+            .clone()
+            .map(|session| (session, messages.clone())),
+        _ => None,
+    });
     let entry_count = u64::try_from(entries.len()).unwrap_or(u64::MAX);
 
-    let mut verifier = Verifier::new(turn_mode, legacy, initial_problems);
+    let mut verifier = Verifier::new(turn_mode, turn_start, legacy, initial_problems);
     verifier.run(entries);
 
     let status = if verifier.problems.is_empty() {
@@ -878,6 +887,14 @@ struct Verifier {
     permissions: BTreeMap<Attribution, Vec<PermissionRecord>>,
     /// Finished tool-call ids per `(attempt, session)`.
     finished_calls: BTreeMap<Attribution, BTreeSet<String>>,
+    /// Reconstructed conversation per `(attempt, session)`.
+    transcripts: BTreeMap<Attribution, TranscriptState>,
+    /// Number of provider calls started per `(attempt, session)`.
+    provider_calls: BTreeMap<Attribution, u64>,
+    /// Compression evidence already seen per `(attempt, session, call)`.
+    compressed_calls: BTreeSet<(Attribution, u64)>,
+    /// Checkpoint conversation for a resumed turn.
+    turn_start: Option<(SessionId, Vec<Message>)>,
     /// Child-session lifecycle keyed by `(child_session_id, call_id)`.
     children: BTreeMap<(SessionId, String), ChildRecord>,
     /// Parents whose open children were already checked at session end.
@@ -892,6 +909,7 @@ impl Verifier {
     /// Creates an empty verifier.
     fn new(
         turn_mode: Option<TraceTurnMode>,
+        turn_start: Option<(SessionId, Vec<Message>)>,
         legacy: Option<LegacyIndex>,
         problems: Vec<TraceProblem>,
     ) -> Self {
@@ -902,6 +920,10 @@ impl Verifier {
             rounds: BTreeMap::new(),
             permissions: BTreeMap::new(),
             finished_calls: BTreeMap::new(),
+            transcripts: BTreeMap::new(),
+            provider_calls: BTreeMap::new(),
+            compressed_calls: BTreeSet::new(),
+            turn_start,
             children: BTreeMap::new(),
             children_checked_sessions: BTreeSet::new(),
             delegate_calls: BTreeMap::new(),
@@ -964,24 +986,53 @@ impl Verifier {
             return;
         }
 
+        if let AgentEvent::SessionStarted { messages, .. } = event
+            && let Some(key) = attribution(&entry.event)
+        {
+            self.transcripts
+                .insert(key, TranscriptState::from_messages(messages.clone()));
+        }
+
         match event {
             AgentEvent::RoundStarted { round } => {
                 self.on_round_started(entry.seq, entry, *round);
             }
             AgentEvent::RoundFinished { round, .. } => {
                 self.on_round_finished(entry.seq, entry, *round);
+                if let Some(key) = attribution(&entry.event)
+                    && let Some(transcript) = self.transcripts.get_mut(&key)
+                {
+                    transcript.finish_round();
+                }
             }
-            AgentEvent::ModelDelta { .. } => {
+            AgentEvent::ModelDelta { text } => {
                 self.on_model_delta(entry.seq, entry);
+                if let Some(key) = attribution(&entry.event)
+                    && let Some(transcript) = self.transcripts.get_mut(&key)
+                {
+                    transcript.append_delta(text);
+                }
             }
             AgentEvent::ToolCallStarted { call } => {
                 self.on_tool_call_started(entry.seq, entry);
+                if let Some(key) = attribution(&entry.event)
+                    && let Some(transcript) = self.transcripts.get_mut(&key)
+                {
+                    transcript.add_tool_call(call);
+                }
                 if call.name == DELEGATE_TASK_TOOL_NAME {
                     self.on_delegate_call_started(entry, call);
                 }
             }
             AgentEvent::ToolCallFinished { result } => {
                 if let Some(key) = attribution(&entry.event) {
+                    if let Some(transcript) = self.transcripts.get_mut(&key) {
+                        transcript.add_tool_result(
+                            &result.tool_call_id,
+                            &result.content,
+                            result.is_error,
+                        );
+                    }
                     self.finished_calls
                         .entry(key.clone())
                         .or_default()
@@ -1026,6 +1077,9 @@ impl Verifier {
                         tool_errors: *tool_errors,
                     },
                 );
+            }
+            AgentEvent::ContextCompressed { .. } => {
+                self.on_context_compressed(entry.seq, entry, event);
             }
             AgentEvent::SessionStarted { .. }
             | AgentEvent::PolicyDenied { .. }
@@ -1109,6 +1163,31 @@ impl Verifier {
             return;
         }
 
+        let calls = self.provider_calls.entry(key.clone()).or_insert(0);
+        *calls = calls.saturating_add(1);
+
+        if !self.transcripts.contains_key(&key) {
+            let seed = self
+                .turn_start
+                .as_ref()
+                .filter(|(session, _)| session == &key.1)
+                .map(|(_, messages)| messages.clone());
+            match seed {
+                Some(messages) => {
+                    self.transcripts
+                        .insert(key.clone(), TranscriptState::from_messages(messages));
+                }
+                None => self.problems.push(TraceProblem::new(
+                    Some(seq),
+                    "missing_transcript",
+                    "a model round started without a recorded initial conversation".to_owned(),
+                )),
+            }
+        }
+        if let Some(transcript) = self.transcripts.get_mut(&key) {
+            transcript.start_round();
+        }
+
         let (open, last_started) = {
             let state = self.rounds.entry(key.clone()).or_default();
             (state.open, state.last_started)
@@ -1170,6 +1249,126 @@ impl Verifier {
                 message,
             ));
         }
+    }
+
+    /// Validates one compression record against the reconstructed transcript.
+    fn on_context_compressed(&mut self, seq: u64, entry: &Entry, event: &AgentEvent) {
+        let Some(key) = self.require_attribution(seq, entry, "context_compressed") else {
+            return;
+        };
+        let expected = self.provider_calls.get(&key).copied().unwrap_or(0);
+        if expected == 0 {
+            self.problems.push(TraceProblem::new(
+                Some(seq),
+                "context_compressed_without_round",
+                "compression evidence arrived before any model round started".to_owned(),
+            ));
+            return;
+        }
+        let AgentEvent::ContextCompressed { provider_call, .. } = event else {
+            return;
+        };
+        if *provider_call != expected {
+            self.problems.push(TraceProblem::new(
+                Some(seq),
+                "context_provider_call",
+                format!(
+                    "compression evidence names provider call {provider_call} but the attempt \
+                     is at call {expected}"
+                ),
+            ));
+            return;
+        }
+        if !self.compressed_calls.insert((key.clone(), *provider_call)) {
+            self.problems.push(TraceProblem::new(
+                Some(seq),
+                "context_duplicate_call",
+                format!("provider call {provider_call} has more than one compression record"),
+            ));
+            return;
+        }
+        if let Err(message) = self.check_context_evidence(&key, event) {
+            self.problems
+                .push(TraceProblem::new(Some(seq), "context_evidence", message));
+        }
+    }
+
+    /// Checks that one compression record reconstructs the view it describes.
+    fn check_context_evidence(&self, key: &Attribution, event: &AgentEvent) -> Result<(), String> {
+        let AgentEvent::ContextCompressed {
+            strategy_version,
+            range_start,
+            range_end,
+            replaced_digest,
+            summary,
+            summary_digest,
+            view_digest,
+            before_tokens,
+            after_tokens,
+            trigger,
+            summary_provider,
+            ..
+        } = event
+        else {
+            return Ok(());
+        };
+        let transcript = self
+            .transcripts
+            .get(key)
+            .ok_or_else(|| "compression evidence has no reconstructed transcript".to_owned())?;
+        if !transcript.round_open {
+            return Err("compression evidence arrived outside an open model round".to_owned());
+        }
+        if !transcript.round_output.is_empty() {
+            return Err(
+                "compression evidence arrived after model output for the same call".to_owned(),
+            );
+        }
+        if *strategy_version != 1 {
+            return Err(format!(
+                "unknown context strategy version {strategy_version}"
+            ));
+        }
+        if trigger != "threshold" {
+            return Err(format!("unknown compression trigger `{trigger}`"));
+        }
+        if summary_provider.is_empty() {
+            return Err("compression evidence has an empty summary provider".to_owned());
+        }
+        if summary.is_empty() {
+            return Err("compression evidence has an empty summary".to_owned());
+        }
+        if before_tokens <= after_tokens {
+            return Err("compression evidence did not reduce the token estimate".to_owned());
+        }
+        let start = usize::try_from(*range_start)
+            .map_err(|_| format!("replaced range start {range_start} is out of range"))?;
+        let end = usize::try_from(*range_end)
+            .map_err(|_| format!("replaced range end {range_end} is out of range"))?;
+        if start >= end || end > transcript.messages.len() {
+            return Err(format!(
+                "replaced range {start}..{end} is outside a {}-message transcript",
+                transcript.messages.len()
+            ));
+        }
+        if sha256_hex(summary.as_bytes()) != *summary_digest {
+            return Err("summary digest does not match the recorded summary".to_owned());
+        }
+        let replaced = serde_json::to_vec(&transcript.messages[start..end])
+            .map_err(|error| format!("replaced range could not be serialized: {error}"))?;
+        if sha256_hex(&replaced) != *replaced_digest {
+            return Err("replaced-range digest does not match the transcript".to_owned());
+        }
+        let mut compressed = Vec::with_capacity(transcript.messages.len() - (end - start) + 1);
+        compressed.extend_from_slice(&transcript.messages[..start]);
+        compressed.push(Message::system(summary.clone()));
+        compressed.extend_from_slice(&transcript.messages[end..]);
+        let compressed = serde_json::to_vec(&compressed)
+            .map_err(|error| format!("compressed view could not be serialized: {error}"))?;
+        if sha256_hex(&compressed) != *view_digest {
+            return Err("compressed-view digest does not match the reconstructed view".to_owned());
+        }
+        Ok(())
     }
 
     /// Requires model output to belong to an open round.
@@ -1696,7 +1895,8 @@ impl Verifier {
             }
             AgentEvent::PolicyDenied { .. }
             | AgentEvent::PermissionDecided { .. }
-            | AgentEvent::AcceptanceFailed { .. } => {
+            | AgentEvent::AcceptanceFailed { .. }
+            | AgentEvent::ContextCompressed { .. } => {
                 self.problems.push(TraceProblem::new(
                     Some(entry.seq),
                     "child_parent_only_event",
@@ -1954,6 +2154,83 @@ struct RoundState {
     last_started: Option<u32>,
 }
 
+/// Reconstructed conversation for one `(attempt, session)`.
+///
+/// This mirrors the runtime transcript: the model response is appended when
+/// `round_finished` arrives, tool calls mutate that assistant message, and tool
+/// results append after it. Compression evidence is validated against this
+/// uncompressed view.
+#[derive(Debug, Clone, Default)]
+struct TranscriptState {
+    /// Messages visible to the next provider call.
+    messages: Vec<Message>,
+    /// Text accumulated for the current round.
+    round_output: String,
+    /// Index of the assistant message for the current round, once finished.
+    assistant_index: Option<usize>,
+    /// Whether a round is open and has not finished.
+    round_open: bool,
+}
+
+impl TranscriptState {
+    /// Creates a transcript from the attempt's bootstrap messages.
+    fn from_messages(messages: Vec<Message>) -> Self {
+        Self {
+            messages,
+            round_output: String::new(),
+            assistant_index: None,
+            round_open: false,
+        }
+    }
+
+    /// Starts one model round.
+    fn start_round(&mut self) {
+        self.round_output.clear();
+        self.assistant_index = None;
+        self.round_open = true;
+    }
+
+    /// Appends a model text delta to the open round.
+    fn append_delta(&mut self, text: &str) {
+        self.round_output.push_str(text);
+    }
+
+    /// Closes the open round and appends its assistant message.
+    fn finish_round(&mut self) {
+        let output = std::mem::take(&mut self.round_output);
+        self.messages.push(Message::assistant(output));
+        self.assistant_index = Some(self.messages.len().saturating_sub(1));
+        self.round_open = false;
+    }
+
+    /// Attaches a requested tool call to the current assistant message.
+    fn add_tool_call(&mut self, call: &ToolCall) {
+        match self.assistant_index {
+            Some(index) => {
+                if let Some(message) = self.messages.get_mut(index) {
+                    message.tool_calls.push(call.clone());
+                }
+            }
+            None => {
+                self.messages
+                    .push(Message::assistant_with_tool_calls("", vec![call.clone()]));
+                self.assistant_index = Some(self.messages.len().saturating_sub(1));
+            }
+        }
+    }
+
+    /// Appends a tool result exactly as the runtime renders it.
+    fn add_tool_result(&mut self, tool_call_id: &str, content: &str, is_error: bool) {
+        let content = if is_error {
+            format!("tool error: {content}")
+        } else {
+            content.to_owned()
+        };
+        self.messages
+            .push(Message::tool(tool_call_id.to_owned(), content));
+    }
+}
+
 /// One recorded permission decision awaiting resolution.
 #[derive(Debug, Clone)]
 struct PermissionRecord {
@@ -2149,6 +2426,17 @@ fn child_terminal_findings(
     findings
 }
 
+/// Returns the lowercase hexadecimal SHA-256 digest of `bytes`.
+fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    let mut encoded = String::with_capacity(64);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(encoded, "{byte:02x}");
+    }
+    encoded
+}
+
 /// Returns the attempt/session attribution of an envelope.
 fn attribution(trace: &TraceEvent) -> Option<Attribution> {
     match (trace.attempt, trace.session_id.as_ref()) {
@@ -2165,6 +2453,7 @@ fn is_trace_only(event: &AgentEvent) -> bool {
             | AgentEvent::PermissionDecided { .. }
             | AgentEvent::ChildSessionStarted { .. }
             | AgentEvent::ChildSessionEnded { .. }
+            | AgentEvent::ContextCompressed { .. }
     )
 }
 
@@ -2185,6 +2474,7 @@ fn agent_event_kind(event: &AgentEvent) -> &'static str {
         AgentEvent::PermissionDecided { .. } => "permission_decided",
         AgentEvent::ChildSessionStarted { .. } => "child_session_started",
         AgentEvent::ChildSessionEnded { .. } => "child_session_ended",
+        AgentEvent::ContextCompressed { .. } => "context_compressed",
     }
 }
 
@@ -2285,6 +2575,66 @@ mod tests {
                 reason,
             },
         )
+    }
+
+    fn session_started_with(seq: u64, messages: Vec<Message>) -> Entry {
+        attributed(
+            seq,
+            AgentEvent::SessionStarted {
+                session_id: SessionId::new("outer"),
+                messages,
+            },
+        )
+    }
+
+    /// Builds compression evidence for `messages[start..end]`.
+    fn compression_evidence(
+        seq: u64,
+        messages: &[Message],
+        start: usize,
+        end: usize,
+        provider_call: u64,
+    ) -> Entry {
+        let summary = "[jessica:compressed-context]\ncondensed history".to_owned();
+        let replaced = serde_json::to_vec(&messages[start..end]).expect("messages must serialize");
+        let mut compressed = Vec::with_capacity(messages.len() - (end - start) + 1);
+        compressed.extend_from_slice(&messages[..start]);
+        compressed.push(Message::system(summary.clone()));
+        compressed.extend_from_slice(&messages[end..]);
+        attributed(
+            seq,
+            AgentEvent::ContextCompressed {
+                provider_call,
+                strategy_version: 1,
+                range_start: start as u64,
+                range_end: end as u64,
+                replaced_digest: sha256_hex(&replaced),
+                summary_digest: sha256_hex(summary.as_bytes()),
+                view_digest: sha256_hex(
+                    &serde_json::to_vec(&compressed).expect("messages must serialize"),
+                ),
+                summary,
+                before_tokens: 100,
+                after_tokens: 20,
+                trigger: "threshold".to_owned(),
+                summary_provider: "host-provider".to_owned(),
+                summary_model: None,
+            },
+        )
+    }
+
+    /// Assembles a complete compressed turn around one evidence entry.
+    fn compression_trace(messages: Vec<Message>, evidence: Entry) -> Vec<Entry> {
+        vec![
+            started(1, TraceTurnMode::Fresh),
+            session_started_with(2, messages),
+            round_started(3, 1),
+            evidence,
+            model_delta(5),
+            round_finished(6, 1),
+            session_ended(7, SessionEndReason::Completed),
+            ended(8, SessionEndReason::Completed),
+        ]
     }
 
     fn round_started(seq: u64, round: u32) -> Entry {
@@ -2614,8 +2964,180 @@ mod tests {
 
         assert_eq!(result.status, TraceStatus::Ok);
         assert_eq!(result.problems, Vec::new());
-        assert_eq!(result.schema_version, Some(3));
+        assert_eq!(result.schema_version, Some(4));
         assert_eq!(result.entries, Some(10));
+    }
+
+    #[test]
+    fn compression_evidence_must_reconstruct_the_recorded_transcript() {
+        let messages = vec![
+            Message::system("system"),
+            Message::user("old question"),
+            Message::assistant("old answer"),
+            Message::user("current"),
+        ];
+
+        let result = verify(
+            compression_trace(
+                messages.clone(),
+                compression_evidence(4, &messages, 1, 3, 1),
+            ),
+            true,
+        );
+        assert_eq!(result.status, TraceStatus::Ok, "{:?}", result.problems);
+
+        let mut cases = Vec::new();
+
+        let mut tampered_summary = compression_evidence(4, &messages, 1, 3, 1);
+        if let TracePayload::Agent {
+            event: AgentEvent::ContextCompressed { summary, .. },
+        } = &mut tampered_summary.event.payload
+        {
+            *summary = "tampered".to_owned();
+        }
+        cases.push(("summary", tampered_summary, "summary digest"));
+
+        let mut wrong_range = compression_evidence(4, &messages, 1, 3, 1);
+        if let TracePayload::Agent {
+            event: AgentEvent::ContextCompressed { range_end, .. },
+        } = &mut wrong_range.event.payload
+        {
+            *range_end = 4;
+        }
+        cases.push(("range", wrong_range, "replaced-range digest"));
+
+        let mut bad_view = compression_evidence(4, &messages, 1, 3, 1);
+        if let TracePayload::Agent {
+            event: AgentEvent::ContextCompressed { view_digest, .. },
+        } = &mut bad_view.event.payload
+        {
+            *view_digest = "0".repeat(64);
+        }
+        cases.push(("view", bad_view, "compressed-view digest"));
+
+        let mut no_reduction = compression_evidence(4, &messages, 1, 3, 1);
+        if let TracePayload::Agent {
+            event: AgentEvent::ContextCompressed { after_tokens, .. },
+        } = &mut no_reduction.event.payload
+        {
+            *after_tokens = 100;
+        }
+        cases.push(("reduction", no_reduction, "did not reduce"));
+
+        let mut unknown_strategy = compression_evidence(4, &messages, 1, 3, 1);
+        if let TracePayload::Agent {
+            event:
+                AgentEvent::ContextCompressed {
+                    strategy_version, ..
+                },
+        } = &mut unknown_strategy.event.payload
+        {
+            *strategy_version = 2;
+        }
+        cases.push(("strategy", unknown_strategy, "unknown context strategy"));
+
+        let mut unknown_trigger = compression_evidence(4, &messages, 1, 3, 1);
+        if let TracePayload::Agent {
+            event: AgentEvent::ContextCompressed { trigger, .. },
+        } = &mut unknown_trigger.event.payload
+        {
+            *trigger = "manual".to_owned();
+        }
+        cases.push(("trigger", unknown_trigger, "unknown compression trigger"));
+
+        let mut out_of_range = compression_evidence(4, &messages, 1, 3, 1);
+        if let TracePayload::Agent {
+            event: AgentEvent::ContextCompressed { range_end, .. },
+        } = &mut out_of_range.event.payload
+        {
+            *range_end = 99;
+        }
+        cases.push(("bounds", out_of_range, "outside a 4-message transcript"));
+
+        for (label, evidence, expected) in cases {
+            let result = verify(compression_trace(messages.clone(), evidence), true);
+            assert_eq!(result.status, TraceStatus::Invalid, "{label}");
+            assert!(
+                result
+                    .problems
+                    .iter()
+                    .any(|problem| problem.kind == "context_evidence"
+                        && problem.message.contains(expected)),
+                "{label}: {:?}",
+                result.problems
+            );
+        }
+    }
+
+    #[test]
+    fn compression_evidence_needs_the_matching_provider_call_and_round() {
+        let messages = vec![Message::user("current")];
+        let evidence = compression_evidence(4, &messages, 0, 1, 1);
+
+        let wrong_call = verify(
+            compression_trace(
+                messages.clone(),
+                compression_evidence(4, &messages, 0, 1, 2),
+            ),
+            true,
+        );
+        assert_eq!(wrong_call.status, TraceStatus::Invalid);
+        assert!(has_kind(&wrong_call, "context_provider_call"));
+
+        let duplicate = verify(
+            vec![
+                started(1, TraceTurnMode::Fresh),
+                session_started_with(2, messages.clone()),
+                round_started(3, 1),
+                evidence.clone(),
+                compression_evidence(5, &messages, 0, 1, 1),
+                round_finished(6, 1),
+                session_ended(7, SessionEndReason::Completed),
+                ended(8, SessionEndReason::Completed),
+            ],
+            true,
+        );
+        assert_eq!(duplicate.status, TraceStatus::Invalid);
+        assert!(has_kind(&duplicate, "context_duplicate_call"));
+
+        let before_round = verify(
+            vec![
+                started(1, TraceTurnMode::Fresh),
+                session_started_with(2, messages.clone()),
+                evidence.clone(),
+                round_started(4, 1),
+                round_finished(5, 1),
+                session_ended(6, SessionEndReason::Completed),
+                ended(7, SessionEndReason::Completed),
+            ],
+            true,
+        );
+        assert_eq!(before_round.status, TraceStatus::Invalid);
+        assert!(has_kind(&before_round, "context_compressed_without_round"));
+
+        let after_output = verify(
+            vec![
+                started(1, TraceTurnMode::Fresh),
+                session_started_with(2, messages.clone()),
+                round_started(3, 1),
+                model_delta(4),
+                compression_evidence(5, &messages, 0, 1, 1),
+                round_finished(6, 1),
+                session_ended(7, SessionEndReason::Completed),
+                ended(8, SessionEndReason::Completed),
+            ],
+            true,
+        );
+        assert_eq!(after_output.status, TraceStatus::Invalid);
+        assert!(
+            after_output
+                .problems
+                .iter()
+                .any(|problem| problem.kind == "context_evidence"
+                    && problem.message.contains("after model output")),
+            "{:?}",
+            after_output.problems
+        );
     }
 
     #[test]
@@ -2954,7 +3476,7 @@ mod tests {
     fn child_evidence_is_verified_end_to_end() {
         let result = verify(valid_child_turn(), true);
         assert_eq!(result.status, TraceStatus::Ok, "{:?}", result.problems);
-        assert_eq!(result.schema_version, Some(3));
+        assert_eq!(result.schema_version, Some(4));
     }
 
     #[test]

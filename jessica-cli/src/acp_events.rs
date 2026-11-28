@@ -105,6 +105,9 @@ impl AcpEventMapper {
             | AgentEvent::PermissionDecided { .. }
             | AgentEvent::ChildSessionStarted { .. }
             | AgentEvent::ChildSessionEnded { .. }
+            // Compression evidence is trace-only and never crosses the
+            // protocol boundary.
+            | AgentEvent::ContextCompressed { .. }
             // Errors, acceptance failures, and budget boundaries are mapped
             // to prompt errors or stop reasons, not streamed text.
             | AgentEvent::BudgetExceeded { .. }
