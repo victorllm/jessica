@@ -1,9 +1,10 @@
 #!/bin/sh
 # Jessica installer.
 #
-# Installs jessica from a prebuilt release or builds it from this checkout,
-# installs it into ~/.local/bin (or --bin-dir), prepares ~/.jessica (or
-# --home), and can register a Jessica ACP provider with a local Paseo daemon.
+# Installs jessica from a prebuilt release, an explicit local binary, or builds
+# it from this checkout, installs it into ~/.local/bin (or --bin-dir), prepares
+# ~/.jessica (or --home), and can register a Jessica ACP provider with a local
+# Paseo daemon.
 #
 # Usage: ./install.sh [options]
 # Run with --help for the full option list.
@@ -15,6 +16,9 @@ DATA_DIR="${JESSICA_HOME:-}"
 FORCE_CONFIG=0
 WRITE_CONFIG=1
 FROM_RELEASE=0
+BINARY_PATH=""
+USE_BINARY=0
+EXPECTED_BINARY_VERSION=""
 RELEASE_BASE_URL="${JESSICA_RELEASE_BASE_URL:-https://github.com/victorllm/jessica/releases/latest/download}"
 RELEASE_PLATFORM=""
 DOWNLOAD_DIR=""
@@ -37,7 +41,8 @@ usage() {
 Usage: install.sh [options]
 
 Installs jessica, then prepares ~/.jessica. By default jessica is built from
-this checkout; --from-release installs a prebuilt release instead.
+this checkout; --from-release installs a prebuilt release instead, and
+--binary installs an explicit local executable without rebuilding.
 
 The installer also creates a `jessica-cli` compatibility symlink next to the
 installed `jessica` binary.
@@ -45,6 +50,9 @@ installed `jessica` binary.
 Options:
   --from-release           Download and install the latest prebuilt release
                            instead of building from this checkout
+  --binary <path>          Install an explicit prebuilt local binary instead
+                           of building; its version must match this checkout
+                           (cannot be combined with --from-release)
   --bin-dir <dir>          Install jessica here (default: ~/.local/bin)
   --home <dir>             Store configuration and runtime data here
                            (default: ~/.jessica)
@@ -61,12 +69,17 @@ Environment:
   JESSICA_RELEASE_BASE_URL Override the release download base URL
                            (default: https://github.com/victorllm/jessica/releases/latest/download)
 
-Without --from-release, the build uses `cargo build --release --locked -p
-jessica-cli`. With --from-release, the installer downloads
+Without --from-release or --binary, the build uses `cargo build --release
+--locked -p jessica-cli`. With --from-release, the installer downloads
 jessica-<platform>.tar.gz and its .sha256 file, verifies the checksum before
 installing, and currently supports linux-x86_64. A checksum detects corrupted
 or tampered downloads; it is not a signature. If the download fails, run
 ./install.sh (without --from-release) to build from source.
+
+With --binary, install.sh skips the build and installs exactly the given
+regular executable after checking that `jessica --version` matches this
+checkout's workspace version. The binary is not checksum-verified, so use it
+only for trusted local builds. The three install modes are mutually exclusive.
 
 The generated harness.toml keeps runtime files under ~/.jessica:
 
@@ -204,6 +217,45 @@ prepare_release() {
     INSTALL_SOURCE="prebuilt release ($RELEASE_PLATFORM, SHA-256 verified)"
 }
 
+workspace_version() {
+    awk '
+        /^[[:space:]]*\[workspace\.package\][[:space:]]*$/ { in_section = 1; next }
+        in_section && /^[[:space:]]*\[/ { exit }
+        in_section && /^[[:space:]]*version[[:space:]]*=/ {
+            line = $0
+            sub(/^[^=]*=[[:space:]]*"/, "", line)
+            sub(/"[[:space:]]*$/, "", line)
+            print line
+            exit
+        }
+    ' "$1"
+}
+
+prepare_binary() {
+    script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P) || die "cannot resolve the installer directory"
+    REPO_ROOT=$script_dir
+    [ -f "$REPO_ROOT/Cargo.toml" ] || die "--binary requires the Jessica checkout (Cargo.toml not found next to install.sh)"
+
+    if [ -L "$BINARY_PATH" ]; then
+        die "--binary must not be a symbolic link: $BINARY_PATH"
+    fi
+    if [ ! -e "$BINARY_PATH" ]; then
+        die "--binary path does not exist: $BINARY_PATH"
+    fi
+    if [ ! -f "$BINARY_PATH" ]; then
+        die "--binary path is not a regular file: $BINARY_PATH"
+    fi
+    if [ ! -x "$BINARY_PATH" ]; then
+        die "--binary path is not executable: $BINARY_PATH"
+    fi
+
+    EXPECTED_BINARY_VERSION=$(workspace_version "$REPO_ROOT/Cargo.toml")
+    [ -n "$EXPECTED_BINARY_VERSION" ] || die "cannot read [workspace.package].version from $REPO_ROOT/Cargo.toml"
+
+    source_bin=$BINARY_PATH
+    INSTALL_SOURCE="prebuilt local binary (unverified)"
+}
+
 toml_string() {
     printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'
 }
@@ -222,6 +274,17 @@ path = "$home_toml/events.db"
 [acp]
 # ACP session index. Requires [events].path.
 state_dir = "$home_toml/acp-state"
+
+[context]
+# Per-request context-window compression is enabled by default. The oldest
+# completed turns are replaced with one summary near the limit; trace evidence
+# requires [events].path. Set enabled = false to opt out.
+enabled = true
+max_context_tokens = 128_000
+reserve_output_tokens = 8_000
+compression_threshold = 0.8
+keep_recent_turns = 4
+summary_max_tokens = 2_000
 
 [memory]
 # Layered memory is disabled by default; enabling it keeps its database here.
@@ -439,6 +502,17 @@ while [ $# -gt 0 ]; do
             FROM_RELEASE=1
             shift
             ;;
+        --binary)
+            [ $# -ge 2 ] || die "--binary requires a path"
+            BINARY_PATH=$2
+            USE_BINARY=1
+            shift 2
+            ;;
+        --binary=*)
+            BINARY_PATH=${1#*=}
+            USE_BINARY=1
+            shift
+            ;;
         --force-config)
             FORCE_CONFIG=1
             shift
@@ -490,11 +564,22 @@ if [ "$PASEO" -eq 1 ]; then
     [ -n "$PASEO_HOME" ] || PASEO_HOME="$HOME/.paseo"
 fi
 
+if [ "$USE_BINARY" -eq 1 ]; then
+    [ -n "$BINARY_PATH" ] || die "--binary requires a non-empty path"
+    if [ "$FROM_RELEASE" -eq 1 ]; then
+        die "--binary cannot be combined with --from-release"
+    fi
+fi
+
 BIN_DIR=$(expand_tilde "$BIN_DIR")
 DATA_DIR=$(expand_tilde "$DATA_DIR")
 BIN_DIR=$(absolute_path "$BIN_DIR")
 DATA_DIR=$(absolute_path "$DATA_DIR")
 
+if [ "$USE_BINARY" -eq 1 ]; then
+    BINARY_PATH=$(expand_tilde "$BINARY_PATH")
+    BINARY_PATH=$(absolute_path "$BINARY_PATH")
+fi
 if [ -n "$PASEO_HOME" ]; then
     PASEO_HOME=$(expand_tilde "$PASEO_HOME")
     PASEO_HOME=$(absolute_path "$PASEO_HOME")
@@ -506,9 +591,9 @@ fi
 
 [ -n "$BIN_DIR" ] || die "--bin-dir must not be empty"
 [ -n "$DATA_DIR" ] || die "--home must not be empty"
-case "$BIN_DIR$DATA_DIR$PASEO_HOME$PASEO_ENV_FILE" in
+case "$BIN_DIR$DATA_DIR$PASEO_HOME$PASEO_ENV_FILE$BINARY_PATH" in
     *'
-'*) die "install paths must not contain newlines" ;;
+'*) die "paths must not contain newlines" ;;
 esac
 
 if [ "$PASEO" -eq 1 ] && [ "$WRITE_CONFIG" -eq 0 ]; then
@@ -531,6 +616,8 @@ esac
 
 if [ "$FROM_RELEASE" -eq 1 ]; then
     prepare_release
+elif [ "$USE_BINARY" -eq 1 ]; then
+    prepare_binary
 else
     script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P) || die "cannot resolve the installer directory"
     REPO_ROOT=$script_dir
@@ -575,6 +662,9 @@ case "$source_version" in
     "jessica "*) ;;
     *) die "unexpected --version output from the $INSTALL_SOURCE: $source_version" ;;
 esac
+if [ "$USE_BINARY" -eq 1 ] && [ "$source_version" != "jessica $EXPECTED_BINARY_VERSION" ]; then
+    die "--binary version mismatch: expected \"jessica $EXPECTED_BINARY_VERSION\" from $REPO_ROOT/Cargo.toml, got \"$source_version\""
+fi
 note "Using $source_version from the $INSTALL_SOURCE"
 
 # --- Prepare ~/.jessica and the configuration -----------------------------

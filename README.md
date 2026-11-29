@@ -91,7 +91,7 @@ cargo tree -p jessica-engine --edges normal
 
 ## Install
 
-Choose one of two install modes.
+Choose one of three install modes.
 
 Build and install from a checkout (requires a Rust toolchain):
 
@@ -112,12 +112,26 @@ then installs the binary. The checksum detects corrupted or tampered downloads;
 it is not a signature. If downloading or verification fails, the installer
 stops with an error and suggests rebuilding from source with `./install.sh`.
 
-Both modes install the `jessica` binary into `~/.local/bin` and create a
+Or install an explicit local binary without rerunning the build:
+
+```bash
+./install.sh --binary target/release/jessica
+```
+
+`--binary` requires an explicit path (nothing is discovered under `target/`),
+accepts only a regular executable, rejects symbolic links, and requires
+`jessica --version` to equal this checkout's `[workspace.package].version`.
+It skips both the `--locked` build and the release SHA-256 check, so use it
+only with binaries you trust. It cannot be combined with `--from-release`.
+
+All modes install the `jessica` binary into `~/.local/bin` and create a
 `jessica-cli` compatibility symlink for one release cycle. They also prepare
 `~/.jessica`:
 
 - `harness.toml` configuration, created when absent (re-running keeps it;
-  `--force-config` backs it up and regenerates it);
+  `--force-config` backs it up and regenerates it). Newly generated files
+  enable `[context]` compression by default; set `[context].enabled = false`
+  to opt out;
 - `acp-state/` for ACP session indexes. The event log `~/.jessica/events.db`
   is created on first run, and `memory.db` / `skills.db` stay there when those
   optional features are enabled.
