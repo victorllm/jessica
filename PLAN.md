@@ -2948,7 +2948,7 @@ Phase 11 Deferred（不在 E0–E5 内提前实现）：
 
 Phase 12（2026-11-28 规划，目标版本 v0.13.0；进行中）：上下文窗口治理与长任务可验证性
 
-当前状态：2026-11-28 用户确认调整版本主题，v0.13.0 先补上下文窗口/长任务短板，v0.14.0 再做多 Agent 治理与子轨迹可验证。12.1 已完成（2026-11-28），12.2 已完成（2026-11-29）；其余任务尚未开工，以下任务须逐个确认，一次会话只做一个 Task。
+当前状态：2026-11-28 用户确认调整版本主题，v0.13.0 先补上下文窗口/长任务短板，v0.14.0 再做多 Agent 治理与子轨迹可验证。12.1–12.5 已完成（2026-11-29）；12.6 的版本与发布材料已准备（0.13.0），用户已授权发布，执行中；12.7 未开工。以下任务须逐个确认，一次会话只做一个 Task。
 
 背景：v0.12.0 已把受治理 turn 收归 `jessica-engine`，但长任务仍只有工具结果 artifact 溢出，没有对话级上下文预算与压缩。历史消息、memory/skill 注入与多轮工具结果持续增长，最终会超过模型窗口；若直接摘要/裁剪而不记录证据，又会破坏 trace verify/replay 与“只信可验证轨迹”的信条。
 
@@ -3106,7 +3106,7 @@ Task 12.5（2026-11-28 规划，2026-11-29 完成）：长会话 E2E、resume �
 - 验收：`cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`（1253 passed, 0 failed）、`cargo tree -p jessica-engine --edges normal`（无 `jessica-cli`/`jessica-providers`/`jessica-tools`/`jessica-sandbox`）、`cargo run -p jessica-engine --example governed_turn`（12 durable events）、`RUSTDOCFLAGS="-D warnings" cargo doc -p jessica-engine --no-deps` 全绿。
 - 偏离/说明：1) 长会话走 ACP 而非 REPL，因为 CLI 单轮路径总是传空 history，ACP 才是多轮会话并支持 `session/load`；2) CLI 回归在 `trace verify` 前用 `EventStore::open` 重开一次事件库以 checkpoint WAL，原因是既有 one-shot CLI 经 `std::process::exit` 退出、不会 drop 事件库（已记入 Deferred，不在 12.5 修改）；3) 摘要次数只断言下限，不锁定随估算变化的精确次数。
 
-Task 12.6（2026-11-28 规划，未开始）：发布 v0.13.0
+Task 12.6（2026-11-28 规划，进行中）：发布 v0.13.0
 
 范围与约束：
 
@@ -3116,6 +3116,13 @@ Task 12.6（2026-11-28 规划，未开始）：发布 v0.13.0
 - 发布前确认 trace v1–v3、ACP、单轮行为无回归。
 
 完成标准：fmt/clippy/test 全绿；release workflow 成功；二进制版本与 tag 一致。
+
+发布准备（2026-11-29）：
+
+- workspace 版本 `0.12.0` → `0.13.0`（根 `Cargo.toml` 与 `Cargo.lock` 的 9 个成员）；`cargo build --release --locked -p jessica-cli` 成功，`target/release/jessica --version` 输出 `jessica 0.13.0`。
+- 新增 `CHANGELOG.md` v0.13.0 release notes：`[context]` 默认关闭、摘要式压缩与 fail-open、trace schema 4 与 `ContextCompressed`/replay、缓存友好前缀与 Anthropic 显式缓存 opt-in、trace v1–v3 兼容、core 仅获批 additive 变更、engine 公共 API 未变、无新增第三方 crate。README 增加 CHANGELOG 指引；Arch 快照更新为 2026-11-29 / `0.13.0`。
+- 兼容回归：定向 `trace_verify_e2e` 23、`acp_stdio` 46、`context_e2e` 1、`replay_e2e` 1、`resume_e2e` 1、`version_e2e` 1 全绿；全量 `cargo test --workspace --locked` 1253 passed, 0 failed；fmt/clippy、engine 依赖边界、`governed_turn`（12 durable events）与 engine docs 全绿。
+- 用户已于 2026-11-29 明确授权提交、推送、合并与发布；打 tag 与 Release workflow 结果待本次发布后补记。
 
 Task 12.7（2026-11-28 规划，未开始；可选，依赖审批，不阻塞 v0.13.0）：9.3b 与 9.7b
 
@@ -3245,7 +3252,7 @@ Task 9.1 ☑ 耗时未精确计时（含方案确认、实现、测试与全量�
 
 Deferred（待办，由用户决定是否单开 Task）
 
-· Phase 12（2026-11-28 规划，目标 v0.13.0；进行中）：上下文窗口治理与长任务可验证性。用户已确认版本主题对调：v0.13.0 先补上下文窗口/长任务短板，v0.14.0 再做多 Agent 治理与子轨迹可验证。12.1 已完成（2026-11-28）：`[context]` 配置、每轮预算快照、保守估算、usage 校正与 `tracing` 观测。12.2 已完成（2026-11-29）：最老连续已完成 turn 的摘要式压缩、tool 对完整性、前缀/最近 turn 保留、fail-open、无递归摘要与 disabled 零调用。12.3 已完成（2026-11-29，core v4 已批准）：`ContextCompressed` trace-only 证据与 `trace verify --replay` 确定性重建，压缩收紧为有 trace sink 才运行。12.4 已完成（2026-11-29）：固定前缀字节稳定、Anthropic 显式缓存 opt-in、cache usage 仅 tracing、不改 `TokenUsage`。12.5 已完成（2026-11-29）：30+ turn 脚本化 SSE E2E 覆盖多次压缩/fail-open/大工具结果 artifact/resume/trace verify，CLI 与 ACP 默认关闭回归，README/Arch 限制说明。剩余 12.6 发布 v0.13.0；12.7 的 9.3b/9.7b 依赖审批，不阻塞本版。压缩仍默认 disabled。详见 Phase 12 章；各 Task 仍须逐个确认后实施。
+· Phase 12（2026-11-28 规划，目标 v0.13.0；进行中）：上下文窗口治理与长任务可验证性。用户已确认版本主题对调：v0.13.0 先补上下文窗口/长任务短板，v0.14.0 再做多 Agent 治理与子轨迹可验证。12.1 已完成（2026-11-28）：`[context]` 配置、每轮预算快照、保守估算、usage 校正与 `tracing` 观测。12.2 已完成（2026-11-29）：最老连续已完成 turn 的摘要式压缩、tool 对完整性、前缀/最近 turn 保留、fail-open、无递归摘要与 disabled 零调用。12.3 已完成（2026-11-29，core v4 已批准）：`ContextCompressed` trace-only 证据与 `trace verify --replay` 确定性重建，压缩收紧为有 trace sink 才运行。12.4 已完成（2026-11-29）：固定前缀字节稳定、Anthropic 显式缓存 opt-in、cache usage 仅 tracing、不改 `TokenUsage`。12.5 已完成（2026-11-29）：30+ turn 脚本化 SSE E2E 覆盖多次压缩/fail-open/大工具结果 artifact/resume/trace verify，CLI 与 ACP 默认关闭回归，README/Arch 限制说明。12.6 本地发布准备已完成（0.13.0），用户已授权打 tag/发布，执行中；12.7 的 9.3b/9.7b 依赖审批，不阻塞本版。压缩仍默认 disabled。详见 Phase 12 章；各 Task 仍须逐个确认后实施。
 · Task 12.5 发现（既有行为，不在 12.5 修复）：one-shot CLI 在 `main` 中经 `std::process::exit` 退出，不会 drop `EventStore`，文件库因此留下非空 `-wal` sidecar；紧接着运行 `jessica trace verify` 会被只读审计以 `PendingWal` 拒绝。当前 E2E 先以读写方式重开事件库完成 checkpoint 再审计。若要让“运行后立即审计”无需人工步骤，需单独 Task 选择在 exit 前显式 checkpoint，或调整审计入口的 WAL 契约（后者需重新评估 `immutable=1` 的只读语义）。
 
 · Phase 11（E0、E1a–E1g、E2、E3a–E3b、E4 与 E5 已完成）：`jessica-engine` 受治理运行时抽取。2026-11-28 用户确认方向并要求作为候选写入 `PLAN.md`，随后完成 E0 行为基线；E1 获授权后按计划拆分，E1a 已交付 crate/API/端口/配置骨架，E1b 已交付 engine 侧 `PolicyV2`/`ArtifactStore`/`ResultManager`/`GovernanceState`/`GovernedTool` 与最小 `run_turn` 垂直切片，E1c 已交付 `EventSink` 兼容面、`ToolPolicy`/`ToolResultManager` 端口与 CLI 治理适配层，E1d 已交付 descriptor 元数据迁移、CLI/engine patch 解析等价性测试与 engine artifact retention/GC；E2 已交付 journal/pump/EventRecorder 迁入、`TraceStore` 与 `TracePolicy::Required`；E3 按 E3a/E3b 拆分，E3a 交付 engine 侧 `run_turn_request`/`resume_turn`、acceptance、memory/skills 后处理与固定初始消息顺序，E3b 交付 delegation、CLI 委托与 config 拆分；E4 交付 CLI/ACP 单一装配，删除 `events`/`pump`/`replay` 垫片并把离线 replay 迁入 engine；E5 冻结 engine 公共 API，新增 3 个 `compile_fail` doctest、公开示例与 `cargo tree` 依赖检查。E1e 已完成（2026-11-28）：`policy simulate` 改用 engine `PolicyV2` 并删除 CLI 重复实现；E1f 已完成（2026-11-28）：catalog profile 表与过滤归 engine（workspace 0.12.0）；E1g 已完成（2026-11-28）：artifact sidecar v1、`ResultManager`/`ReadArtifactTool` 归 engine，CLI `artifacts.rs` 已删除。CLI 已依赖 engine 并通过 ports 复用 engine 的治理顺序；仅保留 catalog 候选装配/hidden reason 的宿主实现，E1 已完成。E5 已于 2026-11-28 完成；冻结后 engine API 变更需单开 Task。详见 Phase 11 章；engine 现为 CLI/ACP 唯一受治理 turn 路径。

@@ -19,7 +19,8 @@ event-sourced persistence.
 | `jessica-tools` | Native file, search, git, and command tools |
 | `jessica-cli` | Adapter and composition root for the executable |
 
-See `CLAUDE.md` for project rules and `PLAN.md` for the delivery plan.
+See `CLAUDE.md` for project rules, `PLAN.md` for the delivery plan, and
+`CHANGELOG.md` for release notes.
 
 ## Development checks
 
