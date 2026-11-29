@@ -304,6 +304,7 @@ impl<'a> RecoveryBuilder<'a> {
             | AgentEvent::PermissionDecided { .. }
             | AgentEvent::ChildSessionStarted { .. }
             | AgentEvent::ChildSessionEnded { .. }
+            | AgentEvent::ContextCompressed { .. }
             | AgentEvent::Error { .. } => {
                 self.ensure_running(seq)?;
                 Ok(())

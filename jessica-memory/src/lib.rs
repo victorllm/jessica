@@ -725,6 +725,7 @@ pub(crate) fn event_type_tag(event: &AgentEvent) -> &'static str {
         AgentEvent::PermissionDecided { .. } => "permission_decided",
         AgentEvent::ChildSessionStarted { .. } => "child_session_started",
         AgentEvent::ChildSessionEnded { .. } => "child_session_ended",
+        AgentEvent::ContextCompressed { .. } => "context_compressed",
         AgentEvent::PolicyDenied { .. } => "policy_denied",
         AgentEvent::BudgetExceeded { .. } => "budget_exceeded",
         AgentEvent::AcceptanceFailed { .. } => "acceptance_failed",

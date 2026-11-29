@@ -1,6 +1,6 @@
 # Jessica 架构（当前实现）
 
-> 状态快照：2026-11-28，对应 workspace 版本 `0.12.0`。
+> 状态快照：2026-11-29，对应 workspace 版本 `0.13.0`。
 >
 > 本文只描述**已经落地并可验收**的架构，不描述未来计划。`README.md` 面向使用与行为说明，`PLAN.md` 面向任务与进度，本文面向代码结构与运行时数据流。若三者冲突，以代码与验收测试为准。
 
@@ -76,7 +76,7 @@ Jessica 是一个确定性 Rust Agent 运行时，核心目标不是让模型“
 
 ## 3. Workspace 与依赖方向
 
-Workspace 使用 `resolver = "2"`，版本单一来源为根 `Cargo.toml` 的 `[workspace.package] version = "0.12.0"`。
+Workspace 使用 `resolver = "2"`，版本单一来源为根 `Cargo.toml` 的 `[workspace.package] version = "0.13.0"`。
 
 | Crate | 角色 | 允许的内部依赖 | 关键实现依赖 |
 | --- | --- | --- | --- |
@@ -918,7 +918,7 @@ Artifact 存储：
 
 ### 9.2 Trace schema
 
-当前生产者版本 `TRACE_SCHEMA_VERSION = 3`，可读版本 1–3。
+当前生产者版本 `TRACE_SCHEMA_VERSION = 4`，可读版本 1–4。
 
 `TraceEvent` 是版本化信封：
 
@@ -932,12 +932,14 @@ Artifact 存储：
   - `ChildAgent { call_id, event }`（v3）
   - `Gap { skipped, reason }`：记录广播丢失，出现即表示证据不完整
 
+`AgentEvent::ContextCompressed`（v4）是 trace-only 证据，位于对应 provider 调用之前，记录调用序号、策略版本、被替换范围与 digest、完整摘要内容与 digest、压缩后视图 digest、前后估算 token、触发原因与摘要 provider/model。它不进入 legacy 事件流，也不广播。
+
 不变量：
 
 - 一个 trace 以 `turn_started` 开始；
 - 以 `turn_ended` 结束才算 closed；
 - 没有 terminal marker 的 trace 可读，但显式报告为不完整，绝不自动当作完整；
-- v1 trace 不得包含 v2-only 事件；v2 不得包含 `ChildAgent`；
+- v1 trace 不得包含 v2-only 事件；v2 不得包含 `ChildAgent`；v4 之前的 trace 不得包含 `ContextCompressed`；
 - 读取器拒绝比当前 build 更新的版本。
 
 ### 9.3 存储与哈希链
@@ -960,10 +962,10 @@ prev_hash  = 上一条 entry_hash；第一条为全零 genesis
 `jessica trace verify` 只读打开事件库，不创建、不迁移。检查三层：
 
 1. **结构完整性**：连续序号、信封与镜像列一致、开头/结尾 marker、closed 一致性；
-2. **v2/v3 语义**：attempt/session 归属、round 生命周期、权限决议、child-session 配对；
+2. **v2/v3/v4 语义**：attempt/session 归属、round 生命周期、权限决议、child-session 配对，以及压缩证据的顺序、范围、摘要与视图 digest；
 3. **镜像一致性**：每个镜像 agent 事件都能在 legacy 事件流中找到相同 session、timestamp、payload 的行（多重集匹配）。
 
-可选 `--replay` 再驱动确定性回放引擎，要求产出事件序列与记录一致；默认不执行回放。
+可选 `--replay` 再驱动确定性回放引擎，要求产出事件序列与记录一致；压缩证据作为 replay 输入在对应 provider 调用前应用，不调用 provider、不重新摘要，未使用或被篡改的证据 fail closed。默认不执行回放。
 
 其他证据命令：
 
@@ -989,7 +991,7 @@ prev_hash  = 上一条 entry_hash；第一条为全零 genesis
 - `--resume` 依赖 legacy 事件流 + bootstrap metadata；
 - trace 是审计证据，带有更完整的 turn 归属和哈希链；
 - ACP 恢复另有自己的会话索引（见第 14 节）；
-- 当前没有 trace 保留期和隐私删除机制；事件库和导出的 bundle 应视为包含完整对话与工具输出。
+- 当前没有 trace 保留期和隐私删除机制；事件库和导出的 bundle 应视为包含完整对话、工具输出、子 Agent 轨迹与压缩摘要正文。
 
 ---
 
@@ -1007,6 +1009,7 @@ OPENAI_MODEL
 
 JESSICA_PROVIDER=anthropic
 ANTHROPIC_API_KEY / ANTHROPIC_BASE_URL / ANTHROPIC_MODEL 等
+ANTHROPIC_PROMPT_CACHE        # 可选，true/1/on 开启显式 prompt caching；默认关闭
 ```
 
 具体变量名由各 provider 的 `from_env` 校验。凭据只来自环境。
@@ -1018,6 +1021,29 @@ ANTHROPIC_API_KEY / ANTHROPIC_BASE_URL / ANTHROPIC_MODEL 等
 - `ReliableProvider`：重试、请求超时、stream idle timeout、熔断、速率限制和并发限制。
 
 Provider 在启动时只包一次可靠性层；不会在轮次或子 Agent 中重复包装。
+
+### 10.1.1 请求前缀与缓存
+
+请求前缀顺序固定为：system prompt → tool schemas → memory/skill 注入 → history → 当前 user 输入。engine 的 `fresh_conversation` 与 `ContextBudgetProvider` 都不重排该顺序；新 turn 只在前缀后追加内容，压缩摘要只插入到被保留前缀之后，因此两次压缩之间的前缀字节稳定。tool schema 由工具目录按名称排序，跨 turn 保持字节一致。
+
+- **Anthropic**：显式缓存需要 `ANTHROPIC_PROMPT_CACHE=true`（默认 false），provider 在第一个 system block 和最后一个 tool 定义上写 `cache_control: {"type": "ephemeral"}`。缓存断点只覆盖稳定前缀；memory/skill 位于 system prompt 之后，不参与该断点。Anthropic 仍可能因前缀低于模型最小长度而不缓存，provider 不伪造命中。响应中的 `cache_creation_input_tokens` / `cache_read_input_tokens` 只写 `tracing`，不进入 `TokenUsage`。
+- **OpenAI-compatible**：服务端在支持时自动缓存，没有客户端显式标记；Jessica 不发送 `cache_control` 或 `prompt_cache_key`。`prompt_tokens_details.cached_tokens` 只写 `tracing`，不进入 `TokenUsage`。
+
+缓存只影响计费提示，不改变请求语义、模型输出或预算语义；`TokenUsage` 仍只有 prompt/completion 两个计数。
+
+### 10.1.2 上下文预算与压缩
+
+`[context]` 描述单个 provider 请求的窗口，独立于 `[budget].max_tokens`（后者约束一轮累计 token）。默认 `enabled = false`。启用且该 turn 有 trace sink 时，engine 在每个 provider 调用前做保守估算：
+
+- 每条消息、每个 tool call 与 tool schema 有固定开销，文本按 UTF-8 字节近似（每 token 3 字节），tool 参数与 schema 也计入；
+- 估算用 provider 报告的 prompt token 在本轮校正，系数夹在 0.25–4.0；
+- 触发点为 `ceil((max_context_tokens - reserve_output_tokens) * compression_threshold)`。
+
+触发后选择最老的连续已完成 turn，用一条带 `[jessica:compressed-context]` 标记的 system 摘要替换；system prompt、memory/skill 注入、最近 `keep_recent_turns` 个已完成 turn、当前输入与完整 tool 对始终保留。摘要请求走同一 provider、无工具、固定 prompt，受 `summary_max_tokens` 截断与摘要超时限制；同一 turn 内相同范围与 digest 的摘要只计算一次并复用。失败路径 fail-open：provider 错误、超时、空摘要、不减少估算或不完整 tool 对都保留原始上下文。
+
+压缩只改变当前 provider 调用的消息视图，不改写 runtime transcript、legacy 事件流或 ACP 会话历史。因此 `session/load` 与 `--resume` 恢复的仍是存储中的未压缩历史，下一 turn 可以重新压缩；ACP 恢复受其历史上限约束。ACP 的 `max_history_messages`/`max_history_bytes` 在提交时先裁剪历史，engine 只能看到裁剪后的内容，压缩无法找回被 ACP 丢弃的 turn。
+
+每个被压缩的 provider 调用在 trace 中写入 `ContextCompressed`（schema v4，trace-only）：调用序号、策略版本、被替换范围与 digest、完整摘要文本与 digest、压缩后视图 digest、前后估算、触发原因与摘要 provider/model。`trace verify --replay` 把该证据作为输入重建视图，不调用 provider、不重新摘要；缺失、未使用或被篡改即 fail closed。摘要正文与普通消息同级敏感，事件库和导出 bundle 会随每次压缩增长；没有 trace sink 的 turn 不压缩。
 
 ### 10.2 预算计数
 
@@ -1237,6 +1263,7 @@ Preset 不会自动启用 memory、skills 或 reliability；这些子系统写�
 可热重载：
 
 - `[budget]`
+- `[context]`
 - `[policy]`
 - `[tools]`（含 `[tools.bash]` 和 `[tools.supervisor]`）
 - `[sensor]`

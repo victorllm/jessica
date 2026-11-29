@@ -97,6 +97,7 @@ pub(crate) fn build_engine(
             max_result_bytes: config.budget.max_result_bytes,
         })
         .with_result(result_config)
+        .with_context(config.context.to_engine_context())
         .with_catalog_limits(CatalogLimits {
             max_exposed_tools: config.tools.max_exposed_tools,
             max_tool_schema_bytes: config.tools.max_tool_schema_bytes,

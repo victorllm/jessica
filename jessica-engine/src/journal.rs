@@ -139,7 +139,10 @@ enum JournalCommand {
         /// bounded queue stores many of these commands.
         trace: Box<TraceEvent>,
         /// Session-scoped legacy event, when the entry has one.
-        legacy: Option<(SessionId, AgentEvent)>,
+        ///
+        /// Boxed so the bounded queue does not hold a full event payload inline
+        /// for every command.
+        legacy: Option<Box<(SessionId, AgentEvent)>>,
         /// Acknowledges the write when the caller must wait for it.
         ack: Option<Ack>,
     },
@@ -498,7 +501,7 @@ impl TurnJournal {
 
         self.send_agent_command(JournalCommand::Trace {
             trace: Box::new(trace),
-            legacy,
+            legacy: legacy.map(Box::new),
             ack: None,
         })
         .await?;
@@ -631,6 +634,7 @@ impl TurnJournal {
             AgentEvent::ChildSessionStarted { .. }
             | AgentEvent::ChildSessionEnded { .. }
             | AgentEvent::PermissionDecided { .. }
+            | AgentEvent::ContextCompressed { .. }
             | AgentEvent::AcceptanceFailed { .. }
             | AgentEvent::PolicyDenied { .. } => {
                 return Err(format!(
@@ -787,6 +791,39 @@ impl TurnJournal {
                     clear_current: false,
                 })
             }
+            AgentEvent::ContextCompressed {
+                provider_call,
+                range_start,
+                range_end,
+                ..
+            } => {
+                if *provider_call == 0 {
+                    return Err(
+                        "context-compression evidence reported provider call zero".to_owned()
+                    );
+                }
+                if range_start >= range_end {
+                    return Err(
+                        "context-compression evidence reported an empty replaced range".to_owned(),
+                    );
+                }
+                let current = state
+                    .current
+                    .clone()
+                    .ok_or_else(|| "an event arrived with no active session".to_owned())?;
+                Ok(PreparedEvent {
+                    trace: TraceEvent::new(
+                        turn_id,
+                        Some(current.attempt),
+                        Some(current.session_id),
+                        TracePayload::Agent {
+                            event: event.clone(),
+                        },
+                    ),
+                    legacy: None,
+                    clear_current: false,
+                })
+            }
             AgentEvent::ChildSessionStarted {
                 child_session_id,
                 call_id,
@@ -915,7 +952,7 @@ impl TurnJournal {
         let (ack, receiver) = oneshot::channel();
         self.send(JournalCommand::Trace {
             trace: Box::new(trace),
-            legacy,
+            legacy: legacy.map(Box::new),
             ack: Some(ack),
         })
         .await?;
@@ -1078,7 +1115,9 @@ async fn writer_loop(
                 let _ = ack.send(Ok(()));
             }
             JournalCommand::Trace { trace, legacy, ack } => {
-                let result = journal.record_traced(*trace, legacy).await;
+                let result = journal
+                    .record_traced(*trace, legacy.map(|legacy| *legacy))
+                    .await;
                 match result {
                     Ok(()) => {
                         if let Some(ack) = ack {
@@ -2322,6 +2361,125 @@ mod tests {
             "unexpected error: {error}"
         );
         journal.shutdown();
+    }
+
+    #[tokio::test]
+    async fn a_child_cannot_claim_compression_evidence() {
+        let (_recorder, journal, _parent, child) = journal_with_parent_session().await;
+        let sink = journal.sink().expect("sink");
+        let child_sink = journal.child_sink().expect("child sink");
+        open_child_bracket(&sink, &child).await;
+
+        let error = child_sink
+            .emit(
+                child,
+                "parent-call".to_owned(),
+                AgentEvent::ContextCompressed {
+                    provider_call: 1,
+                    strategy_version: 1,
+                    range_start: 1,
+                    range_end: 3,
+                    replaced_digest: "a".repeat(64),
+                    summary: "[jessica:compressed-context]\nsummary".to_owned(),
+                    summary_digest: "b".repeat(64),
+                    view_digest: "c".repeat(64),
+                    before_tokens: 80,
+                    after_tokens: 20,
+                    trigger: "threshold".to_owned(),
+                    summary_provider: "host-provider".to_owned(),
+                    summary_model: None,
+                },
+            )
+            .await
+            .expect_err("child compression must stay outside this task's evidence model");
+
+        assert!(
+            error.to_string().contains("parent-only event"),
+            "unexpected error: {error}"
+        );
+        journal.shutdown();
+    }
+
+    #[tokio::test]
+    async fn compression_evidence_is_trace_only_and_attributed_to_the_open_session() {
+        let recorder = Arc::new(RecordingJournal::default());
+        let (journal, _cancel) = active_journal(&recorder, 16);
+        let session = SessionId::new("attempt-context");
+        let turn = TurnId::new("turn-context");
+        let messages = vec![Message::system("system"), Message::user("go")];
+
+        journal
+            .begin_turn(
+                turn,
+                TraceTurnMode::Fresh,
+                messages.clone(),
+                session.clone(),
+            )
+            .await
+            .expect("turn must start");
+        journal.begin_attempt(1, &session).expect("attempt one");
+        journal
+            .record_session_start(&session, &messages)
+            .await
+            .expect("metadata");
+        let sink = journal.sink().expect("persistence must expose a sink");
+        sink.emit(AgentEvent::SessionStarted {
+            session_id: session.clone(),
+            messages,
+        })
+        .await
+        .expect("session start");
+        sink.emit(AgentEvent::ContextCompressed {
+            provider_call: 1,
+            strategy_version: 1,
+            range_start: 1,
+            range_end: 3,
+            replaced_digest: "a".repeat(64),
+            summary: "[jessica:compressed-context]\nsummary".to_owned(),
+            summary_digest: "b".repeat(64),
+            view_digest: "c".repeat(64),
+            before_tokens: 80,
+            after_tokens: 20,
+            trigger: "threshold".to_owned(),
+            summary_provider: "host-provider".to_owned(),
+            summary_model: None,
+        })
+        .await
+        .expect("compression evidence");
+        sink.emit(AgentEvent::SessionEnded {
+            session_id: session.clone(),
+            reason: SessionEndReason::Completed,
+        })
+        .await
+        .expect("session end");
+        journal
+            .finish_turn(SessionEndReason::Completed)
+            .await
+            .expect("turn must close");
+        journal.shutdown();
+
+        let records = recorder.records();
+        assert_eq!(
+            records.len(),
+            5,
+            "turn start, session start, evidence, session end, turn end: {records:?}"
+        );
+        let trace = &records[2].0;
+        assert_eq!(trace.attempt, Some(1));
+        assert_eq!(trace.session_id.as_ref(), Some(&session));
+        assert!(matches!(
+            trace.payload,
+            TracePayload::Agent {
+                event: AgentEvent::ContextCompressed {
+                    provider_call: 1,
+                    ..
+                }
+            }
+        ));
+        assert!(
+            records[2].1.is_none(),
+            "compression evidence must not be mirrored to the legacy log"
+        );
     }
 
     #[tokio::test]

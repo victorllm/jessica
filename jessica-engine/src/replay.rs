@@ -13,7 +13,7 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::io;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -21,10 +21,11 @@ use async_trait::async_trait;
 use jessica_core::llm::{LlmError, LlmEvent, LlmProvider, LlmStream};
 use jessica_core::tool::{Tool, ToolRegistry, ToolRegistryError, ToolSchema};
 use jessica_core::types::{
-    AgentEvent, Budget, SessionEndReason, SessionId, TokenUsage, ToolCall, ToolResult,
+    AgentEvent, Budget, Message, SessionEndReason, SessionId, TokenUsage, ToolCall, ToolResult,
 };
 use jessica_runtime::{AgentLoop, RecordedEvent, SessionCheckpoint};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use thiserror::Error;
 use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
@@ -116,9 +117,11 @@ async fn replay_from(
         None => max_rounds,
     };
 
+    let evidence = ContextEvidence::collect(&stored.events)?;
     let results = Arc::new(RecordedResults::new(tool_results));
     let registry = Arc::new(build_registry(&results)?);
-    let provider = Arc::new(ScriptedProvider::new(provider_rounds));
+    let scripted = Arc::new(ScriptedProvider::new(provider_rounds));
+    let provider = Arc::new(ReplayContextProvider::new(Arc::clone(&scripted), evidence));
     let (sender, receiver) = broadcast::channel(EVENT_BUFFER);
     let agent = AgentLoop::new(
         Arc::clone(&provider) as Arc<dyn LlmProvider>,
@@ -150,13 +153,23 @@ async fn replay_from(
     drop(agent);
     let events = collector.await.map_err(ReplayError::Task)??;
 
-    if provider.was_exhausted() {
+    if let Some(message) = provider.failure() {
+        return Err(ReplayError::ContextEvidence { message });
+    }
+    if let Some(provider_call) = provider.first_unused() {
+        return Err(ReplayError::ContextEvidence {
+            message: format!(
+                "context evidence for provider call {provider_call} was not consumed by replay"
+            ),
+        });
+    }
+    if scripted.was_exhausted() {
         return Err(ReplayError::ScriptExhausted);
     }
     if let Some(tool) = results.missing() {
         return Err(ReplayError::MissingToolResult { tool });
     }
-    let remaining = provider.remaining();
+    let remaining = scripted.remaining();
     if remaining != 0 {
         return Err(ReplayError::UnusedScriptRounds { remaining });
     }
@@ -296,6 +309,274 @@ impl LlmProvider for ScriptedProvider {
                 })
             }
         }
+    }
+}
+
+/// One recorded compression decision for a provider call.
+#[derive(Debug, Clone)]
+struct ContextEvidence {
+    /// One-based provider call this decision applied to.
+    provider_call: u64,
+    /// Strategy version recorded by the engine.
+    strategy_version: u16,
+    /// Replaced range start in the uncompressed transcript.
+    range_start: usize,
+    /// Replaced range end, exclusive.
+    range_end: usize,
+    /// Digest of the replaced messages.
+    replaced_digest: String,
+    /// Exact system message content inserted in place of the range.
+    summary: String,
+    /// Digest of the summary content.
+    summary_digest: String,
+    /// Digest of the full compressed view.
+    view_digest: String,
+    /// Estimated prompt tokens before compression.
+    before_tokens: u64,
+    /// Estimated prompt tokens after compression.
+    after_tokens: u64,
+    /// Trigger reason.
+    trigger: String,
+    /// Summary provider label.
+    summary_provider: String,
+}
+
+impl ContextEvidence {
+    /// Extracts compression evidence from the recorded stream.
+    fn collect(events: &[RecordedEvent]) -> Result<BTreeMap<u64, Self>, ReplayError> {
+        let mut evidence = BTreeMap::new();
+        for recorded in events {
+            let AgentEvent::ContextCompressed {
+                provider_call,
+                strategy_version,
+                range_start,
+                range_end,
+                replaced_digest,
+                summary,
+                summary_digest,
+                view_digest,
+                before_tokens,
+                after_tokens,
+                trigger,
+                summary_provider,
+                ..
+            } = recorded.event()
+            else {
+                continue;
+            };
+            let start = usize::try_from(*range_start).map_err(|_| ReplayError::ContextEvidence {
+                message: format!(
+                    "provider call {provider_call} has an out-of-range start index {range_start}"
+                ),
+            })?;
+            let end = usize::try_from(*range_end).map_err(|_| ReplayError::ContextEvidence {
+                message: format!(
+                    "provider call {provider_call} has an out-of-range end index {range_end}"
+                ),
+            })?;
+            let item = Self {
+                provider_call: *provider_call,
+                strategy_version: *strategy_version,
+                range_start: start,
+                range_end: end,
+                replaced_digest: replaced_digest.clone(),
+                summary: summary.clone(),
+                summary_digest: summary_digest.clone(),
+                view_digest: view_digest.clone(),
+                before_tokens: *before_tokens,
+                after_tokens: *after_tokens,
+                trigger: trigger.clone(),
+                summary_provider: summary_provider.clone(),
+            };
+            if evidence.insert(*provider_call, item).is_some() {
+                return Err(ReplayError::ContextEvidence {
+                    message: format!(
+                        "provider call {provider_call} has more than one compression record"
+                    ),
+                });
+            }
+        }
+        Ok(evidence)
+    }
+
+    /// Rebuilds and validates the compressed view for `messages`.
+    fn apply(&self, messages: &[Message]) -> Result<Vec<Message>, String> {
+        if self.strategy_version != 1 {
+            return Err(format!(
+                "provider call {} uses unknown context strategy version {}",
+                self.provider_call, self.strategy_version
+            ));
+        }
+        if self.trigger != "threshold" {
+            return Err(format!(
+                "provider call {} has unknown compression trigger `{}`",
+                self.provider_call, self.trigger
+            ));
+        }
+        if self.summary_provider.is_empty() {
+            return Err(format!(
+                "provider call {} has an empty summary provider",
+                self.provider_call
+            ));
+        }
+        if self.range_start >= self.range_end || self.range_end > messages.len() {
+            return Err(format!(
+                "provider call {} has range {}..{} outside a {}-message transcript",
+                self.provider_call,
+                self.range_start,
+                self.range_end,
+                messages.len()
+            ));
+        }
+        if self.summary.is_empty() {
+            return Err(format!(
+                "provider call {} records an empty summary",
+                self.provider_call
+            ));
+        }
+        if sha256_hex(self.summary.as_bytes()) != self.summary_digest {
+            return Err(format!(
+                "provider call {} summary digest does not match the recorded summary",
+                self.provider_call
+            ));
+        }
+        let replaced = &messages[self.range_start..self.range_end];
+        let replaced_bytes = serde_json::to_vec(replaced).map_err(|error| {
+            format!(
+                "provider call {} replaced range could not be serialized: {error}",
+                self.provider_call
+            )
+        })?;
+        if sha256_hex(&replaced_bytes) != self.replaced_digest {
+            return Err(format!(
+                "provider call {} replaced-range digest does not match the replay transcript",
+                self.provider_call
+            ));
+        }
+
+        let mut compressed = Vec::with_capacity(messages.len() - replaced.len() + 1);
+        compressed.extend_from_slice(&messages[..self.range_start]);
+        compressed.push(Message::system(self.summary.clone()));
+        compressed.extend_from_slice(&messages[self.range_end..]);
+        let view_bytes = serde_json::to_vec(&compressed).map_err(|error| {
+            format!(
+                "provider call {} compressed view could not be serialized: {error}",
+                self.provider_call
+            )
+        })?;
+        if sha256_hex(&view_bytes) != self.view_digest {
+            return Err(format!(
+                "provider call {} compressed-view digest does not match the reconstructed view",
+                self.provider_call
+            ));
+        }
+        if self.before_tokens <= self.after_tokens {
+            return Err(format!(
+                "provider call {} records compression that did not reduce the estimate",
+                self.provider_call
+            ));
+        }
+        Ok(compressed)
+    }
+}
+
+/// Returns the lowercase SHA-256 hex digest of `bytes`.
+fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    let mut encoded = String::with_capacity(64);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(encoded, "{byte:02x}");
+    }
+    encoded
+}
+
+/// Provider wrapper that applies recorded compression evidence before each
+/// scripted provider call.
+struct ReplayContextProvider {
+    /// Scripted provider that owns the recorded model output.
+    inner: Arc<ScriptedProvider>,
+    /// Compression records not yet consumed, keyed by provider call.
+    evidence: Mutex<BTreeMap<u64, ContextEvidence>>,
+    /// One-based provider-call counter.
+    call: AtomicU64,
+    /// First validation failure.
+    failure: Mutex<Option<String>>,
+}
+
+impl ReplayContextProvider {
+    /// Creates a provider from the recorded evidence.
+    fn new(inner: Arc<ScriptedProvider>, evidence: BTreeMap<u64, ContextEvidence>) -> Self {
+        Self {
+            inner,
+            evidence: Mutex::new(evidence),
+            call: AtomicU64::new(0),
+            failure: Mutex::new(None),
+        }
+    }
+
+    /// Returns the first evidence validation failure.
+    fn failure(&self) -> Option<String> {
+        self.failure
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    /// Returns the first recorded provider call that replay never reached.
+    fn first_unused(&self) -> Option<u64> {
+        self.evidence
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .keys()
+            .next()
+            .copied()
+    }
+
+    /// Records one validation failure.
+    fn fail(&self, message: String) {
+        let mut failure = self
+            .failure
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if failure.is_none() {
+            *failure = Some(message);
+        }
+    }
+}
+
+#[async_trait]
+impl LlmProvider for ReplayContextProvider {
+    async fn stream_chat(
+        &self,
+        messages: &[Message],
+        tools: &[ToolSchema],
+    ) -> Result<LlmStream, LlmError> {
+        let call = self.call.fetch_add(1, Ordering::Relaxed).saturating_add(1);
+        let evidence = self
+            .evidence
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&call);
+        let Some(evidence) = evidence else {
+            return self.inner.stream_chat(messages, tools).await;
+        };
+        if evidence.provider_call != call {
+            let message = format!(
+                "context evidence names provider call {} but replay is at call {call}",
+                evidence.provider_call
+            );
+            self.fail(message.clone());
+            return Err(LlmError::Request { message });
+        }
+        let compressed = match evidence.apply(messages) {
+            Ok(compressed) => compressed,
+            Err(message) => {
+                self.fail(message.clone());
+                return Err(LlmError::Request { message });
+            }
+        };
+        self.inner.stream_chat(&compressed, tools).await
     }
 }
 
@@ -587,6 +868,7 @@ impl<'a> ScriptBuilder<'a> {
             AgentEvent::SessionEnded { session_id, reason } => {
                 self.on_end(seq, session_id, *reason)
             }
+            AgentEvent::ContextCompressed { .. } => self.on_context_evidence(seq),
             AgentEvent::PermissionDecided { .. }
             | AgentEvent::ChildSessionStarted { .. }
             | AgentEvent::ChildSessionEnded { .. }
@@ -594,6 +876,25 @@ impl<'a> ScriptBuilder<'a> {
             | AgentEvent::BudgetExceeded { .. }
             | AgentEvent::AcceptanceFailed { .. } => Ok(()),
         }
+    }
+
+    /// Requires compression evidence to arrive after `round_started` and
+    /// before any model output for that round.
+    fn on_context_evidence(&mut self, seq: u64) -> Result<(), ReplayError> {
+        if self.explicit_round.is_none() || !self.explicit_open {
+            return Err(ReplayError::ContextEvidence {
+                message: format!("event {seq} records compression outside an open explicit round"),
+            });
+        }
+        if !self.current.events.is_empty() || !self.current.calls.is_empty() || self.current.failed
+        {
+            return Err(ReplayError::ContextEvidence {
+                message: format!(
+                    "event {seq} records compression after model output for the same call"
+                ),
+            });
+        }
+        Ok(())
     }
 
     /// Starts an explicitly numbered model round.
@@ -1141,6 +1442,13 @@ pub enum ReplayError {
         /// Reason produced by the replay loop.
         actual: SessionEndReason,
     },
+    /// Recorded context-compression evidence is missing, malformed, or does
+    /// not match the transcript it claims to compress.
+    #[error("recorded context-compression evidence is invalid: {message}")]
+    ContextEvidence {
+        /// Description of the failed evidence check.
+        message: String,
+    },
     /// The bounded event buffer overflowed.
     #[error("the replay event buffer lagged by {skipped} events")]
     EventLag {
@@ -1463,6 +1771,324 @@ mod tests {
                 .iter()
                 .any(|event| matches!(event, AgentEvent::SessionStarted { .. })),
             "a resumed loop must not invent a session start"
+        );
+    }
+
+    /// Builds valid compression evidence for `messages[start..end]`.
+    fn compression_evidence(messages: &[Message], start: usize, end: usize) -> ContextEvidence {
+        let summary = "[jessica:compressed-context]\ncondensed history".to_owned();
+        let replaced = serde_json::to_vec(&messages[start..end]).expect("messages must serialize");
+        let mut compressed = Vec::with_capacity(messages.len() - (end - start) + 1);
+        compressed.extend_from_slice(&messages[..start]);
+        compressed.push(Message::system(summary.clone()));
+        compressed.extend_from_slice(&messages[end..]);
+        ContextEvidence {
+            provider_call: 1,
+            strategy_version: 1,
+            range_start: start,
+            range_end: end,
+            replaced_digest: sha256_hex(&replaced),
+            summary_digest: sha256_hex(summary.as_bytes()),
+            view_digest: sha256_hex(
+                &serde_json::to_vec(&compressed).expect("messages must serialize"),
+            ),
+            summary,
+            before_tokens: 100,
+            after_tokens: 20,
+            trigger: "threshold".to_owned(),
+            summary_provider: "host-provider".to_owned(),
+        }
+    }
+
+    /// Converts evidence back into its recorded event.
+    fn evidence_event(evidence: &ContextEvidence) -> AgentEvent {
+        AgentEvent::ContextCompressed {
+            provider_call: evidence.provider_call,
+            strategy_version: evidence.strategy_version,
+            range_start: evidence.range_start as u64,
+            range_end: evidence.range_end as u64,
+            replaced_digest: evidence.replaced_digest.clone(),
+            summary: evidence.summary.clone(),
+            summary_digest: evidence.summary_digest.clone(),
+            view_digest: evidence.view_digest.clone(),
+            before_tokens: evidence.before_tokens,
+            after_tokens: evidence.after_tokens,
+            trigger: evidence.trigger.clone(),
+            summary_provider: evidence.summary_provider.clone(),
+            summary_model: None,
+        }
+    }
+
+    #[test]
+    fn recorded_compression_evidence_rebuilds_the_provider_view() {
+        let messages = vec![
+            Message::system("system"),
+            Message::user("old question"),
+            Message::assistant("old answer"),
+            Message::user("current"),
+        ];
+        let evidence = compression_evidence(&messages, 1, 3);
+
+        let compressed = evidence
+            .apply(&messages)
+            .expect("valid evidence must reconstruct its view");
+        assert_eq!(
+            compressed,
+            vec![
+                Message::system("system"),
+                Message::system(evidence.summary.clone()),
+                Message::user("current"),
+            ]
+        );
+    }
+
+    #[test]
+    fn recorded_compression_evidence_fails_closed_when_any_field_disagrees() {
+        let messages = vec![
+            Message::system("system"),
+            Message::user("old question"),
+            Message::assistant("old answer"),
+            Message::user("current"),
+        ];
+        let valid = compression_evidence(&messages, 1, 3);
+        let cases = vec![
+            (
+                "summary",
+                ContextEvidence {
+                    summary: "tampered".to_owned(),
+                    ..valid.clone()
+                },
+                "summary digest",
+            ),
+            (
+                "range",
+                ContextEvidence {
+                    range_end: 4,
+                    ..valid.clone()
+                },
+                "replaced-range digest",
+            ),
+            (
+                "replaced digest",
+                ContextEvidence {
+                    replaced_digest: "0".repeat(64),
+                    ..valid.clone()
+                },
+                "replaced-range digest",
+            ),
+            (
+                "view digest",
+                ContextEvidence {
+                    view_digest: "0".repeat(64),
+                    ..valid.clone()
+                },
+                "compressed-view digest",
+            ),
+            (
+                "no reduction",
+                ContextEvidence {
+                    after_tokens: valid.before_tokens,
+                    ..valid.clone()
+                },
+                "did not reduce",
+            ),
+            (
+                "strategy",
+                ContextEvidence {
+                    strategy_version: 2,
+                    ..valid.clone()
+                },
+                "unknown context strategy",
+            ),
+            (
+                "trigger",
+                ContextEvidence {
+                    trigger: "manual".to_owned(),
+                    ..valid.clone()
+                },
+                "unknown compression trigger",
+            ),
+            (
+                "provider",
+                ContextEvidence {
+                    summary_provider: String::new(),
+                    ..valid.clone()
+                },
+                "empty summary provider",
+            ),
+        ];
+
+        for (label, evidence, expected) in cases {
+            let error = evidence
+                .apply(&messages)
+                .expect_err("tampered evidence must fail closed");
+            assert!(error.contains(expected), "{label}: {error}");
+        }
+
+        let out_of_range = ContextEvidence {
+            range_end: 99,
+            ..valid
+        };
+        let error = out_of_range
+            .apply(&messages)
+            .expect_err("an out-of-range span must fail closed");
+        assert!(error.contains("outside a 4-message transcript"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn replay_consumes_compression_evidence_without_reemitting_it() {
+        let initial = vec![Message::user("replay this")];
+        let evidence = compression_evidence(&initial, 0, 1);
+        let recorded = vec![
+            AgentEvent::SessionStarted {
+                session_id: session_id(),
+                messages: initial,
+            },
+            AgentEvent::RoundStarted { round: 1 },
+            evidence_event(&evidence),
+            AgentEvent::ModelDelta {
+                text: "answer".to_owned(),
+            },
+            AgentEvent::RoundFinished {
+                round: 1,
+                usage: None,
+            },
+            AgentEvent::SessionEnded {
+                session_id: session_id(),
+                reason: SessionEndReason::Completed,
+            },
+        ];
+        let expected: Vec<AgentEvent> = recorded
+            .iter()
+            .filter(|event| !matches!(event, AgentEvent::ContextCompressed { .. }))
+            .cloned()
+            .collect();
+
+        let replayed = replay_session(&session_id(), &stored(recorded))
+            .await
+            .expect("recorded evidence must let replay reconstruct the request");
+
+        assert_eq!(
+            replayed, expected,
+            "compression evidence is replay input, not replay output"
+        );
+    }
+
+    #[tokio::test]
+    async fn replay_rejects_tampered_or_misplaced_compression_evidence() {
+        let initial = vec![Message::user("replay this")];
+        let valid = compression_evidence(&initial, 0, 1);
+        let start = AgentEvent::SessionStarted {
+            session_id: session_id(),
+            messages: initial.clone(),
+        };
+        let end = AgentEvent::SessionEnded {
+            session_id: session_id(),
+            reason: SessionEndReason::Completed,
+        };
+        let answer = || AgentEvent::ModelDelta {
+            text: "answer".to_owned(),
+        };
+        let finished = || AgentEvent::RoundFinished {
+            round: 1,
+            usage: None,
+        };
+
+        let tampered = ContextEvidence {
+            summary: "tampered".to_owned(),
+            ..valid.clone()
+        };
+        let error = replay_session(
+            &session_id(),
+            &stored(vec![
+                start.clone(),
+                AgentEvent::RoundStarted { round: 1 },
+                evidence_event(&tampered),
+                answer(),
+                finished(),
+                end.clone(),
+            ]),
+        )
+        .await
+        .expect_err("a tampered summary must fail replay");
+        assert!(
+            matches!(error, ReplayError::ContextEvidence { ref message } if message.contains("summary digest")),
+            "unexpected error: {error}"
+        );
+
+        let unused = ContextEvidence {
+            provider_call: 2,
+            ..valid.clone()
+        };
+        let error = replay_session(
+            &session_id(),
+            &stored(vec![
+                start.clone(),
+                AgentEvent::RoundStarted { round: 1 },
+                evidence_event(&unused),
+                answer(),
+                finished(),
+                end.clone(),
+            ]),
+        )
+        .await
+        .expect_err("evidence for an unreached call must fail replay");
+        assert!(
+            matches!(error, ReplayError::ContextEvidence { ref message } if message.contains("not consumed")),
+            "unexpected error: {error}"
+        );
+
+        let duplicate = replay_session(
+            &session_id(),
+            &stored(vec![
+                start.clone(),
+                AgentEvent::RoundStarted { round: 1 },
+                evidence_event(&valid),
+                evidence_event(&valid),
+                answer(),
+                finished(),
+                end.clone(),
+            ]),
+        )
+        .await
+        .expect_err("duplicate evidence must fail replay");
+        assert!(
+            matches!(duplicate, ReplayError::ContextEvidence { ref message } if message.contains("more than one")),
+            "unexpected error: {duplicate}"
+        );
+
+        let outside_round = replay_session(
+            &session_id(),
+            &stored(vec![
+                start.clone(),
+                evidence_event(&valid),
+                answer(),
+                end.clone(),
+            ]),
+        )
+        .await
+        .expect_err("evidence outside a round must fail replay");
+        assert!(
+            matches!(outside_round, ReplayError::ContextEvidence { ref message } if message.contains("outside an open explicit round")),
+            "unexpected error: {outside_round}"
+        );
+
+        let after_output = replay_session(
+            &session_id(),
+            &stored(vec![
+                start,
+                AgentEvent::RoundStarted { round: 1 },
+                answer(),
+                evidence_event(&valid),
+                finished(),
+                end,
+            ]),
+        )
+        .await
+        .expect_err("evidence after model output must fail replay");
+        assert!(
+            matches!(after_output, ReplayError::ContextEvidence { ref message } if message.contains("after model output")),
+            "unexpected error: {after_output}"
         );
     }
 

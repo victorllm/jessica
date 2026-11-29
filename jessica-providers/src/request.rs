@@ -148,6 +148,72 @@ mod tests {
     }
 
     #[test]
+    fn request_prefix_bytes_are_stable_across_turns_and_compression() {
+        let messages = vec![
+            Message::system("system prompt"),
+            Message::system("memory guidance"),
+            Message::system("skill guidance"),
+            Message::user("first question"),
+        ];
+        let tools = vec![sample_tool_schema()];
+        let first = build_chat_request("gpt-test", &messages, &tools)
+            .expect("first request should be constructed");
+
+        let mut second_messages = messages.clone();
+        second_messages.push(Message::assistant("first answer"));
+        second_messages.push(Message::user("second question"));
+        let second = build_chat_request("gpt-test", &second_messages, &tools)
+            .expect("second request should be constructed");
+
+        let first_messages = first["messages"].as_array().expect("messages array");
+        let second_messages = second["messages"].as_array().expect("messages array");
+        assert_eq!(
+            serde_json::to_vec(&second_messages[..first_messages.len()])
+                .expect("messages must serialize"),
+            serde_json::to_vec(first_messages).expect("messages must serialize"),
+            "a new turn must extend the prefix without rewriting it"
+        );
+        assert_eq!(
+            serde_json::to_vec(&second["tools"]).expect("tools must serialize"),
+            serde_json::to_vec(&first["tools"]).expect("tools must serialize"),
+            "tool schemas must stay byte-identical between turns"
+        );
+
+        let compressed = build_chat_request(
+            "gpt-test",
+            &[
+                Message::system("system prompt"),
+                Message::system("memory guidance"),
+                Message::system("skill guidance"),
+                Message::system("[jessica:compressed-context] earlier turns"),
+                Message::user("second question"),
+            ],
+            &tools,
+        )
+        .expect("compressed request should be constructed");
+        assert_eq!(
+            serde_json::to_vec(&compressed["messages"].as_array().expect("messages array")[..3])
+                .expect("messages must serialize"),
+            serde_json::to_vec(&first_messages[..3]).expect("messages must serialize"),
+            "compression must insert after the preserved prefix"
+        );
+        assert_eq!(
+            compressed["messages"][3],
+            json!({"role": "system", "content": "[jessica:compressed-context] earlier turns"})
+        );
+        assert!(
+            compressed.get("cache_control").is_none()
+                && compressed.get("prompt_cache_key").is_none()
+                && compressed["messages"]
+                    .as_array()
+                    .expect("messages array")
+                    .iter()
+                    .all(|message| message.get("cache_control").is_none()),
+            "OpenAI-compatible requests must not carry an explicit cache marker"
+        );
+    }
+
+    #[test]
     fn empty_tool_list_is_omitted() {
         let body = build_chat_request("gpt-test", &[Message::user("hi")], &[])
             .expect("request should be constructed");

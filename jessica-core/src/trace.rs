@@ -21,6 +21,12 @@
 //! session respectively, while the payload's `call_id` links the child to the
 //! parent `delegate_task` tool call. Readers reject versions newer than
 //! [`TRACE_SCHEMA_VERSION`].
+//!
+//! Schema version 4 adds [`AgentEvent::ContextCompressed`], a trace-only record
+//! of the exact summary message and message range used for one provider call.
+//! The event is ordered after that call's `RoundStarted` and before its model
+//! output, so replay can rebuild the compressed request without a provider or
+//! tool call. Version-1 through version-3 traces remain readable.
 
 use serde::{Deserialize, Serialize};
 
@@ -31,7 +37,7 @@ use crate::types::{AgentEvent, Message, SessionEndReason, SessionId};
 /// A reader must reject envelopes whose version it does not understand rather
 /// than guessing at their semantics. See
 /// [`MIN_SUPPORTED_TRACE_SCHEMA_VERSION`] for the oldest readable version.
-pub const TRACE_SCHEMA_VERSION: u16 = 3;
+pub const TRACE_SCHEMA_VERSION: u16 = 4;
 
 /// Oldest trace schema version this build can read.
 ///
@@ -245,12 +251,13 @@ mod tests {
         );
 
         assert_eq!(event.schema_version, TRACE_SCHEMA_VERSION);
-        assert_eq!(event.schema_version, 3);
+        assert_eq!(event.schema_version, 4);
         assert!(is_supported_trace_schema_version(1));
         assert!(is_supported_trace_schema_version(2));
         assert!(is_supported_trace_schema_version(3));
+        assert!(is_supported_trace_schema_version(4));
         assert!(!is_supported_trace_schema_version(0));
-        assert!(!is_supported_trace_schema_version(4));
+        assert!(!is_supported_trace_schema_version(5));
     }
 
     #[test]
@@ -330,7 +337,7 @@ mod tests {
         );
 
         let json = serde_json::to_value(&event).expect("trace event must serialize");
-        assert_eq!(json["schema_version"], json!(3));
+        assert_eq!(json["schema_version"], json!(4));
         assert_eq!(json["turn_id"], json!("turn-9"));
         assert_eq!(json["attempt"], json!(1));
         assert_eq!(json["session_id"], json!("cli-9"));
@@ -354,7 +361,7 @@ mod tests {
         );
 
         let json = serde_json::to_value(&event).expect("trace event must serialize");
-        assert_eq!(json["schema_version"], json!(3));
+        assert_eq!(json["schema_version"], json!(4));
         assert_eq!(json["attempt"], json!(2));
         assert_eq!(json["session_id"], json!("child-1"));
         assert_eq!(json["payload"]["kind"], json!("child_agent"));
@@ -423,6 +430,25 @@ mod tests {
         for payload in v3_payloads {
             assert_eq!(payload.required_trace_schema_version(), 3);
         }
+
+        let v4_payload = TracePayload::Agent {
+            event: AgentEvent::ContextCompressed {
+                provider_call: 1,
+                strategy_version: 1,
+                range_start: 1,
+                range_end: 2,
+                replaced_digest: "a".repeat(64),
+                summary: "summary".to_owned(),
+                summary_digest: "b".repeat(64),
+                view_digest: "c".repeat(64),
+                before_tokens: 10,
+                after_tokens: 5,
+                trigger: "threshold".to_owned(),
+                summary_provider: "host-provider".to_owned(),
+                summary_model: None,
+            },
+        };
+        assert_eq!(v4_payload.required_trace_schema_version(), 4);
     }
 
     #[test]

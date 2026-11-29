@@ -24,6 +24,21 @@ max_stuck_rounds = 3
 # Maximum size of one tool result.
 max_result_bytes = 65_536
 
+# Context-window management is separate from the session token budget above.
+# It is disabled by default. When enabled, the engine estimates the prompt
+# before each provider call, calibrates it from reported prompt-token usage,
+# and replaces the oldest completed turns with one system-provided summary
+# when the trigger is reached. Each compressed request records trace evidence
+# with the exact summary, so `trace verify --replay` can rebuild the provider
+# view without calling a model. Summary text is stored like any other message.
+[context]
+enabled = false
+max_context_tokens = 128_000
+reserve_output_tokens = 8_000
+compression_threshold = 0.8
+keep_recent_turns = 4
+summary_max_tokens = 2_000
+
 [policy]
 # `read_artifact` is opt-in like every other tool. It lets the model page large
 # results through their digest instead of receiving the full output inline.

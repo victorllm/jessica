@@ -118,6 +118,18 @@ impl StreamState {
         };
 
         if let Some(usage) = chunk.usage {
+            if let Some(cached) = usage
+                .prompt_tokens_details
+                .as_ref()
+                .and_then(|details| details.cached_tokens)
+                && cached > 0
+            {
+                tracing::debug!(
+                    prompt_tokens = usage.prompt_tokens,
+                    cached_prompt_tokens = cached,
+                    "provider reported automatic prompt cache usage"
+                );
+            }
             self.usage = Some(TokenUsage::new(
                 usage.prompt_tokens,
                 usage.completion_tokens,
@@ -313,6 +325,16 @@ struct ApiUsage {
     prompt_tokens: u64,
     #[serde(default)]
     completion_tokens: u64,
+    #[serde(default)]
+    prompt_tokens_details: Option<PromptTokensDetails>,
+}
+
+/// Breakdown of prompt tokens reported by OpenAI-compatible servers.
+#[derive(Debug, Default, Deserialize)]
+struct PromptTokensDetails {
+    /// Prompt tokens served from the server-side automatic cache.
+    #[serde(default)]
+    cached_tokens: Option<u64>,
 }
 
 #[cfg(test)]
@@ -470,6 +492,27 @@ mod tests {
             vec![LlmEvent::Done {
                 usage: Some(TokenUsage::new(12, 3)),
             }]
+        );
+    }
+
+    #[test]
+    fn cached_prompt_tokens_are_logged_but_not_folded_into_token_usage() {
+        let body = json!({
+            "choices": [],
+            "usage": {
+                "prompt_tokens": 12,
+                "completion_tokens": 3,
+                "prompt_tokens_details": {"cached_tokens": 8},
+            }
+        });
+        let sse = format!("data: {body}\n\ndata: [DONE]\n\n");
+
+        assert_eq!(
+            collect(&sse, 4096),
+            vec![LlmEvent::Done {
+                usage: Some(TokenUsage::new(12, 3)),
+            }],
+            "automatic cache hits must stay out of the provider-neutral usage"
         );
     }
 

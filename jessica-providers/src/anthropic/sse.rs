@@ -263,6 +263,12 @@ pub(crate) struct AnthropicUsage {
     /// Output tokens, reported on `message_delta`.
     #[serde(default)]
     pub(crate) output_tokens: Option<u64>,
+    /// Prompt tokens written to the cache on this request.
+    #[serde(default)]
+    pub(crate) cache_creation_input_tokens: Option<u64>,
+    /// Prompt tokens served from the cache on this request.
+    #[serde(default)]
+    pub(crate) cache_read_input_tokens: Option<u64>,
 }
 
 /// Error body carried by an `error` event.

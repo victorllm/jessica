@@ -2,7 +2,7 @@
 
 use std::fmt;
 
-use crate::config::ApiConfigError;
+use crate::config::{ApiConfigError, parse_boolean};
 
 /// Default endpoint for the Anthropic Messages API.
 pub const DEFAULT_ANTHROPIC_BASE_URL: &str = "https://api.anthropic.com";
@@ -19,6 +19,12 @@ pub(crate) const BASE_URL_ENV: &str = "ANTHROPIC_BASE_URL";
 /// Environment variable overriding the model.
 pub(crate) const MODEL_ENV: &str = "ANTHROPIC_MODEL";
 
+/// Environment variable enabling explicit Anthropic prompt caching.
+///
+/// The default is `false`. Accepted values are `1`/`true`/`on` and
+/// `0`/`false`/`off`.
+pub const PROMPT_CACHE_ENV: &str = "ANTHROPIC_PROMPT_CACHE";
+
 /// Maximum number of output tokens requested from the Messages API.
 pub(crate) const DEFAULT_MAX_TOKENS: u32 = 8192;
 
@@ -28,6 +34,7 @@ pub struct AnthropicConfig {
     api_key: String,
     base_url: String,
     model: String,
+    prompt_cache: bool,
 }
 
 impl AnthropicConfig {
@@ -58,6 +65,7 @@ impl AnthropicConfig {
             api_key,
             base_url,
             model,
+            prompt_cache: false,
         })
     }
 
@@ -65,13 +73,34 @@ impl AnthropicConfig {
     ///
     /// `ANTHROPIC_API_KEY` is required; the base URL and model fall back to
     /// [`DEFAULT_ANTHROPIC_BASE_URL`] and [`DEFAULT_ANTHROPIC_MODEL`].
+    /// [`PROMPT_CACHE_ENV`] optionally enables explicit prompt caching.
     pub fn from_env() -> Result<Self, ApiConfigError> {
         let api_key = std::env::var(API_KEY_ENV)
             .map_err(|_| ApiConfigError::MissingEnv { name: API_KEY_ENV })?;
         let base_url =
             non_empty_env(BASE_URL_ENV).unwrap_or_else(|| DEFAULT_ANTHROPIC_BASE_URL.to_owned());
         let model = non_empty_env(MODEL_ENV).unwrap_or_else(|| DEFAULT_ANTHROPIC_MODEL.to_owned());
-        Self::new(api_key, base_url, model)
+        let prompt_cache = match non_empty_env(PROMPT_CACHE_ENV) {
+            Some(value) => parse_boolean(PROMPT_CACHE_ENV, &value)?,
+            None => false,
+        };
+        Self::new(api_key, base_url, model).map(|config| config.with_prompt_cache(prompt_cache))
+    }
+
+    /// Enables or disables explicit Anthropic prompt caching.
+    ///
+    /// When enabled, the provider marks the stable system prompt and tool
+    /// definitions with `cache_control: {"type": "ephemeral"}`. Anthropic may
+    /// still decline to cache a prefix below its model-specific minimum; the
+    /// provider never reports a cache hit that the service did not return.
+    pub fn with_prompt_cache(mut self, enabled: bool) -> Self {
+        self.prompt_cache = enabled;
+        self
+    }
+
+    /// Returns whether explicit prompt caching is enabled.
+    pub fn prompt_cache(&self) -> bool {
+        self.prompt_cache
     }
 
     /// Returns the API key.
@@ -102,6 +131,7 @@ impl fmt::Debug for AnthropicConfig {
             .field("api_key", &"<redacted>")
             .field("base_url", &self.base_url)
             .field("model", &self.model)
+            .field("prompt_cache", &self.prompt_cache)
             .finish()
     }
 }
@@ -118,6 +148,16 @@ mod tests {
         assert_eq!(config.api_key(), "test-key");
         assert_eq!(config.base_url(), "https://example.com/v1");
         assert_eq!(config.model(), "claude-test");
+        assert!(!config.prompt_cache(), "explicit caching is opt-in");
+    }
+
+    #[test]
+    fn prompt_cache_can_be_enabled_explicitly() {
+        let config = AnthropicConfig::new("test-key", "https://example.com", "claude-test")
+            .expect("valid config should be accepted")
+            .with_prompt_cache(true);
+        assert!(config.prompt_cache());
+        assert!(!config.clone().with_prompt_cache(false).prompt_cache());
     }
 
     #[test]
