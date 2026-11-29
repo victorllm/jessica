@@ -1371,6 +1371,7 @@ cargo clippy -p <crate> -- -D warnings
 - 版本单一来源：根 `Cargo.toml` 的 `[workspace.package] version`；
 - `./install.sh` 从源码构建并安装到 `~/.local/bin`；
 - `./install.sh --from-release` 下载 Linux x86_64 发布包并校验 SHA-256；
+- `./install.sh --binary <path>` 安装显式指定的本地可执行文件，校验其版本与 `[workspace.package].version` 一致，不与 `--from-release` 组合；
 - `./install.sh --paseo` 配置 Paseo provider，凭据放在 `~/.jessica/paseo.env`（mode 600），不写入 Paseo 配置。
 
 ---
