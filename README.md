@@ -1054,6 +1054,12 @@ cargo build -p jessica-cli
 provider reads `OPENAI_API_KEY` / `OPENAI_BASE_URL` / `OPENAI_MODEL` or the
 `ANTHROPIC_*` equivalents. `ANTHROPIC_PROMPT_CACHE=true` optionally enables
 explicit Anthropic prompt caching (see the context-window section).
+`ANTHROPIC_MAX_TOKENS` overrides the output-token limit sent to the Anthropic
+endpoint (default 8192; must be a positive integer). Raise it only when the
+endpoint supports a larger output limit. When the endpoint stops a response at
+the limit, Jessica reports a truncation error naming the limit instead of
+treating the incomplete tool JSON as a malformed response; the error is not
+retried because an identical request would hit the same limit.
 `initialize`, `session/new`, `session/prompt`,
 `session/cancel`, and `session/close` are always implemented. `session/load`,
 `session/list`, `session/resume`, and `session/delete` are implemented when

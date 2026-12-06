@@ -9,6 +9,7 @@ use jessica_core::llm::{LlmError, LlmEvent, LlmStream};
 use jessica_core::types::{TokenUsage, ToolCall};
 use serde_json::Value;
 
+use super::config::MAX_TOKENS_ENV;
 use super::sse::{
     AnthropicErrorBody, AnthropicSseDecoder, AnthropicSseEvent, AnthropicUsage, ContentBlock,
     ContentBlockDelta,
@@ -18,15 +19,16 @@ use crate::reliability::{ClassifiedStream, ProviderFailure};
 /// Turns raw Anthropic SSE byte chunks into a legacy stream of [`LlmEvent`]s.
 ///
 /// The chunk and error types are generic so tests can drive the production
-/// pipeline with an in-memory SSE stream.
-pub(crate) fn anthropic_event_stream<S, B, E>(chunks: S) -> LlmStream
+/// pipeline with an in-memory SSE stream. `max_tokens` is the value sent in the
+/// request; it is used to explain a `stop_reason: max_tokens` truncation.
+pub(crate) fn anthropic_event_stream<S, B, E>(chunks: S, max_tokens: u32) -> LlmStream
 where
     S: Stream<Item = Result<B, E>> + Send + 'static,
     B: AsRef<[u8]> + Send + 'static,
     E: fmt::Display + Send + 'static,
 {
     Box::pin(
-        classified_anthropic_event_stream(chunks).map(|item| match item {
+        classified_anthropic_event_stream(chunks, max_tokens).map(|item| match item {
             Ok(event) => event,
             Err(failure) => LlmEvent::Error {
                 message: failure.message().to_owned(),
@@ -36,14 +38,17 @@ where
 }
 
 /// Turns raw Anthropic SSE byte chunks into classified [`LlmEvent`]s.
-pub(crate) fn classified_anthropic_event_stream<S, B, E>(chunks: S) -> ClassifiedStream
+pub(crate) fn classified_anthropic_event_stream<S, B, E>(
+    chunks: S,
+    max_tokens: u32,
+) -> ClassifiedStream
 where
     S: Stream<Item = Result<B, E>> + Send + 'static,
     B: AsRef<[u8]> + Send + 'static,
     E: fmt::Display + Send + 'static,
 {
     let chunks = Box::pin(chunks);
-    let state = AnthropicStreamState::default();
+    let state = AnthropicStreamState::new(max_tokens);
     Box::pin(futures::stream::unfold(
         (chunks, state),
         |(mut chunks, mut state)| async move {
@@ -75,7 +80,7 @@ pub(crate) enum AnthropicStreamItem {
     Failure(ProviderFailure),
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct AnthropicStreamState {
     decoder: AnthropicSseDecoder,
     assembler: AnthropicStreamAssembler,
@@ -84,6 +89,15 @@ struct AnthropicStreamState {
 }
 
 impl AnthropicStreamState {
+    fn new(max_tokens: u32) -> Self {
+        Self {
+            decoder: AnthropicSseDecoder::default(),
+            assembler: AnthropicStreamAssembler::new(max_tokens),
+            pending: VecDeque::new(),
+            done: false,
+        }
+    }
+
     fn push_bytes(&mut self, bytes: &[u8]) {
         match self.decoder.push(bytes) {
             Ok(events) => {
@@ -157,14 +171,29 @@ impl AnthropicStreamState {
 }
 
 /// State machine that assembles Anthropic content blocks into LLM events.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(crate) struct AnthropicStreamAssembler {
     blocks: BTreeMap<usize, BlockState>,
+    pending_tool_calls: BTreeMap<usize, PendingToolCall>,
     usage: UsageAccumulator,
+    stop_reason: Option<String>,
+    max_tokens: u32,
     done: bool,
 }
 
 impl AnthropicStreamAssembler {
+    /// Creates an assembler for a request with the given output-token limit.
+    pub(crate) fn new(max_tokens: u32) -> Self {
+        Self {
+            blocks: BTreeMap::new(),
+            pending_tool_calls: BTreeMap::new(),
+            usage: UsageAccumulator::default(),
+            stop_reason: None,
+            max_tokens,
+            done: false,
+        }
+    }
+
     /// Applies one SSE event, returning any completed provider-neutral items.
     pub(crate) fn push(
         &mut self,
@@ -249,29 +278,56 @@ impl AnthropicStreamAssembler {
                     partial_json,
                 }) = self.blocks.remove(&index)
                 {
-                    let arguments = if partial_json.trim().is_empty() {
-                        initial_input
-                    } else {
-                        serde_json::from_str(&partial_json).map_err(|error| {
-                            LlmError::InvalidResponse {
-                                message: format!(
-                                    "tool call `{id}` returned invalid JSON arguments: {error}"
-                                ),
-                            }
-                        })?
-                    };
-                    items.push(AnthropicStreamItem::Event(LlmEvent::ToolCallRequested {
-                        call: ToolCall::new(id, name, arguments),
-                    }));
+                    // Defer parsing until message_delta reveals the stop
+                    // reason. A max_tokens stream can end a tool block with
+                    // incomplete JSON; that is truncation, not a malformed
+                    // provider response.
+                    self.pending_tool_calls.insert(
+                        index,
+                        PendingToolCall {
+                            id,
+                            name,
+                            initial_input,
+                            partial_json,
+                        },
+                    );
                 }
             }
-            AnthropicSseEvent::MessageDelta { usage } => {
+            AnthropicSseEvent::MessageDelta { delta, usage } => {
+                if let Some(stop_reason) = delta.stop_reason {
+                    self.stop_reason = Some(stop_reason);
+                }
                 if let Some(usage) = usage {
                     self.usage.merge(usage);
                 }
             }
             AnthropicSseEvent::MessageStop => {
                 self.done = true;
+                if self.stop_reason.as_deref() == Some("max_tokens") {
+                    items.push(AnthropicStreamItem::Failure(truncated_failure(
+                        self.max_tokens,
+                    )));
+                    return Ok(items);
+                }
+
+                let pending = std::mem::take(&mut self.pending_tool_calls);
+                for (_, pending) in pending {
+                    let arguments = if pending.partial_json.trim().is_empty() {
+                        pending.initial_input
+                    } else {
+                        serde_json::from_str(&pending.partial_json).map_err(|error| {
+                            LlmError::InvalidResponse {
+                                message: format!(
+                                    "tool call `{}` returned invalid JSON arguments: {error}",
+                                    pending.id
+                                ),
+                            }
+                        })?
+                    };
+                    items.push(AnthropicStreamItem::Event(LlmEvent::ToolCallRequested {
+                        call: ToolCall::new(pending.id, pending.name, arguments),
+                    }));
+                }
                 items.push(AnthropicStreamItem::Event(LlmEvent::Done {
                     usage: self.usage.token_usage(),
                 }));
@@ -323,6 +379,23 @@ fn classify_anthropic_stream_error(error: &AnthropicErrorBody) -> ProviderFailur
         | "not_found_error" => ProviderFailure::client(message),
         _ => ProviderFailure::server(message),
     }
+}
+
+/// Builds the non-retryable failure for a response cut off at `max_tokens`.
+fn truncated_failure(max_tokens: u32) -> ProviderFailure {
+    ProviderFailure::truncated(format!(
+        "Anthropic response was truncated at max_tokens={max_tokens}; increase {MAX_TOKENS_ENV} or ask the model to split the response into smaller tool calls"
+    ))
+}
+
+/// A tool block whose arguments are held until the stream's stop reason is
+/// known.
+#[derive(Debug)]
+struct PendingToolCall {
+    id: String,
+    name: String,
+    initial_input: Value,
+    partial_json: String,
 }
 
 /// Content block state keyed by Anthropic's block index.
@@ -386,6 +459,8 @@ impl UsageAccumulator {
 
 #[cfg(test)]
 mod tests {
+    use crate::anthropic::config::DEFAULT_MAX_TOKENS;
+
     use super::*;
     use serde_json::json;
     use std::path::Path;
@@ -407,26 +482,40 @@ mod tests {
     }
 
     fn collect(sse: &str, chunk_size: usize) -> Vec<LlmEvent> {
+        collect_with_limit(sse, chunk_size, DEFAULT_MAX_TOKENS)
+    }
+
+    fn collect_with_limit(sse: &str, chunk_size: usize, max_tokens: u32) -> Vec<LlmEvent> {
         let chunks: Vec<Vec<u8>> = sse
             .as_bytes()
             .chunks(chunk_size)
             .map(<[u8]>::to_vec)
             .collect();
-        let stream = anthropic_event_stream(futures::stream::iter(
-            chunks.into_iter().map(Ok::<_, String>),
-        ));
+        let stream = anthropic_event_stream(
+            futures::stream::iter(chunks.into_iter().map(Ok::<_, String>)),
+            max_tokens,
+        );
         futures::executor::block_on(stream.collect())
     }
 
     fn collect_classified(sse: &str, chunk_size: usize) -> Vec<Result<LlmEvent, ProviderFailure>> {
+        collect_classified_with_limit(sse, chunk_size, DEFAULT_MAX_TOKENS)
+    }
+
+    fn collect_classified_with_limit(
+        sse: &str,
+        chunk_size: usize,
+        max_tokens: u32,
+    ) -> Vec<Result<LlmEvent, ProviderFailure>> {
         let chunks: Vec<Vec<u8>> = sse
             .as_bytes()
             .chunks(chunk_size)
             .map(<[u8]>::to_vec)
             .collect();
-        let stream = classified_anthropic_event_stream(futures::stream::iter(
-            chunks.into_iter().map(Ok::<_, String>),
-        ));
+        let stream = classified_anthropic_event_stream(
+            futures::stream::iter(chunks.into_iter().map(Ok::<_, String>)),
+            max_tokens,
+        );
         futures::executor::block_on(stream.collect())
     }
 
@@ -800,6 +889,263 @@ mod tests {
                 assert!(message.contains("invalid JSON arguments"));
             }
             other => panic!("expected an error event, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn anthropic_max_tokens_with_incomplete_tool_json_is_truncation() {
+        let sse = [
+            frame(
+                "content_block_start",
+                json!({
+                    "type": "content_block_start",
+                    "index": 0,
+                    "content_block": {
+                        "type": "tool_use", "id": "toolu_1", "name": "write_file", "input": {},
+                    },
+                }),
+            ),
+            frame(
+                "content_block_delta",
+                json!({
+                    "type": "content_block_delta",
+                    "index": 0,
+                    "delta": {
+                        "type": "input_json_delta",
+                        "partial_json": "{\"path\":\"src/main.rs\",\"content\":\"fn main() {",
+                    },
+                }),
+            ),
+            frame(
+                "content_block_stop",
+                json!({"type": "content_block_stop", "index": 0}),
+            ),
+            frame(
+                "message_delta",
+                json!({
+                    "type": "message_delta",
+                    "delta": {"stop_reason": "max_tokens"},
+                    "usage": {"output_tokens": 16_384},
+                }),
+            ),
+            frame("message_stop", json!({"type": "message_stop"})),
+        ]
+        .concat();
+
+        let events = collect_with_limit(&sse, 4096, 16_384);
+
+        assert_eq!(
+            events.len(),
+            1,
+            "truncation must suppress the partial tool call and Done"
+        );
+        match &events[0] {
+            LlmEvent::Error { message } => {
+                assert!(
+                    message.contains("truncated at max_tokens=16384"),
+                    "{message}"
+                );
+                assert!(message.contains("ANTHROPIC_MAX_TOKENS"), "{message}");
+            }
+            other => panic!("expected a truncation error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn anthropic_max_tokens_suppresses_even_complete_tool_calls() {
+        let sse = [
+            frame(
+                "content_block_start",
+                json!({
+                    "type": "content_block_start",
+                    "index": 0,
+                    "content_block": {
+                        "type": "tool_use", "id": "toolu_1", "name": "echo", "input": {},
+                    },
+                }),
+            ),
+            frame(
+                "content_block_delta",
+                json!({
+                    "type": "content_block_delta",
+                    "index": 0,
+                    "delta": {"type": "input_json_delta", "partial_json": "{\"value\":42}"},
+                }),
+            ),
+            frame(
+                "content_block_stop",
+                json!({"type": "content_block_stop", "index": 0}),
+            ),
+            frame(
+                "message_delta",
+                json!({
+                    "type": "message_delta",
+                    "delta": {"stop_reason": "max_tokens"},
+                }),
+            ),
+            frame("message_stop", json!({"type": "message_stop"})),
+        ]
+        .concat();
+
+        let events = collect_with_limit(&sse, 3, 8_192);
+
+        assert_eq!(
+            events.len(),
+            1,
+            "a truncated response is never a valid turn, even if the last block parsed"
+        );
+        assert!(matches!(
+            &events[0],
+            LlmEvent::Error { message } if message.contains("truncated at max_tokens=8192")
+        ));
+    }
+
+    #[test]
+    fn anthropic_text_only_max_tokens_is_truncated() {
+        let sse = [
+            frame(
+                "content_block_start",
+                json!({
+                    "type": "content_block_start",
+                    "index": 0,
+                    "content_block": {"type": "text", "text": ""},
+                }),
+            ),
+            frame(
+                "content_block_delta",
+                json!({
+                    "type": "content_block_delta",
+                    "index": 0,
+                    "delta": {"type": "text_delta", "text": "partial answer"},
+                }),
+            ),
+            frame(
+                "content_block_stop",
+                json!({"type": "content_block_stop", "index": 0}),
+            ),
+            frame(
+                "message_delta",
+                json!({
+                    "type": "message_delta",
+                    "delta": {"stop_reason": "max_tokens"},
+                }),
+            ),
+            frame("message_stop", json!({"type": "message_stop"})),
+        ]
+        .concat();
+
+        let events = collect_with_limit(&sse, 2, 8_192);
+
+        assert_eq!(events.len(), 2);
+        assert_eq!(
+            events[0],
+            LlmEvent::TextDelta {
+                text: "partial answer".to_owned()
+            }
+        );
+        assert!(matches!(
+            &events[1],
+            LlmEvent::Error { message } if message.contains("truncated")
+        ));
+    }
+
+    #[test]
+    fn anthropic_end_turn_with_malformed_tool_json_is_still_invalid_response() {
+        let sse = [
+            frame(
+                "content_block_start",
+                json!({
+                    "type": "content_block_start",
+                    "index": 0,
+                    "content_block": {
+                        "type": "tool_use", "id": "toolu_1", "name": "read_file", "input": {},
+                    },
+                }),
+            ),
+            frame(
+                "content_block_delta",
+                json!({
+                    "type": "content_block_delta",
+                    "index": 0,
+                    "delta": {"type": "input_json_delta", "partial_json": "{\"path\":"},
+                }),
+            ),
+            frame(
+                "content_block_stop",
+                json!({"type": "content_block_stop", "index": 0}),
+            ),
+            frame(
+                "message_delta",
+                json!({
+                    "type": "message_delta",
+                    "delta": {"stop_reason": "end_turn"},
+                }),
+            ),
+            frame("message_stop", json!({"type": "message_stop"})),
+        ]
+        .concat();
+        let items = collect_classified(&sse, 4096);
+
+        assert_eq!(items.len(), 1);
+        match &items[0] {
+            Err(failure) => {
+                assert_eq!(
+                    failure.kind(),
+                    crate::reliability::ProviderFailureKind::InvalidResponse
+                );
+                assert!(failure.message().contains("invalid JSON arguments"));
+            }
+            other => panic!("expected an invalid-response failure, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn classified_max_tokens_truncation_is_non_retryable() {
+        let sse = [
+            frame(
+                "content_block_start",
+                json!({
+                    "type": "content_block_start",
+                    "index": 0,
+                    "content_block": {
+                        "type": "tool_use", "id": "toolu_1", "name": "write_file", "input": {},
+                    },
+                }),
+            ),
+            frame(
+                "content_block_delta",
+                json!({
+                    "type": "content_block_delta",
+                    "index": 0,
+                    "delta": {"type": "input_json_delta", "partial_json": "{\"path\":"},
+                }),
+            ),
+            frame(
+                "content_block_stop",
+                json!({"type": "content_block_stop", "index": 0}),
+            ),
+            frame(
+                "message_delta",
+                json!({
+                    "type": "message_delta",
+                    "delta": {"stop_reason": "max_tokens"},
+                }),
+            ),
+            frame("message_stop", json!({"type": "message_stop"})),
+        ]
+        .concat();
+        let items = collect_classified(&sse, 4096);
+
+        assert_eq!(items.len(), 1);
+        match &items[0] {
+            Err(failure) => {
+                assert_eq!(
+                    failure.kind(),
+                    crate::reliability::ProviderFailureKind::Truncated
+                );
+                assert!(!failure.is_retryable());
+            }
+            other => panic!("expected a truncation failure, got {other:?}"),
         }
     }
 

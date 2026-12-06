@@ -470,7 +470,7 @@ data payload ──[DONE]──▶ emit ToolCallRequested* → Done { usage }
   - assistant → 非空文本生成 `text` block，每个 `ToolCall` 生成 `{type: "tool_use", id, name, input}`；
   - tool → `{type: "tool_result", tool_use_id, content}`，连续的 tool 消息合并到同一个 user 消息的多个 block 中；缺少 `tool_call_id` 报 `LlmError::Request`。
 - 工具 schema 同时接受 OpenAI 包装（`{type:"function", function:{name, description, parameters}}`）与直接形式（`{name, description, parameters|input_schema}`），输出 `{name, description?, input_schema}`；缺少 name 报 `LlmError::Request`。
-- 请求体固定 `stream: true` 与 `max_tokens: 8192`（Messages API 必填；本 Task 未暴露配置项）；无工具时省略 `tools`。
+- 请求体固定 `stream: true`；`max_tokens` 默认 8192，可由 `ANTHROPIC_MAX_TOKENS` 覆盖（Task H1 起暴露配置项）；无工具时省略 `tools`。
 
 **SSE 解码**：
 
@@ -1546,7 +1546,7 @@ pub fn recover_session(
 
 ### 5.6 已知遗留
 
-- Anthropic Provider 未实现 Prompt caching（`cache_control`）、thinking block 与多模态 image block；未知 content block 被忽略。`max_tokens` 固定为 8192，尚无配置项。CLI 通过 `JESSICA_PROVIDER=openai|anthropic` 选择 Provider（默认 `openai`），该开关是 Task 1.1b 之外为真实运行新增的，尚未写入正式 PLAN Task。
+- Anthropic Provider 未实现 Prompt caching（`cache_control`）、thinking block 与多模态 image block；未知 content block 被忽略。`max_tokens` 默认 8192，可由 `ANTHROPIC_MAX_TOKENS` 覆盖。CLI 通过 `JESSICA_PROVIDER=openai|anthropic` 选择 Provider（默认 `openai`），该开关是 Task 1.1b 之外为真实运行新增的，尚未写入正式 PLAN Task。
 - `jessica-memory` 只实现 EventStore；core 的 `MemoryStore` 分层记忆（短期/FTS5/向量）留待 Phase 5。EventStore 同步 API，异步调用方必须 `spawn_blocking`；SQLite 已配置 5 秒 `busy_timeout` 但未启用 WAL，schema 无版本迁移。
 - 引导消息（system/user）不在 `AgentEvent` 流中，而存于不可变 `sessions` side table。EventStore 的事件流因此不是“完整请求”的充分来源；Task 4.3 的重放也必须同时读取该表。
 - `replay` 只重建 AgentLoop 层：CLI 侧的 `PolicyDenied`、`AcceptanceFailed` 与 token/result-size 型 `BudgetExceeded` 不会重新发出，其可观察效果已固化在记录的工具结果或终止原因中。

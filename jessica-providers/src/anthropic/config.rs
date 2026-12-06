@@ -2,7 +2,7 @@
 
 use std::fmt;
 
-use crate::config::{ApiConfigError, parse_boolean};
+use crate::config::{ApiConfigError, parse_boolean, parse_positive_u32};
 
 /// Default endpoint for the Anthropic Messages API.
 pub const DEFAULT_ANTHROPIC_BASE_URL: &str = "https://api.anthropic.com";
@@ -25,6 +25,13 @@ pub(crate) const MODEL_ENV: &str = "ANTHROPIC_MODEL";
 /// `0`/`false`/`off`.
 pub const PROMPT_CACHE_ENV: &str = "ANTHROPIC_PROMPT_CACHE";
 
+/// Environment variable overriding the maximum number of output tokens.
+///
+/// The value must be a positive decimal integer. When unset or empty, the
+/// provider uses its default of 8192. Set it only to a value the configured
+/// endpoint supports.
+pub const MAX_TOKENS_ENV: &str = "ANTHROPIC_MAX_TOKENS";
+
 /// Maximum number of output tokens requested from the Messages API.
 pub(crate) const DEFAULT_MAX_TOKENS: u32 = 8192;
 
@@ -34,6 +41,7 @@ pub struct AnthropicConfig {
     api_key: String,
     base_url: String,
     model: String,
+    max_tokens: u32,
     prompt_cache: bool,
 }
 
@@ -65,6 +73,7 @@ impl AnthropicConfig {
             api_key,
             base_url,
             model,
+            max_tokens: DEFAULT_MAX_TOKENS,
             prompt_cache: false,
         })
     }
@@ -73,7 +82,8 @@ impl AnthropicConfig {
     ///
     /// `ANTHROPIC_API_KEY` is required; the base URL and model fall back to
     /// [`DEFAULT_ANTHROPIC_BASE_URL`] and [`DEFAULT_ANTHROPIC_MODEL`].
-    /// [`PROMPT_CACHE_ENV`] optionally enables explicit prompt caching.
+    /// `ANTHROPIC_MAX_TOKENS` optionally overrides the output-token limit, and
+    /// `ANTHROPIC_PROMPT_CACHE` optionally enables explicit prompt caching.
     pub fn from_env() -> Result<Self, ApiConfigError> {
         let api_key = std::env::var(API_KEY_ENV)
             .map_err(|_| ApiConfigError::MissingEnv { name: API_KEY_ENV })?;
@@ -84,7 +94,28 @@ impl AnthropicConfig {
             Some(value) => parse_boolean(PROMPT_CACHE_ENV, &value)?,
             None => false,
         };
-        Self::new(api_key, base_url, model).map(|config| config.with_prompt_cache(prompt_cache))
+        let config = Self::new(api_key, base_url, model)?;
+        let config = match non_empty_env(MAX_TOKENS_ENV) {
+            Some(value) => config.with_max_tokens(parse_positive_u32(MAX_TOKENS_ENV, &value)?)?,
+            None => config,
+        };
+        Ok(config.with_prompt_cache(prompt_cache))
+    }
+
+    /// Sets the maximum number of output tokens requested from the API.
+    ///
+    /// The value must be greater than zero. The default is 8192. A larger
+    /// value is only useful when the endpoint actually supports it; otherwise
+    /// the provider rejects the request with an HTTP error.
+    pub fn with_max_tokens(mut self, max_tokens: u32) -> Result<Self, ApiConfigError> {
+        if max_tokens == 0 {
+            return Err(ApiConfigError::InvalidInteger {
+                name: "max_tokens",
+                value: max_tokens.to_string(),
+            });
+        }
+        self.max_tokens = max_tokens;
+        Ok(self)
     }
 
     /// Enables or disables explicit Anthropic prompt caching.
@@ -117,6 +148,11 @@ impl AnthropicConfig {
     pub fn model(&self) -> &str {
         &self.model
     }
+
+    /// Returns the maximum number of output tokens requested per call.
+    pub fn max_tokens(&self) -> u32 {
+        self.max_tokens
+    }
 }
 
 fn non_empty_env(name: &str) -> Option<String> {
@@ -131,6 +167,7 @@ impl fmt::Debug for AnthropicConfig {
             .field("api_key", &"<redacted>")
             .field("base_url", &self.base_url)
             .field("model", &self.model)
+            .field("max_tokens", &self.max_tokens)
             .field("prompt_cache", &self.prompt_cache)
             .finish()
     }
@@ -148,7 +185,29 @@ mod tests {
         assert_eq!(config.api_key(), "test-key");
         assert_eq!(config.base_url(), "https://example.com/v1");
         assert_eq!(config.model(), "claude-test");
+        assert_eq!(config.max_tokens(), DEFAULT_MAX_TOKENS);
         assert!(!config.prompt_cache(), "explicit caching is opt-in");
+    }
+
+    #[test]
+    fn max_tokens_override_is_applied_and_zero_is_rejected() {
+        let config = AnthropicConfig::new("test-key", "https://example.com", "claude-test")
+            .expect("valid config should be accepted")
+            .with_max_tokens(16_384)
+            .expect("positive limit should be accepted");
+        assert_eq!(config.max_tokens(), 16_384);
+
+        let error = AnthropicConfig::new("test-key", "https://example.com", "claude-test")
+            .expect("valid config should be accepted")
+            .with_max_tokens(0)
+            .expect_err("zero must be rejected");
+        assert_eq!(
+            error,
+            ApiConfigError::InvalidInteger {
+                name: "max_tokens",
+                value: "0".to_owned(),
+            }
+        );
     }
 
     #[test]

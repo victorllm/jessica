@@ -80,6 +80,7 @@ impl LlmProvider for AnthropicProvider {
             messages,
             tools,
             self.config.prompt_cache(),
+            self.config.max_tokens(),
         )?;
         let url = messages_url(self.config.base_url());
 
@@ -107,7 +108,10 @@ impl LlmProvider for AnthropicProvider {
             )));
         }
 
-        Ok(anthropic_event_stream(response.bytes_stream()))
+        Ok(anthropic_event_stream(
+            response.bytes_stream(),
+            self.config.max_tokens(),
+        ))
     }
 }
 
@@ -123,6 +127,7 @@ impl ClassifiedProvider for AnthropicProvider {
             messages,
             tools,
             self.config.prompt_cache(),
+            self.config.max_tokens(),
         )
         .map_err(local_failure)?;
         let url = messages_url(self.config.base_url());
@@ -152,7 +157,10 @@ impl ClassifiedProvider for AnthropicProvider {
             ));
         }
 
-        Ok(classified_anthropic_event_stream(response.bytes_stream()))
+        Ok(classified_anthropic_event_stream(
+            response.bytes_stream(),
+            self.config.max_tokens(),
+        ))
     }
 }
 
@@ -213,6 +221,14 @@ mod tests {
     fn provider(base_url: String) -> AnthropicProvider {
         let config = AnthropicConfig::new("test-key", base_url, "claude-test")
             .expect("config should be valid");
+        AnthropicProvider::new(config).expect("provider should be constructed")
+    }
+
+    fn provider_with_max_tokens(base_url: String, max_tokens: u32) -> AnthropicProvider {
+        let config = AnthropicConfig::new("test-key", base_url, "claude-test")
+            .expect("config should be valid")
+            .with_max_tokens(max_tokens)
+            .expect("positive limit should be accepted");
         AnthropicProvider::new(config).expect("provider should be constructed")
     }
 
@@ -280,6 +296,48 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn anthropic_max_tokens_truncation_names_the_configured_limit() {
+        let body = [
+            "event: message_start\n",
+            "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":10}}}\n\n",
+            "event: content_block_start\n",
+            "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":",
+            "{\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"write_file\",\"input\":{}}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":",
+            "{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"path\\\":\\\"src/main.rs\\\",\\\"content\\\":\\\"fn main() {\"}}\n\n",
+            "event: content_block_stop\n",
+            "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+            "event: message_delta\n",
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"max_tokens\"},",
+            "\"usage\":{\"output_tokens\":16384}}\n\n",
+            "event: message_stop\n",
+            "data: {\"type\":\"message_stop\"}\n\n",
+        ]
+        .concat();
+        let (base_url, server) = serve_once("200 OK", "text/event-stream", body);
+        let events = provider_with_max_tokens(base_url, 16_384)
+            .stream_chat(&[Message::user("write the file")], &[])
+            .await
+            .expect("request should start")
+            .collect::<Vec<_>>()
+            .await;
+        server.join().expect("server should finish");
+
+        assert_eq!(events.len(), 1, "a truncated tool call must not be emitted");
+        match &events[0] {
+            LlmEvent::Error { message } => {
+                assert!(
+                    message.contains("truncated at max_tokens=16384"),
+                    "{message}"
+                );
+                assert!(message.contains("ANTHROPIC_MAX_TOKENS"), "{message}");
+            }
+            other => panic!("expected a truncation error, got {other:?}"),
+        }
     }
 
     #[tokio::test]

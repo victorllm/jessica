@@ -103,6 +103,11 @@ pub enum ProviderFailureKind {
     InvalidResponse,
     /// The stream ended before its protocol terminator.
     StreamInterrupted,
+    /// The model stopped generating because it reached the output-token limit.
+    ///
+    /// The response is incomplete by construction, so resending an identical
+    /// request is not expected to help.
+    Truncated,
 }
 
 /// A provider failure with a machine-readable category.
@@ -110,7 +115,8 @@ pub enum ProviderFailureKind {
 /// `retry_after` is populated from the HTTP `Retry-After` header when present.
 /// `is_retryable` is true for transport, timeout, rate-limit, server, and
 /// interrupted-stream failures; 408 and 425 are represented as retryable
-/// [`ProviderFailureKind::Client`] failures.
+/// [`ProviderFailureKind::Client`] failures. Truncated responses are not
+/// retryable: repeating the same request usually reproduces the same limit.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 #[error("{message}")]
 pub struct ProviderFailure {
@@ -159,6 +165,14 @@ impl ProviderFailure {
     /// Creates an interrupted-stream failure.
     pub fn stream_interrupted(message: impl Into<String>) -> Self {
         Self::new(ProviderFailureKind::StreamInterrupted, message, None, true)
+    }
+
+    /// Creates a truncated-response failure.
+    ///
+    /// The model reached its output-token limit, so the response is incomplete.
+    /// This is deliberately non-retryable.
+    pub fn truncated(message: impl Into<String>) -> Self {
+        Self::new(ProviderFailureKind::Truncated, message, None, false)
     }
 
     /// Attaches a provider-suggested retry delay.
@@ -1463,6 +1477,7 @@ mod tests {
             (ProviderFailure::client_retryable("x"), true),
             (ProviderFailure::invalid_response("x"), false),
             (ProviderFailure::stream_interrupted("x"), true),
+            (ProviderFailure::truncated("x"), false),
         ];
         for (failure, retryable) in cases {
             assert_eq!(failure.is_retryable(), retryable, "{failure:?}");
@@ -2070,6 +2085,36 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn truncated_stream_is_terminal_and_not_retried() {
+        let (provider, mock) = scripted(
+            vec![
+                Behavior::Stream(vec![Err(ProviderFailure::truncated(
+                    "Anthropic response was truncated at max_tokens=8192",
+                ))]),
+                Behavior::Stream(vec![Ok(LlmEvent::Done { usage: None })]),
+            ],
+            retry_config(3),
+        );
+
+        let stream = provider
+            .stream_chat(&[Message::user("hello")], &[])
+            .await
+            .expect("setup should succeed");
+        let events = stream.collect::<Vec<_>>().await;
+
+        assert_eq!(
+            mock.calls(),
+            1,
+            "an identical retry cannot recover a truncated response"
+        );
+        assert_eq!(events.len(), 1);
+        assert!(matches!(
+            &events[0],
+            LlmEvent::Error { message } if message.contains("truncated")
+        ));
     }
 
     #[tokio::test(start_paused = true)]

@@ -5,8 +5,6 @@ use jessica_core::tool::ToolSchema;
 use jessica_core::types::{Message, Role, ToolCall};
 use serde_json::{Map, Value, json};
 
-use super::config::DEFAULT_MAX_TOKENS;
-
 /// Builds the JSON body for a streaming Messages API request.
 ///
 /// Anthropic differs from OpenAI in three ways that are absorbed here:
@@ -24,12 +22,13 @@ pub(crate) fn build_anthropic_request(
     messages: &[Message],
     tools: &[ToolSchema],
     prompt_cache: bool,
+    max_tokens: u32,
 ) -> Result<Value, LlmError> {
     let (system, messages) = convert_messages(messages)?;
 
     let mut body = json!({
         "model": model,
-        "max_tokens": DEFAULT_MAX_TOKENS,
+        "max_tokens": max_tokens,
         "stream": true,
         "messages": messages,
     });
@@ -189,6 +188,8 @@ fn tool_schema_to_anthropic(schema: &ToolSchema) -> Result<Value, LlmError> {
 
 #[cfg(test)]
 mod tests {
+    use crate::anthropic::config::DEFAULT_MAX_TOKENS;
+
     use super::*;
 
     fn sample_schema() -> ToolSchema {
@@ -225,8 +226,9 @@ mod tests {
             Message::user("hello"),
         ];
 
-        let body = build_anthropic_request("claude-test", &messages, &[], false)
-            .expect("request should be constructed");
+        let body =
+            build_anthropic_request("claude-test", &messages, &[], false, DEFAULT_MAX_TOKENS)
+                .expect("request should be constructed");
 
         assert_eq!(body["system"], "be careful\n\nanswer in Chinese");
         let sent = body["messages"].as_array().expect("messages array");
@@ -249,6 +251,7 @@ mod tests {
             &messages,
             &[sample_schema(), second_schema()],
             true,
+            DEFAULT_MAX_TOKENS,
         )
         .expect("request should be constructed");
 
@@ -279,8 +282,14 @@ mod tests {
     #[test]
     fn prompt_cache_disabled_leaves_the_wire_shape_unchanged() {
         let messages = vec![Message::system("system"), Message::user("hello")];
-        let body = build_anthropic_request("claude-test", &messages, &[sample_schema()], false)
-            .expect("request should be constructed");
+        let body = build_anthropic_request(
+            "claude-test",
+            &messages,
+            &[sample_schema()],
+            false,
+            DEFAULT_MAX_TOKENS,
+        )
+        .expect("request should be constructed");
 
         assert_eq!(body["system"], "system");
         assert!(body["tools"][0].get("cache_control").is_none());
@@ -295,14 +304,21 @@ mod tests {
             Message::user("first question"),
         ];
         let tools = vec![sample_schema(), second_schema()];
-        let first = build_anthropic_request("claude-test", &messages, &tools, true)
-            .expect("first request should be constructed");
+        let first =
+            build_anthropic_request("claude-test", &messages, &tools, true, DEFAULT_MAX_TOKENS)
+                .expect("first request should be constructed");
 
         let mut second_messages = messages.clone();
         second_messages.push(Message::assistant("first answer"));
         second_messages.push(Message::user("second question"));
-        let second = build_anthropic_request("claude-test", &second_messages, &tools, true)
-            .expect("second request should be constructed");
+        let second = build_anthropic_request(
+            "claude-test",
+            &second_messages,
+            &tools,
+            true,
+            DEFAULT_MAX_TOKENS,
+        )
+        .expect("second request should be constructed");
 
         assert_eq!(
             serde_json::to_vec(&second["system"]).expect("system must serialize"),
@@ -325,8 +341,9 @@ mod tests {
             Message::system("[jessica:compressed-context] earlier turns"),
             Message::user("second question"),
         ];
-        let compressed = build_anthropic_request("claude-test", &compressed, &tools, true)
-            .expect("compressed request should be constructed");
+        let compressed =
+            build_anthropic_request("claude-test", &compressed, &tools, true, DEFAULT_MAX_TOKENS)
+                .expect("compressed request should be constructed");
         assert_eq!(
             &compressed["system"].as_array().expect("system blocks")[..3],
             &first["system"].as_array().expect("system blocks")[..3],
@@ -348,8 +365,9 @@ mod tests {
             Message::tool("toolu_1", "file contents"),
         ];
 
-        let body = build_anthropic_request("claude-test", &messages, &[], false)
-            .expect("request should be constructed");
+        let body =
+            build_anthropic_request("claude-test", &messages, &[], false, DEFAULT_MAX_TOKENS)
+                .expect("request should be constructed");
         let sent = body["messages"].as_array().expect("messages array");
         assert_eq!(sent.len(), 3);
 
@@ -393,8 +411,9 @@ mod tests {
             Message::tool("toolu_2", "b contents"),
         ];
 
-        let body = build_anthropic_request("claude-test", &messages, &[], false)
-            .expect("request should be constructed");
+        let body =
+            build_anthropic_request("claude-test", &messages, &[], false, DEFAULT_MAX_TOKENS)
+                .expect("request should be constructed");
         let sent = body["messages"].as_array().expect("messages array");
         assert_eq!(sent.len(), 2);
         assert_eq!(sent[1]["role"], "user");
@@ -410,6 +429,7 @@ mod tests {
             &[Message::user("hi")],
             &[sample_schema()],
             false,
+            DEFAULT_MAX_TOKENS,
         )
         .expect("request should be constructed");
 
@@ -429,11 +449,25 @@ mod tests {
 
     #[test]
     fn anthropic_empty_tool_list_is_omitted() {
-        let body = build_anthropic_request("claude-test", &[Message::user("hi")], &[], false)
-            .expect("request should be constructed");
+        let body = build_anthropic_request(
+            "claude-test",
+            &[Message::user("hi")],
+            &[],
+            false,
+            DEFAULT_MAX_TOKENS,
+        )
+        .expect("request should be constructed");
         assert!(body.get("tools").is_none());
         assert_eq!(body["stream"], true);
         assert_eq!(body["max_tokens"], DEFAULT_MAX_TOKENS);
+    }
+
+    #[test]
+    fn anthropic_request_uses_the_configured_max_tokens() {
+        let body =
+            build_anthropic_request("claude-test", &[Message::user("hi")], &[], false, 16_384)
+                .expect("request should be constructed");
+        assert_eq!(body["max_tokens"], 16_384);
     }
 
     #[test]
@@ -444,8 +478,9 @@ mod tests {
             tool_calls: Vec::new(),
             tool_call_id: None,
         };
-        let error = build_anthropic_request("claude-test", &[message], &[], false)
-            .expect_err("orphan tool message must be rejected");
+        let error =
+            build_anthropic_request("claude-test", &[message], &[], false, DEFAULT_MAX_TOKENS)
+                .expect_err("orphan tool message must be rejected");
         assert!(matches!(error, LlmError::Request { .. }));
         assert!(error.to_string().contains("tool_call_id"));
     }
@@ -457,6 +492,7 @@ mod tests {
             &[Message::user("hi")],
             &[json!({"type": "function", "function": {"parameters": {}}})],
             false,
+            DEFAULT_MAX_TOKENS,
         )
         .expect_err("nameless schema must be rejected");
         assert!(matches!(error, LlmError::Request { .. }));

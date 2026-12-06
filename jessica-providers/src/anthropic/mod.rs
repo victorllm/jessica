@@ -11,8 +11,11 @@
 //! - streaming uses named SSE events aggregated by content-block index.
 //!
 //! Configuration comes from `ANTHROPIC_API_KEY` (required),
-//! `ANTHROPIC_BASE_URL` (default [`DEFAULT_ANTHROPIC_BASE_URL`]), and
-//! `ANTHROPIC_MODEL` (default [`DEFAULT_ANTHROPIC_MODEL`]).
+//! `ANTHROPIC_BASE_URL` (default [`DEFAULT_ANTHROPIC_BASE_URL`]),
+//! `ANTHROPIC_MODEL` (default [`DEFAULT_ANTHROPIC_MODEL`]), and optional
+//! `ANTHROPIC_MAX_TOKENS` for the output-token limit. A response that stops at
+//! `max_tokens` is reported as a non-retryable truncation error instead of
+//! being parsed as a malformed tool call.
 
 mod config;
 mod provider;
