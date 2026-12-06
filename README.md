@@ -144,10 +144,10 @@ To register Jessica with a local Paseo installation, run:
 
 This creates a `~/.local/bin/jessica-paseo` launcher and merges a `jessica`
 provider into `~/.paseo/config.json`, keeping a timestamped backup. The
-launcher answers Paseo's `--version` probe by running `jessica --version`, runs
-`jessica acp` with `~/.jessica/harness.toml`, and reads provider credentials from
-`~/.jessica/paseo.env`. That file is created as a commented template with mode
-600; fill in one provider:
+generated launcher answers Paseo's `--version` probe by running
+`jessica --version`, runs `jessica acp` with `~/.jessica/harness.toml`, and
+reads provider credentials from `~/.jessica/paseo.env`. That file is created
+as a commented template with mode 600; fill in one provider:
 
 ```bash
 # ~/.jessica/paseo.env
@@ -156,18 +156,48 @@ OPENAI_API_KEY=...
 OPENAI_MODEL=...
 ```
 
-Credentials stay in this file instead of `~/.paseo/config.json`. An existing
-custom `jessica-paseo` launcher is kept unchanged; the provider entry is
+Credentials stay in this file instead of `~/.paseo/config.json`. A launcher
+already installed at `<bin-dir>/jessica-paseo` takes precedence; a generated
+one is regenerated. Otherwise an existing custom launcher is kept unchanged
+when found at `~/jessica-paseo` or on `PATH`, and the provider entry is
 updated to use it. If the launcher does not already pass `--config`, the
 installer adds `--config <home>/harness.toml` to the Paseo provider command so
-that ACP sessions are persisted and can be resumed. `--paseo-env-file` is
-ignored for a kept launcher. A kept custom launcher must still answer Paseo's
-`--version` probe itself; the generated launcher delegates to
-`jessica --version`. After editing `paseo.env`, run `paseo reload` and verify
-with `paseo provider diagnostic jessica`.
+that ACP sessions are persisted and can be resumed. A kept custom launcher
+owns its own credentials; `--paseo-env-file` is not read by it, and values
+imported with `--paseo-env-from` or set with `--paseo-env-set` are written to
+the credential file but are not consumed by that launcher. A kept custom
+launcher must still answer Paseo's `--version`
+probe itself; the installer warns when its version differs from the installed
+binary. The generated launcher delegates to `jessica --version`.
+
+To import existing credentials instead of editing the template, pass
+`--paseo-env-from` and map non-Jessica names with `--paseo-env-map`:
+
+```bash
+./install.sh --paseo \
+  --paseo-env-from ~/.hermes/.env \
+  --paseo-env-map DEEPSEEK_API_KEY=ANTHROPIC_API_KEY \
+  --paseo-env-set JESSICA_PROVIDER=anthropic \
+  --paseo-env-set ANTHROPIC_BASE_URL=https://api.deepseek.com/anthropic \
+  --paseo-env-set 'ANTHROPIC_MODEL=deepseek-flash[1m]'
+```
+
+Recognized credential variables are `JESSICA_PROVIDER`, `OPENAI_API_KEY`,
+`OPENAI_BASE_URL`, `OPENAI_MODEL`, `ANTHROPIC_API_KEY`, `ANTHROPIC_BASE_URL`,
+and `ANTHROPIC_MODEL`. The credential file is created with mode 600; imported
+values are written atomically, and values are never printed.
+
+After updating the Paseo config, `install.sh` runs `paseo reload` and
+`paseo provider diagnostic jessica` when `paseo` is available. Use
+`--no-paseo-reload` and `--no-paseo-verify` to skip those steps, or
+`--paseo-strict` to turn failed checks into an installation error. If the
+credential file has no active provider/key, the installer warns that prompts
+will fail until it is filled.
 
 Options include `--from-release`, `--bin-dir <dir>`, `--home <dir>`,
-`--paseo-home <dir>`, `--paseo-env-file <path>`, `--no-config`, and
+`--paseo-home <dir>`, `--paseo-env-file <path>`, `--paseo-env-from <file>`,
+`--paseo-env-map <SRC=DEST>`, `--paseo-env-set <KEY=VALUE>`,
+`--no-paseo-reload`, `--no-paseo-verify`, `--paseo-strict`, `--no-config`, and
 `--force-config`; run `./install.sh --help` for the full list.
 `JESSICA_RELEASE_BASE_URL` overrides the release download base URL, for mirrors
 or local testing.

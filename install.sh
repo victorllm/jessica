@@ -4,7 +4,9 @@
 # Installs jessica from a prebuilt release, an explicit local binary, or builds
 # it from this checkout, installs it into ~/.local/bin (or --bin-dir), prepares
 # ~/.jessica (or --home), and can register a Jessica ACP provider with a local
-# Paseo daemon.
+# Paseo daemon. With --paseo, credentials can be imported from an existing
+# dotenv file; the daemon configuration is reloaded and the provider is
+# diagnosed by default.
 #
 # Usage: ./install.sh [options]
 # Run with --help for the full option list.
@@ -26,13 +28,23 @@ INSTALL_SOURCE=""
 PASEO=0
 PASEO_HOME="${PASEO_HOME:-}"
 PASEO_ENV_FILE=""
+PASEO_ENV_FROM=""
+PASEO_ENV_MAPS=""
+PASEO_ENV_SETS=""
 PASEO_ENV_CREATED=0
 PASEO_LAUNCHER_KIND=""
 PASEO_BACKUP=""
+PASEO_RELOAD=1
+PASEO_VERIFY=1
+PASEO_STRICT=0
+PASEO_RELOAD_RESULT=""
+PASEO_VERIFY_RESULT=""
+PASEO_CREDENTIALS_STATUS=""
 TMP_BIN=""
 TMP_COMPAT=""
 TMP_PASEO_CONFIG=""
 TMP_PASEO_LAUNCHER=""
+TMP_PASEO_ENV=""
 source_bin=""
 source_version=""
 
@@ -62,6 +74,17 @@ Options:
   --paseo-home <dir>       Paseo home containing config.json (default: ~/.paseo)
   --paseo-env-file <path>  Credential file read by the generated launcher
                            (default: <home>/paseo.env)
+  --paseo-env-from <file>  Import provider variables from an existing dotenv
+                           file into the Paseo credential file
+  --paseo-env-map <SRC=DEST>
+                           Map one imported variable to a Jessica credential
+                           variable; may be repeated
+  --paseo-env-set <KEY=VALUE>
+                           Set one Jessica credential variable; may be repeated
+  --no-paseo-reload        Do not run `paseo reload` after updating the config
+  --no-paseo-verify        Do not run `paseo provider diagnostic jessica`
+  --paseo-strict           Fail when reload, diagnostic, credential, or
+                           launcher checks fail
   -h, --help               Show this help
 
 Environment:
@@ -90,9 +113,30 @@ The generated harness.toml keeps runtime files under ~/.jessica:
   skills.db          skill store, if enabled in harness.toml
 
 With --paseo, install.sh creates a jessica-paseo launcher and merges a
-`jessica` provider into the Paseo config. An existing custom launcher is kept;
-when it does not pass --config itself, install.sh adds the flag to the Paseo
-provider command so that ACP sessions can be resumed.
+`jessica` provider into the Paseo config. An existing custom launcher is kept
+when found at <bin-dir>/jessica-paseo, ~/jessica-paseo, or on PATH; when it
+does not pass --config itself, install.sh adds the flag to the Paseo provider
+command so that ACP sessions can be resumed.
+
+Credentials can be supplied in <home>/paseo.env. The recognized variables are
+JESSICA_PROVIDER, OPENAI_API_KEY, OPENAI_BASE_URL, OPENAI_MODEL,
+ANTHROPIC_API_KEY, ANTHROPIC_BASE_URL, and ANTHROPIC_MODEL. Use
+--paseo-env-from to import them from an existing dotenv file; unrecognized
+source names can be mapped with --paseo-env-map. Values are never printed.
+
+After updating the Paseo config, install.sh runs `paseo reload` and
+`paseo provider diagnostic jessica` when `paseo` is available. Use
+--no-paseo-reload and --no-paseo-verify to skip those steps, or --paseo-strict
+to turn warnings about failed checks into an installation error.
+
+Example:
+
+  ./install.sh --paseo \
+    --paseo-env-from ~/.hermes/.env \
+    --paseo-env-map DEEPSEEK_API_KEY=ANTHROPIC_API_KEY \
+    --paseo-env-set JESSICA_PROVIDER=anthropic \
+    --paseo-env-set ANTHROPIC_BASE_URL=https://api.deepseek.com/anthropic \
+    --paseo-env-set 'ANTHROPIC_MODEL=deepseek-flash[1m]'
 EOF
 }
 
@@ -118,6 +162,246 @@ absolute_path() {
         /*) printf '%s\n' "$1" ;;
         *) printf '%s/%s\n' "$PWD" "$1" ;;
     esac
+}
+
+trim_whitespace() {
+    printf '%s' "$1" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//'
+}
+
+is_paseo_env_key() {
+    case "$1" in
+        JESSICA_PROVIDER|OPENAI_API_KEY|OPENAI_BASE_URL|OPENAI_MODEL|ANTHROPIC_API_KEY|ANTHROPIC_BASE_URL|ANTHROPIC_MODEL)
+            return 0
+            ;;
+        *)
+            return 1
+            ;;
+    esac
+}
+
+disable_glob() {
+    case "$-" in
+        *f*)
+            GLOB_WAS_SET=1
+            ;;
+        *)
+            GLOB_WAS_SET=0
+            set -f
+            ;;
+    esac
+}
+
+restore_glob() {
+    if [ "$GLOB_WAS_SET" -eq 1 ]; then
+        return 0
+    fi
+    set +f
+}
+
+paseo_problem() {
+    if [ "$PASEO_STRICT" -eq 1 ]; then
+        die "$1"
+    fi
+    note "warning: $1"
+}
+
+run_paseo() {
+    if [ "$PASEO_HOME" = "$HOME/.paseo" ]; then
+        paseo "$@"
+    else
+        paseo --home "$PASEO_HOME" "$@"
+    fi
+}
+
+find_existing_paseo_launcher() {
+    # A launcher already installed at the managed path always wins. If it is
+    # generated, the caller regenerates it instead of switching to a launcher
+    # in a different directory.
+    if [ -e "$BIN_DIR/jessica-paseo" ]; then
+        if [ -f "$BIN_DIR/jessica-paseo" ] && [ -x "$BIN_DIR/jessica-paseo" ] \
+            && ! grep -Fq "Generated by Jessica's install.sh" "$BIN_DIR/jessica-paseo" 2>/dev/null; then
+            printf '%s\n' "$BIN_DIR/jessica-paseo"
+            return 0
+        fi
+        return 1
+    fi
+
+    if [ -f "$HOME/jessica-paseo" ] && [ -x "$HOME/jessica-paseo" ] \
+        && ! grep -Fq "Generated by Jessica's install.sh" "$HOME/jessica-paseo" 2>/dev/null; then
+        printf '%s\n' "$HOME/jessica-paseo"
+        return 0
+    fi
+
+    from_path=$(command -v jessica-paseo 2>/dev/null || true)
+    if [ -n "$from_path" ] && [ -f "$from_path" ] && [ -x "$from_path" ] \
+        && ! grep -Fq "Generated by Jessica's install.sh" "$from_path" 2>/dev/null; then
+        printf '%s\n' "$from_path"
+        return 0
+    fi
+
+    return 1
+}
+
+check_paseo_launcher_version() {
+    launcher=$1
+    if ! grep -Fq -- "--version" "$launcher" 2>/dev/null; then
+        note "warning: existing Paseo launcher $launcher does not appear to handle --version"
+        return 0
+    fi
+    if command -v timeout >/dev/null 2>&1; then
+        launcher_version=$(timeout 10 "$launcher" --version </dev/null 2>/dev/null || true)
+    else
+        launcher_version=$("$launcher" --version </dev/null 2>/dev/null || true)
+    fi
+    if [ -z "$launcher_version" ]; then
+        paseo_problem "existing Paseo launcher $launcher did not answer --version"
+    elif [ "$launcher_version" != "$source_version" ]; then
+        paseo_problem "existing Paseo launcher reports '$launcher_version' but installed jessica is '$source_version'; update its --version branch to delegate to 'jessica --version'"
+    fi
+}
+
+paseo_env_state() {
+    file=$1
+    [ -r "$file" ] || return 1
+
+    provider=""
+    openai_key=""
+    anthropic_key=""
+    cr=$(printf '\r')
+    while IFS= read -r line || [ -n "$line" ]; do
+        line=${line%"$cr"}
+        case "$line" in
+            ''|'#'*) continue ;;
+            *=*) ;;
+            *) continue ;;
+        esac
+        key=${line%%=*}
+        value=${line#*=}
+        key=$(trim_whitespace "$key")
+        key=$(printf '%s' "$key" | sed 's/^export[[:space:]]*//')
+        value=$(printf '%s' "$value" | sed 's/^[[:space:]]*//')
+        case "$value" in
+            \"*\") value=${value#\"}; value=${value%\"} ;;
+            \'*\') value=${value#\'}; value=${value%\'} ;;
+        esac
+        case "$key" in
+            JESSICA_PROVIDER) provider=$value ;;
+            OPENAI_API_KEY) openai_key=$value ;;
+            ANTHROPIC_API_KEY) anthropic_key=$value ;;
+        esac
+    done < "$file"
+
+    [ -n "$provider" ] || provider=openai
+    PASEO_EFFECTIVE_PROVIDER=$provider
+    case "$provider" in
+        openai)
+            [ -n "$openai_key" ]
+            ;;
+        anthropic)
+            [ -n "$anthropic_key" ]
+            ;;
+        *)
+            return 2
+            ;;
+    esac
+}
+
+paseo_env_import() {
+    source_file=$1
+    dest_file=$2
+    [ -n "$dest_file" ] || die "Paseo credential file path is empty"
+    if [ -n "$source_file" ]; then
+        [ "$source_file" != "$dest_file" ] || die "--paseo-env-from must not be the same file as the Paseo credential file"
+        [ -r "$source_file" ] || die "cannot read --paseo-env-from file: $source_file"
+    fi
+
+    dest_dir=$(dirname "$dest_file")
+    mkdir -p "$dest_dir" || die "failed to create Paseo credential directory: $dest_dir"
+
+    TMP_PASEO_ENV="$dest_file.tmp.$$"
+    (umask 077; : > "$TMP_PASEO_ENV") || die "failed to create temporary credential file: $TMP_PASEO_ENV"
+
+    imported=0
+    if [ -n "$source_file" ]; then
+        cr=$(printf '\r')
+        while IFS= read -r line || [ -n "$line" ]; do
+            line=${line%"$cr"}
+            case "$line" in
+                ''|'#'*) continue ;;
+                *=*) ;;
+                *) continue ;;
+            esac
+            key=${line%%=*}
+            value=${line#*=}
+            key=$(trim_whitespace "$key")
+            key=$(printf '%s' "$key" | sed 's/^export[[:space:]]*//')
+            [ -n "$key" ] || continue
+            value=$(printf '%s' "$value" | sed 's/^[[:space:]]*//')
+            case "$value" in
+                \"*\") value=${value#\"}; value=${value%\"} ;;
+                \'*\') value=${value#\'}; value=${value%\'} ;;
+            esac
+
+            dest_key=""
+            if is_paseo_env_key "$key"; then
+                dest_key=$key
+            else
+                old_ifs=$IFS
+                IFS='
+'
+                disable_glob
+                for mapping in $PASEO_ENV_MAPS; do
+                    [ -n "$mapping" ] || continue
+                    map_source=${mapping%%=*}
+                    map_dest=${mapping#*=}
+                    if [ "$key" = "$map_source" ]; then
+                        dest_key=$map_dest
+                        break
+                    fi
+                done
+                restore_glob
+                IFS=$old_ifs
+            fi
+            [ -n "$dest_key" ] || continue
+            printf '%s=%s\n' "$dest_key" "$value" >> "$TMP_PASEO_ENV" \
+                || die "failed to write temporary credential file: $TMP_PASEO_ENV"
+            imported=$((imported + 1))
+        done < "$source_file"
+    fi
+
+    set_count=0
+    old_ifs=$IFS
+    IFS='
+'
+    disable_glob
+    for setting in $PASEO_ENV_SETS; do
+        [ -n "$setting" ] || continue
+        printf '%s\n' "$setting" >> "$TMP_PASEO_ENV" \
+            || die "failed to write temporary credential file: $TMP_PASEO_ENV"
+        set_count=$((set_count + 1))
+    done
+    restore_glob
+    IFS=$old_ifs
+
+    if [ "$imported" -eq 0 ] && [ -z "$PASEO_ENV_SETS" ]; then
+        rm -f "$TMP_PASEO_ENV"
+        TMP_PASEO_ENV=""
+        die "no recognized credential variables found in $source_file; use --paseo-env-map SRC=DEST"
+    fi
+    if [ "$imported" -eq 0 ] && [ -n "$source_file" ]; then
+        note "warning: no recognized variables matched in $source_file; writing only --paseo-env-set values"
+    fi
+
+    chmod 600 "$TMP_PASEO_ENV" 2>/dev/null || true
+    if [ -e "$dest_file" ]; then
+        env_backup="$dest_file.bak.$(date +%Y%m%d%H%M%S)"
+        cp -p "$dest_file" "$env_backup" || die "failed to back up $dest_file"
+        note "Backed up Paseo credentials: $env_backup"
+    fi
+    mv -f "$TMP_PASEO_ENV" "$dest_file" || die "failed to install Paseo credentials: $dest_file"
+    TMP_PASEO_ENV=""
+    chmod 600 "$dest_file" 2>/dev/null || true
+    note "Wrote $imported imported and $set_count explicit credential variable(s) into $dest_file (values redacted)"
 }
 
 fetch_url() {
@@ -468,6 +752,9 @@ cleanup() {
     if [ -n "$TMP_PASEO_LAUNCHER" ] && [ -f "$TMP_PASEO_LAUNCHER" ]; then
         rm -f "$TMP_PASEO_LAUNCHER"
     fi
+    if [ -n "$TMP_PASEO_ENV" ] && [ -f "$TMP_PASEO_ENV" ]; then
+        rm -f "$TMP_PASEO_ENV"
+    fi
     if [ -n "$DOWNLOAD_DIR" ] && [ -d "$DOWNLOAD_DIR" ]; then
         rm -rf "$DOWNLOAD_DIR"
     fi
@@ -547,6 +834,73 @@ while [ $# -gt 0 ]; do
             PASEO=1
             shift
             ;;
+        --paseo-env-from)
+            [ $# -ge 2 ] || die "--paseo-env-from requires a path"
+            PASEO_ENV_FROM=$2
+            PASEO=1
+            shift 2
+            ;;
+        --paseo-env-from=*)
+            PASEO_ENV_FROM=${1#*=}
+            PASEO=1
+            shift
+            ;;
+        --paseo-env-map)
+            [ $# -ge 2 ] || die "--paseo-env-map requires SRC=DEST"
+            case "$2" in
+                *=*) ;;
+                *) die "--paseo-env-map requires SRC=DEST" ;;
+            esac
+            PASEO_ENV_MAPS="${PASEO_ENV_MAPS}$2
+"
+            PASEO=1
+            shift 2
+            ;;
+        --paseo-env-map=*)
+            map_value=${1#*=}
+            case "$map_value" in
+                *=*) ;;
+                *) die "--paseo-env-map requires SRC=DEST" ;;
+            esac
+            PASEO_ENV_MAPS="${PASEO_ENV_MAPS}${map_value}
+"
+            PASEO=1
+            shift
+            ;;
+        --paseo-env-set)
+            [ $# -ge 2 ] || die "--paseo-env-set requires KEY=VALUE"
+            case "$2" in
+                *=*) ;;
+                *) die "--paseo-env-set requires KEY=VALUE" ;;
+            esac
+            PASEO_ENV_SETS="${PASEO_ENV_SETS}$2
+"
+            PASEO=1
+            shift 2
+            ;;
+        --paseo-env-set=*)
+            set_value=${1#*=}
+            case "$set_value" in
+                *=*) ;;
+                *) die "--paseo-env-set requires KEY=VALUE" ;;
+            esac
+            PASEO_ENV_SETS="${PASEO_ENV_SETS}${set_value}
+"
+            PASEO=1
+            shift
+            ;;
+        --no-paseo-reload)
+            PASEO_RELOAD=0
+            shift
+            ;;
+        --no-paseo-verify)
+            PASEO_VERIFY=0
+            shift
+            ;;
+        --paseo-strict)
+            PASEO_STRICT=1
+            shift
+            ;;
         -h|--help)
             usage
             exit 0
@@ -588,13 +942,68 @@ if [ -n "$PASEO_ENV_FILE" ]; then
     PASEO_ENV_FILE=$(expand_tilde "$PASEO_ENV_FILE")
     PASEO_ENV_FILE=$(absolute_path "$PASEO_ENV_FILE")
 fi
+if [ -n "$PASEO_ENV_FROM" ]; then
+    PASEO_ENV_FROM=$(expand_tilde "$PASEO_ENV_FROM")
+    PASEO_ENV_FROM=$(absolute_path "$PASEO_ENV_FROM")
+    [ -f "$PASEO_ENV_FROM" ] && [ -r "$PASEO_ENV_FROM" ] \
+        || die "cannot read --paseo-env-from file: $PASEO_ENV_FROM"
+fi
+
+if [ "$PASEO" -eq 1 ] && [ -z "$PASEO_ENV_FILE" ] \
+    && { [ -n "$PASEO_ENV_FROM" ] || [ -n "$PASEO_ENV_MAPS" ] || [ -n "$PASEO_ENV_SETS" ]; }; then
+    PASEO_ENV_FILE="$DATA_DIR/paseo.env"
+fi
 
 [ -n "$BIN_DIR" ] || die "--bin-dir must not be empty"
 [ -n "$DATA_DIR" ] || die "--home must not be empty"
-case "$BIN_DIR$DATA_DIR$PASEO_HOME$PASEO_ENV_FILE$BINARY_PATH" in
+case "$BIN_DIR$DATA_DIR$PASEO_HOME$PASEO_ENV_FILE$PASEO_ENV_FROM$BINARY_PATH" in
     *'
 '*) die "paths must not contain newlines" ;;
 esac
+
+if [ -n "$PASEO_ENV_MAPS" ] && [ -z "$PASEO_ENV_FROM" ]; then
+    die "--paseo-env-map requires --paseo-env-from"
+fi
+
+if [ -n "$PASEO_ENV_MAPS" ]; then
+    old_ifs=$IFS
+    IFS='
+'
+    disable_glob
+    for mapping in $PASEO_ENV_MAPS; do
+        [ -n "$mapping" ] || continue
+        map_source=${mapping%%=*}
+        map_dest=${mapping#*=}
+        [ -n "$map_source" ] || die "--paseo-env-map source must not be empty"
+        case "$map_source" in
+            *[!A-Za-z0-9_]*) die "invalid --paseo-env-map source key: $map_source" ;;
+        esac
+        is_paseo_env_key "$map_dest" \
+            || die "--paseo-env-map destination must be one of: JESSICA_PROVIDER, OPENAI_API_KEY, OPENAI_BASE_URL, OPENAI_MODEL, ANTHROPIC_API_KEY, ANTHROPIC_BASE_URL, ANTHROPIC_MODEL"
+    done
+    restore_glob
+    IFS=$old_ifs
+fi
+
+if [ -n "$PASEO_ENV_SETS" ]; then
+    old_ifs=$IFS
+    IFS='
+'
+    disable_glob
+    for setting in $PASEO_ENV_SETS; do
+        [ -n "$setting" ] || continue
+        set_key=${setting%%=*}
+        set_value=${setting#*=}
+        is_paseo_env_key "$set_key" \
+            || die "--paseo-env-set key must be one of: JESSICA_PROVIDER, OPENAI_API_KEY, OPENAI_BASE_URL, OPENAI_MODEL, ANTHROPIC_API_KEY, ANTHROPIC_BASE_URL, ANTHROPIC_MODEL"
+        case "$set_value" in
+            *'
+'*) die "--paseo-env-set values must not contain newlines" ;;
+        esac
+    done
+    restore_glob
+    IFS=$old_ifs
+fi
 
 if [ "$PASEO" -eq 1 ] && [ "$WRITE_CONFIG" -eq 0 ]; then
     die "--paseo cannot be combined with --no-config"
@@ -726,25 +1135,30 @@ TMP_COMPAT=""
 
 if [ "$PASEO" -eq 1 ]; then
     paseo_config="$PASEO_HOME/config.json"
-    paseo_launcher="$BIN_DIR/jessica-paseo"
     generated_launcher=0
     inject_config=0
+    existing_launcher=""
 
-    if [ -f "$paseo_launcher" ] && ! grep -Fq "Generated by Jessica's install.sh" "$paseo_launcher"; then
-        note "Keeping existing Paseo launcher: $paseo_launcher"
+    if existing_launcher=$(find_existing_paseo_launcher); then
+        paseo_launcher=$existing_launcher
         PASEO_LAUNCHER_KIND="existing"
-        if grep -Fq -- "--config" "$paseo_launcher"; then
+        note "Keeping existing Paseo launcher: $paseo_launcher"
+        if grep -Fq -- "--config" "$paseo_launcher" 2>/dev/null; then
             note "Existing launcher already supplies --config; leaving the provider command unchanged"
         else
             inject_config=1
             note "Paseo will pass --config \"$config_path\" to the existing launcher"
         fi
         if [ -n "$PASEO_ENV_FILE" ]; then
-            note "warning: --paseo-env-file is ignored while an existing launcher is kept"
+            note "warning: the kept launcher supplies its own credentials; --paseo-env-file is not read by it"
         fi
+        check_paseo_launcher_version "$paseo_launcher"
     else
-        if [ -z "$PASEO_ENV_FILE" ]; then
-            PASEO_ENV_FILE="$DATA_DIR/paseo.env"
+        paseo_launcher="$BIN_DIR/jessica-paseo"
+        generated_launcher=1
+        PASEO_LAUNCHER_KIND="generated"
+        if [ -e "$paseo_launcher" ] && [ ! -f "$paseo_launcher" ]; then
+            die "Paseo launcher path is not a regular file: $paseo_launcher"
         fi
 
         TMP_PASEO_LAUNCHER="$BIN_DIR/.jessica-paseo.$$"
@@ -760,18 +1174,49 @@ if [ "$PASEO" -eq 1 ]; then
         }
         mv -f "$TMP_PASEO_LAUNCHER" "$paseo_launcher" || die "failed to install $paseo_launcher"
         TMP_PASEO_LAUNCHER=""
-        generated_launcher=1
-        PASEO_LAUNCHER_KIND="generated"
+        note "Created Paseo launcher: $paseo_launcher"
+    fi
 
-        if [ "$PASEO_ENV_FILE" = "$DATA_DIR/paseo.env" ] && [ ! -e "$PASEO_ENV_FILE" ]; then
-            if ! write_paseo_env_template "$PASEO_ENV_FILE"; then
-                rm -f "$PASEO_ENV_FILE"
-                die "failed to create $PASEO_ENV_FILE"
-            fi
-            chmod 600 "$PASEO_ENV_FILE" 2>/dev/null || true
-            PASEO_ENV_CREATED=1
-            note "Created Paseo credential template: $PASEO_ENV_FILE"
+    if [ -z "$PASEO_ENV_FILE" ] && [ "$generated_launcher" -eq 1 ]; then
+        PASEO_ENV_FILE="$DATA_DIR/paseo.env"
+    fi
+    if [ -n "$PASEO_ENV_FILE" ] && [ -L "$PASEO_ENV_FILE" ]; then
+        die "Paseo credential path must not be a symbolic link: $PASEO_ENV_FILE"
+    fi
+    if [ -n "$PASEO_ENV_FILE" ] && [ -e "$PASEO_ENV_FILE" ] && [ ! -f "$PASEO_ENV_FILE" ]; then
+        die "Paseo credential path is not a regular file: $PASEO_ENV_FILE"
+    fi
+
+    if [ -n "$PASEO_ENV_FROM" ] || [ -n "$PASEO_ENV_SETS" ]; then
+        [ -n "$PASEO_ENV_FILE" ] || die "internal error: Paseo credential file path is empty"
+        paseo_env_import "$PASEO_ENV_FROM" "$PASEO_ENV_FILE"
+    elif [ "$generated_launcher" -eq 1 ] && [ ! -e "$PASEO_ENV_FILE" ]; then
+        mkdir -p "$(dirname "$PASEO_ENV_FILE")" \
+            || die "failed to create Paseo credential directory for $PASEO_ENV_FILE"
+        if ! write_paseo_env_template "$PASEO_ENV_FILE"; then
+            rm -f "$PASEO_ENV_FILE"
+            die "failed to create $PASEO_ENV_FILE"
         fi
+        chmod 600 "$PASEO_ENV_FILE" 2>/dev/null || true
+        PASEO_ENV_CREATED=1
+        note "Created Paseo credential template: $PASEO_ENV_FILE"
+    fi
+
+    if [ "$generated_launcher" -eq 1 ]; then
+        if paseo_env_state "$PASEO_ENV_FILE"; then
+            PASEO_CREDENTIALS_STATUS="configured ($PASEO_EFFECTIVE_PROVIDER)"
+        else
+            credential_status=$?
+            if [ "$credential_status" -eq 2 ]; then
+                PASEO_CREDENTIALS_STATUS="unsupported provider: $PASEO_EFFECTIVE_PROVIDER"
+                paseo_problem "Paseo credential file $PASEO_ENV_FILE names an unsupported provider: $PASEO_EFFECTIVE_PROVIDER"
+            else
+                PASEO_CREDENTIALS_STATUS="missing"
+                paseo_problem "Paseo credential file $PASEO_ENV_FILE has no active provider credentials; prompts will fail until you fill it and run paseo reload"
+            fi
+        fi
+    else
+        PASEO_CREDENTIALS_STATUS="managed by existing launcher"
     fi
 
     backup_path="$paseo_config.bak.$(date +%Y%m%d%H%M%S)"
@@ -796,6 +1241,47 @@ if [ "$PASEO" -eq 1 ]; then
         die "failed to install $paseo_config"
     }
     TMP_PASEO_CONFIG=""
+
+    paseo_available=0
+    if command -v paseo >/dev/null 2>&1; then
+        paseo_available=1
+    fi
+
+    if [ "$PASEO_RELOAD" -eq 1 ]; then
+        if [ "$paseo_available" -eq 1 ]; then
+            note "Reloading Paseo configuration"
+            if run_paseo reload; then
+                PASEO_RELOAD_RESULT="succeeded"
+            else
+                PASEO_RELOAD_RESULT="failed"
+                paseo_problem "paseo reload failed; run the manual command shown below"
+            fi
+        else
+            PASEO_RELOAD_RESULT="skipped (paseo not found)"
+            paseo_problem "paseo was not found; cannot reload the Paseo configuration"
+        fi
+    else
+        PASEO_RELOAD_RESULT="skipped (--no-paseo-reload)"
+    fi
+
+    if [ "$PASEO_VERIFY" -eq 1 ]; then
+        if [ "$paseo_available" -eq 1 ]; then
+            note "Verifying Paseo provider jessica"
+            if run_paseo provider diagnostic jessica; then
+                PASEO_VERIFY_RESULT="ok"
+            else
+                PASEO_VERIFY_RESULT="failed"
+                paseo_problem "paseo provider diagnostic jessica failed"
+            fi
+        else
+            PASEO_VERIFY_RESULT="skipped (paseo not found)"
+            if [ "$PASEO_RELOAD" -eq 0 ]; then
+                paseo_problem "paseo was not found; cannot verify the Paseo provider"
+            fi
+        fi
+    else
+        PASEO_VERIFY_RESULT="skipped (--no-paseo-verify)"
+    fi
 fi
 
 # --- Report ---------------------------------------------------------------
@@ -838,19 +1324,35 @@ if [ "$PASEO" -eq 1 ]; then
         note "  arguments: --config \"$config_path\""
     fi
     note "  backup:   $PASEO_BACKUP"
+    note "  credentials: $PASEO_CREDENTIALS_STATUS"
     if [ "$PASEO_ENV_CREATED" -eq 1 ]; then
-        note "  credentials: $PASEO_ENV_FILE (template; fill in provider settings)"
+        note "               $PASEO_ENV_FILE is a template; fill in provider settings"
     elif [ "$generated_launcher" -eq 1 ]; then
-        note "  credentials: $PASEO_ENV_FILE (read when present)"
+        note "               file: $PASEO_ENV_FILE"
     fi
+    note "  reload:   $PASEO_RELOAD_RESULT"
+    note "  verify:   $PASEO_VERIFY_RESULT"
 
     paseo_cmd="paseo"
     if [ "$PASEO_HOME" != "$HOME/.paseo" ]; then
         paseo_cmd="paseo --home \"$PASEO_HOME\""
     fi
-    note ""
-    note "Apply the Paseo configuration with:"
-    note "  $paseo_cmd reload"
-    note "Verify with:"
-    note "  $paseo_cmd provider diagnostic jessica"
+    reload_manual=0
+    verify_manual=0
+    case "$PASEO_RELOAD_RESULT" in
+        failed|"skipped (paseo not found)") reload_manual=1 ;;
+    esac
+    case "$PASEO_VERIFY_RESULT" in
+        failed|"skipped (paseo not found)") verify_manual=1 ;;
+    esac
+    if [ "$reload_manual" -eq 1 ] || [ "$verify_manual" -eq 1 ]; then
+        note ""
+        note "Manual Paseo commands:"
+        if [ "$reload_manual" -eq 1 ]; then
+            note "  $paseo_cmd reload"
+        fi
+        if [ "$verify_manual" -eq 1 ]; then
+            note "  $paseo_cmd provider diagnostic jessica"
+        fi
+    fi
 fi
