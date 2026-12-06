@@ -2,7 +2,7 @@
 
 > 状态快照：2026-12-06，对应 workspace 版本 `0.14.0`。
 >
-> 本文只描述**已经落地并可验收**的架构，不描述未来计划。`README.md` 面向使用与行为说明，`PLAN.md` 面向任务与进度，本文面向代码结构与运行时数据流。若三者冲突，以代码与验收测试为准。
+> 除第 13 节末尾明确标注为“v0.15.0 设计（尚未实现）”的子节外，本文只描述**已经落地并可验收**的架构，不描述未来计划。`README.md` 面向使用与行为说明，`PLAN.md` 面向任务与进度，本文面向代码结构与运行时数据流。若三者冲突，以代码与验收测试为准。
 
 ---
 
@@ -1156,6 +1156,22 @@ Workspace scope 是 canonical workspace path 的 SHA-256 前 16 位十六进制�
 - 每个子工具调用还有固定的 5 秒超时；
 - 子 Agent 共享父 provider 和 token budget，可能触发父轮次取消；
 - 超时或取消的孩子如果缺少 terminal 证据，验证器只在父子计数一致且确实取消时接受。
+
+### 13.1 同级多子 Agent 与子轨迹 replay 的证据契约（v0.15.0 设计，尚未实现）
+
+> 本节是 Task 13.1 的设计产出，先于 13.2–13.4 的实现；当前代码尚未具备下述并发与 replay 行为。
+
+批边界：只有同一 assistant 消息内全部 tool call 都是 `delegate_task`、数量 ≥ 2 且并发上限 ≥ 2 时进入并发批；其余（单调用、混合 delegate/native、并发上限 1）保持现有顺序路径。depth 恒为 1，隔离面与工具收窄不变。
+
+事件顺序：批内先按 assistant 消息中的调用顺序记录全部 parent `ToolCallStarted`，再按调用顺序 FIFO 派发 child（`ChildSessionStarted` 按序）；整批 settle 后按调用顺序记录 parent 侧 `ChildSessionEnded`、`ToolCallFinished` 与 transcript tool result。child 自身只保证车道内发射顺序；跨 child 的 seq 交错与物理完成顺序不是证据，verify/replay 按 `(parent attempt, call_id, child_session_id)` 分组。并发批内权限决策的先后不纳入顺序契约。相同 task/tools 的 sibling 允许相同 `child_session_hash`，以 `(call_id, child_session_id)` 区分。
+
+闭合：parent attempt 以 `Cancelled`/`Error`/`BudgetExceeded` 结束时，journal 在 parent `SessionEnded` 之前按 start 序为每个 open child 合成 parent 侧 `ChildSessionEnded`（已记录 terminal 的真实原因，否则 `Cancelled`；计数取已接受 child 事件并镜像 tool-call-limit 的 +1）。合成事件只写 trace、不广播；其后迟到的同一 bracket 事件被丢弃。`Completed`/`AcceptanceFailed` 下 open child 仍是完整性错误；`finish_turn` 的检查保留为最后防线。
+
+并发与预算：`DelegationLimits.max_concurrent_children`（默认 1）需要 G1 批准，因为该结构体由冻结的 `jessica-engine` 再导出。父 token 预算仍由共享 `TokenCountingProvider` 原子计费；并发只扩大 trip 时在途轮次的过冲上界，不做硬预扣。单 child 超时/失败不取消 sibling；父取消丢弃整批 future，由上述闭合路径收尾。parent `max_tool_calls` 按每个 `delegate_task` 计 1，整批额度不足时回退顺序路径。批事件顺序要求恢复器允许同一轮多个 open tool call，并要求 replay 从记录中推导每轮的顺序/批模式。
+
+replay：child 车道按 `(parent attempt, call_id)`、以 `SessionStarted.messages` + 车道事件构造 `StoredSession`，复用 `replay_session` 逐事件比较。只有 `Completed`、`Error`、带 `MaxRounds` 事件的 `BudgetExceeded` 可回放；`Cancelled`、缺失终态、其他预算终止与 `AcceptanceFailed` 标记 `unsupported`，不得伪装 `ok`。缺失终态但前缀停在完整轮次边界时，可用仅存在于内存的合成终态做前缀比对，状态仍为 `unsupported`。整体状态：任一 mismatch → `mismatch`；parent unsupported → `unsupported`；否则任一 child unsupported → `partial`；全部 ok → `ok`。`partial` 与 `unsupported` 一样非 0 退出。仅含 v2 生命周期、没有 `ChildAgent` 证据的 turn 行为不变。
+
+trace schema 保持 v4，无新增 payload/字段；13.2 与 13.4 不改 schema。
 
 ---
 
