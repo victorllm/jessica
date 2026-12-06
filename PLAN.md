@@ -3351,6 +3351,14 @@ Task 13.1 设计记录（2026-12-06，仅文档；未改任何代码或冻结 AP
 - `trace verify --replay` 的文本/JSON 输出与退出码覆盖 `partial`；现有 `child_evidence_is_ignored_and_never_replayed` 测试改为断言真实 child replay。
 - 测试：成功的单 child/多 child 轨迹 `ok`；被篡改的 child 事件 `mismatch`；timeout/父取消的 child `unsupported` 且父 turn `partial`；trace v1/v2 无 child 证据时行为不变。
 
+完成记录（2026-12-06，实际耗时未精确计时；跨上下文压缩恢复，含实现、tool-call-limit 分类修复与全量验收）：`jessica-cli/src/trace_replay.rs` 不再忽略 `TracePayload::ChildAgent`。child 车道按 `(parent attempt, call_id, envelope child session)` 分组，要求 parent 侧 `ChildSessionStarted`/`ChildSessionEnded` 完整、车道首条为 `SessionStarted` 且只有一个末位终态；`StoredSession` 以车道 `SessionStarted.messages` 为初始对话、`is_replay_input` 事件为输入，复用 `jessica_engine::replay::replay_session`，并按父 attempt 相同口径的 `is_replayable` 过滤逐事件比较。可回放终态为 `Completed`、普通 provider `Error`、带 `MaxRounds` 事件的 `BudgetExceeded`；`Cancelled`、`AcceptanceFailed`、非 `MaxRounds` 预算、缺失/重复/非法终态、缺失 parent bracket 均为 `unsupported`。运行时 tool-call limit 记录为 `Error`（消息 `maximum tool calls (...) exceeded`）而非 `BudgetExceeded`，实现按该证据识别并标为 `unsupported`，避免误报 `mismatch`。缺失终态但前缀停在完整轮次边界（末条为 `RoundFinished`/`ToolCallFinished`、无 open round/tool call）时，注入仅存在于内存的合成 `Completed` 终态驱动 replay，只比较记录前缀，状态仍为 `unsupported`；前缀停在半轮/半工具调用时不比较。`ReplayStatus` 新增 `Partial`，`ReplayVerification` 新增 `children`（`skip_serializing_if` 为空时不出现，保持无 child 证据时 JSON 形状不变）；状态优先级为任一 parent/child mismatch → `mismatch`、parent unsupported → `unsupported`、否则任一 child unsupported → `partial`、全部 ok → `ok`。`jessica-cli/src/trace_verify.rs` 以 `ReplayFailure::{Unsupported, Partial}` 分流：单 turn 返回新增的 `CliError::TraceReplayPartial`，`--all` 批量在 unsupported 之后单独汇总为 `TraceReplayPartialBatch`；文本在每个 replay 行后逐 child 输出 `attempt/call/session/status/events`（unsupported 附带原因），partial 与 unsupported 一样非 0 退出且不 invalidate turn。未改冻结的 `jessica-core`/`jessica-engine` 公共 API，未新增依赖，trace schema 保持 v4。
+
+测试：`trace_replay` 模块新增 7 个行为测试（两个 child 逐事件成功且事件数 22；篡改 child 终态定位 `mismatch`；无终态但前缀完整 → child unsupported/turn `partial` 且 events=4；半轮截断不比较；父取消时 child 证据仍被检查且父 unsupported；tool-call-limit child 为 unsupported 而非 mismatch；child `MaxRounds` 精确回放 ok），既有 `child_evidence_is_ignored_and_never_replayed` 已由真实 child replay 断言取代，模块共 22 个测试。`child_closure_e2e` 的失败父场景追加真实 CLI 断言：stdout `replay: partial`、逐 child `unsupported` 行、stderr `replay is partial`，JSON `turns[0].replay.status == "partial"` 且 child 的 `call_id`/`session_id` 对齐。`delegation_e2e` 的并发委派场景追加 `trace verify --turn --replay --json`，断言两个 child 均 `ok`、每个 5 个事件。`trace_verify_e2e` 断言无 child 证据时 JSON 不含 `children` 字段。
+
+偏离：1) D5 将 tool-call limit 归入不可回放终态，但运行时以 `Error` 而非非 `MaxRounds` 的 `BudgetExceeded` 记录，故以错误消息证据识别，消息格式与 journal/verify 现有规则一致；2) 合成终态只存在于内存，不写 trace；3) envelope child session 与 `ChildSessionStarted` 不匹配时车道因找不到 bracket 而 `unsupported`，结构 verifier 另行报告 attribution 问题，本 Task 未改 schema；4) 前缀比较的 unsupported child 仍把已比较的前缀事件计入 `events`。
+
+验收：`cargo fmt --check` 通过；`cargo clippy --workspace --all-targets -- -D warnings` 通过；`cargo test --workspace` 通过（1289 passed, 0 failed, 2 ignored）；`cargo tree -p jessica-engine --edges normal` 仅 core/harness/memory/runtime；`cargo run -p jessica-engine --example governed_turn` 通过（12 durable events）。
+
 ### Task 13.5：验收与发布 v0.15.0
 
 范围：
@@ -3371,7 +3379,7 @@ Phase 13 非目标：
 | 13.1 | 设计与证据契约 | ☑（2026-12-06，仅文档） |
 | 13.2 | 父取消/超时下的子生命周期闭合 | ☑（2026-12-06） |
 | 13.3 | 同级多子 Agent 并发治理（G1） | ☑（2026-12-06，G1 已批准） |
-| 13.4 | 子轨迹 replay 与 verify | ☐ |
+| 13.4 | 子轨迹 replay 与 verify | ☑（2026-12-06） |
 | 13.5 | 验收与发布 v0.15.0 | ☐（等待授权） |
 
 ---

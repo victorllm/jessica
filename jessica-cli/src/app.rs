@@ -585,6 +585,22 @@ pub(crate) enum CliError {
         /// Comma-separated affected turn ids.
         turns: String,
     },
+    /// The parent attempt replayed, but delegated child lanes are unsupported.
+    #[error("turn `{turn_id}` replay is partial: {reason}")]
+    TraceReplayPartial {
+        /// Turn whose child evidence is outside the replayable subset.
+        turn_id: String,
+        /// How many child lanes could not be replayed.
+        reason: String,
+    },
+    /// Multiple valid traces replayed only partially.
+    #[error("{count} turn(s) have partial replay: {turns}")]
+    TraceReplayPartialBatch {
+        /// Number of affected turns.
+        count: usize,
+        /// Comma-separated affected turn ids.
+        turns: String,
+    },
     /// A trace could not be exported as portable evidence.
     #[error("trace export failed: {summary}")]
     TraceExportFailed {

@@ -844,7 +844,7 @@ fn delegated_child_trajectory_is_verifiable_trace_evidence() {
     );
     assert!(
         replayed.status.success(),
-        "replay must ignore child evidence without diverging\nstdout:\n{}\nstderr:\n{}",
+        "replay must reproduce the parent and the child lane\nstdout:\n{}\nstderr:\n{}",
         String::from_utf8_lossy(&replayed.stdout),
         String::from_utf8_lossy(&replayed.stderr)
     );
@@ -1772,6 +1772,31 @@ fn concurrent_delegations_keep_call_order_in_the_parent_and_trace() {
         "the batch trace must replay identically\nstdout:\n{}\nstderr:\n{}",
         String::from_utf8_lossy(&replayed.stdout),
         String::from_utf8_lossy(&replayed.stderr)
+    );
+    let replayed_json = run_trace_command(
+        &temp.path,
+        &config,
+        &["verify", "--turn", turn.as_str(), "--replay", "--json"],
+    );
+    assert!(
+        replayed_json.status.success(),
+        "the batch trace JSON report must pass\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&replayed_json.stdout),
+        String::from_utf8_lossy(&replayed_json.stderr)
+    );
+    let report: serde_json::Value =
+        serde_json::from_slice(&replayed_json.stdout).expect("the report must be JSON");
+    let replay = &report["turns"][0]["replay"];
+    assert_eq!(replay["status"], "ok", "{replay}");
+    let children = replay["children"]
+        .as_array()
+        .expect("a successful batch must list child statuses");
+    assert_eq!(children.len(), 2, "{children:?}");
+    assert!(
+        children
+            .iter()
+            .all(|child| child["status"] == "ok" && child["events"] == 5),
+        "{children:?}"
     );
 }
 

@@ -601,13 +601,48 @@ fn a_failed_parent_after_a_dropped_child_closes_the_bracket() {
     );
     let replayed = run_trace_command(&temp.path, &config, &["verify", "--turn", turn, "--replay"]);
     assert!(
-        replayed.status.success(),
-        "the parent attempt remains replayable: {}",
+        !replayed.status.success(),
+        "a child outside the replayable subset must make the turn partial: {}",
         failure(&replayed)
     );
+    let stdout = String::from_utf8_lossy(&replayed.stdout);
     assert!(
-        String::from_utf8_lossy(&replayed.stdout).contains("replay: ok"),
+        stdout.contains("replay: partial"),
         "the parent attempt must replay while the child stays unsupported: {}",
         failure(&replayed)
     );
+    assert!(
+        stdout.contains(&format!(
+            "child attempt=1 call={DELEGATE_CALL} session={child}: unsupported"
+        )),
+        "the report must name the unsupported child: {}",
+        failure(&replayed)
+    );
+    let stderr = String::from_utf8_lossy(&replayed.stderr);
+    assert!(
+        stderr.contains("replay is partial"),
+        "the CLI must report partial replay: {stderr}"
+    );
+
+    let json = run_trace_command(
+        &temp.path,
+        &config,
+        &["verify", "--turn", turn, "--replay", "--json"],
+    );
+    assert!(
+        !json.status.success(),
+        "partial replay must exit non-zero: {}",
+        failure(&json)
+    );
+    let report: serde_json::Value =
+        serde_json::from_slice(&json.stdout).expect("the report must be JSON");
+    let turn_report = &report["turns"][0];
+    assert_eq!(turn_report["replay"]["status"], "partial");
+    let children = turn_report["replay"]["children"]
+        .as_array()
+        .expect("partial replay must list child statuses");
+    assert_eq!(children.len(), 1, "{children:?}");
+    assert_eq!(children[0]["status"], "unsupported", "{children:?}");
+    assert_eq!(children[0]["call_id"], DELEGATE_CALL, "{children:?}");
+    assert_eq!(children[0]["session_id"], child.as_str(), "{children:?}");
 }
