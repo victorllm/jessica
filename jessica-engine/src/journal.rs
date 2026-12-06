@@ -2931,6 +2931,93 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_cancelled_batch_parent_closes_every_child_in_start_order() {
+        let (recorder, journal, parent, _) = journal_with_parent_session().await;
+        let sink = journal.sink().expect("sink");
+        let first = SessionId::new("child-first");
+        let second = SessionId::new("child-second");
+        for (child, call_id) in [(&first, "call-a"), (&second, "call-b")] {
+            sink.emit(AgentEvent::ChildSessionStarted {
+                child_session_id: child.clone(),
+                call_id: (*call_id).to_owned(),
+            })
+            .await
+            .expect("child start");
+        }
+
+        // The parent is cancelled while both children are in flight: their
+        // runtime terminals never arrive, so the journal must synthesize one
+        // closure per open bracket in start order.
+        sink.emit(AgentEvent::SessionEnded {
+            session_id: parent.clone(),
+            reason: SessionEndReason::Cancelled,
+        })
+        .await
+        .expect("a cancelled parent must close both open children");
+        journal
+            .finish_turn(SessionEndReason::Cancelled)
+            .await
+            .expect("the synthesized closures satisfy the open-child check");
+        journal.shutdown();
+
+        let records = recorder.records();
+        let ends: Vec<(String, SessionId)> = records
+            .iter()
+            .filter_map(|(trace, _)| match &trace.payload {
+                TracePayload::Agent {
+                    event:
+                        AgentEvent::ChildSessionEnded {
+                            child_session_id,
+                            call_id,
+                            reason,
+                            ..
+                        },
+                } => {
+                    assert_eq!(*reason, SessionEndReason::Cancelled);
+                    Some((call_id.clone(), child_session_id.clone()))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            ends,
+            vec![("call-a".to_owned(), first), ("call-b".to_owned(), second),],
+            "both synthesized terminals must follow child start order"
+        );
+
+        let parent_end = records
+            .iter()
+            .position(|(trace, _)| {
+                matches!(
+                    &trace.payload,
+                    TracePayload::Agent {
+                        event: AgentEvent::SessionEnded {
+                            session_id,
+                            reason: SessionEndReason::Cancelled,
+                        }
+                    } if *session_id == parent
+                )
+            })
+            .expect("the parent terminal event");
+        let last_child_end = records
+            .iter()
+            .rposition(|(trace, _)| {
+                matches!(
+                    &trace.payload,
+                    TracePayload::Agent {
+                        event: AgentEvent::ChildSessionEnded { .. }
+                    }
+                )
+            })
+            .expect("both synthesized child terminals must be recorded");
+        assert!(
+            last_child_end < parent_end,
+            "every synthesized child end must precede the parent end"
+        );
+        assert!(journal.integrity_failure().is_none());
+    }
+
+    #[tokio::test]
     async fn a_cancelled_parent_counts_the_child_tool_call_that_was_in_flight() {
         let (recorder, journal, parent, child) = journal_with_parent_session().await;
         let sink = journal.sink().expect("sink");

@@ -109,6 +109,8 @@ const DEFAULT_DELEGATION_MAX_TASK_BYTES: usize = 8_192;
 const DEFAULT_DELEGATION_MAX_RESULT_BYTES: usize = 32_768;
 /// Default maximum number of tool calls a delegated child may request.
 const DEFAULT_DELEGATION_MAX_CHILD_TOOL_CALLS: u32 = 20;
+/// Default maximum number of sibling children running at the same time.
+const DEFAULT_DELEGATION_MAX_CONCURRENT_CHILDREN: u32 = 1;
 /// Default total provider attempts, including the first.
 const DEFAULT_RELIABILITY_MAX_ATTEMPTS: u32 = 3;
 /// Default delay after the first failed provider attempt, in milliseconds.
@@ -1556,6 +1558,12 @@ pub struct DelegationConfig {
     pub max_result_bytes: usize,
     /// Maximum number of tool calls one child agent may request.
     pub max_child_tool_calls: u32,
+    /// Maximum number of sibling children that may run at the same time.
+    ///
+    /// Only a round whose calls are all `delegate_task` and that requests at
+    /// least two of them forms a batch. The default of 1 runs every sibling
+    /// sequentially in call order.
+    pub max_concurrent_children: u32,
 }
 
 impl Default for DelegationConfig {
@@ -1567,6 +1575,7 @@ impl Default for DelegationConfig {
             max_task_bytes: DEFAULT_DELEGATION_MAX_TASK_BYTES,
             max_result_bytes: DEFAULT_DELEGATION_MAX_RESULT_BYTES,
             max_child_tool_calls: DEFAULT_DELEGATION_MAX_CHILD_TOOL_CALLS,
+            max_concurrent_children: DEFAULT_DELEGATION_MAX_CONCURRENT_CHILDREN,
         }
     }
 }
@@ -1583,6 +1592,11 @@ impl DelegationConfig {
         if self.max_child_tool_calls == 0 {
             return Err(invalid(
                 "delegation.max_child_tool_calls must be at least 1",
+            ));
+        }
+        if self.max_concurrent_children == 0 {
+            return Err(invalid(
+                "delegation.max_concurrent_children must be at least 1",
             ));
         }
         if self.max_task_bytes == 0 {
@@ -1609,6 +1623,7 @@ impl DelegationConfig {
             max_task_bytes: self.max_task_bytes,
             max_result_bytes: self.max_result_bytes,
             max_child_tool_calls: self.max_child_tool_calls,
+            max_concurrent_children: self.max_concurrent_children,
         }
     }
 }
@@ -3186,6 +3201,7 @@ mod tests {
         assert_eq!(delegation.max_task_bytes, 8_192);
         assert_eq!(delegation.max_result_bytes, 32_768);
         assert_eq!(delegation.max_child_tool_calls, 20);
+        assert_eq!(delegation.max_concurrent_children, 1);
     }
 
     #[test]
@@ -3198,6 +3214,7 @@ mod tests {
              max_task_bytes = 1024\n\
              max_result_bytes = 128\n\
              max_child_tool_calls = 3\n\
+             max_concurrent_children = 2\n\
              [policy]\n\
              allowed_tools = [\"delegate_task\"]\n",
         )
@@ -3209,6 +3226,7 @@ mod tests {
         assert_eq!(config.delegation.max_task_bytes, 1_024);
         assert_eq!(config.delegation.max_result_bytes, 128);
         assert_eq!(config.delegation.max_child_tool_calls, 3);
+        assert_eq!(config.delegation.max_concurrent_children, 2);
         assert_eq!(
             config.delegation.to_limits(),
             DelegationLimits {
@@ -3217,6 +3235,7 @@ mod tests {
                 max_task_bytes: 1_024,
                 max_result_bytes: 128,
                 max_child_tool_calls: 3,
+                max_concurrent_children: 2,
             }
         );
     }
@@ -3228,6 +3247,10 @@ mod tests {
             (
                 "delegation.max_child_tool_calls",
                 "[delegation]\nmax_child_tool_calls = 0\n",
+            ),
+            (
+                "delegation.max_concurrent_children",
+                "[delegation]\nmax_concurrent_children = 0\n",
             ),
             (
                 "delegation.max_task_bytes",

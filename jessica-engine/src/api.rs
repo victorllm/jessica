@@ -1015,7 +1015,14 @@ impl Engine {
             .iter()
             .map(String::as_str)
             .collect();
-        if allow_delegation && self.config.delegation().is_some() {
+        let delegation_limits = if allow_delegation {
+            self.config.delegation()
+        } else {
+            None
+        };
+        let delegation_enabled = delegation_limits.is_some()
+            && allowed.contains(jessica_runtime::DELEGATE_TASK_TOOL_NAME);
+        if delegation_enabled {
             self.add_delegation_tool(
                 &mut catalog,
                 &allowed,
@@ -1054,6 +1061,12 @@ impl Engine {
         let agent = match journal.sink() {
             Some(sink) => agent.with_event_sink(sink),
             None => agent,
+        };
+        let agent = match delegation_limits {
+            Some(limits) if delegation_enabled => agent.with_batch_policy(Arc::new(
+                jessica_runtime::DelegationBatchPolicy::new(limits.max_concurrent_children),
+            )),
+            _ => agent,
         };
         let agent = Arc::new(agent);
         let observer = request

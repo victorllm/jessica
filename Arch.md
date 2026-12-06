@@ -1157,9 +1157,9 @@ Workspace scope 是 canonical workspace path 的 SHA-256 前 16 位十六进制�
 - 子 Agent 共享父 provider 和 token budget，可能触发父轮次取消；
 - 超时或取消的孩子如果缺少 terminal 证据，验证器只在父子计数一致且确实取消时接受。
 
-### 13.1 同级多子 Agent 与子轨迹 replay 的证据契约（v0.15.0 设计；13.2 已实现，13.3/13.4 尚未实现）
+### 13.1 同级多子 Agent 与子轨迹 replay 的证据契约（v0.15.0；13.2、13.3 已实现，13.4 尚未实现）
 
-> 本节是 Task 13.1 的设计产出。13.2 的闭合路径已于 2026-12-06 在 journal 落地；13.3 的并发治理与 13.4 的 replay 行为尚未实现。
+> 本节是 Task 13.1 的设计产出。13.2 的闭合路径与 13.3 的有界并发已于 2026-12-06 落地；13.4 的子轨迹 replay 行为尚未实现。
 
 批边界：只有同一 assistant 消息内全部 tool call 都是 `delegate_task`、数量 ≥ 2 且并发上限 ≥ 2 时进入并发批；其余（单调用、混合 delegate/native、并发上限 1）保持现有顺序路径。depth 恒为 1，隔离面与工具收窄不变。
 
@@ -1167,7 +1167,9 @@ Workspace scope 是 canonical workspace path 的 SHA-256 前 16 位十六进制�
 
 闭合：parent attempt 以 `Cancelled`/`Error`/`BudgetExceeded` 结束时，journal 在 parent `SessionEnded` 之前按 start 序为每个 open child 合成 parent 侧 `ChildSessionEnded`（已记录 terminal 的真实原因，否则 `Cancelled`；计数取已接受 child 事件并镜像 tool-call-limit 的 +1）。合成事件只写 trace、不广播；其后迟到的同一 bracket 事件被丢弃。`Completed`/`AcceptanceFailed` 下 open child 仍是完整性错误；`finish_turn` 的检查保留为最后防线。
 
-并发与预算：`DelegationLimits.max_concurrent_children`（默认 1）需要 G1 批准，因为该结构体由冻结的 `jessica-engine` 再导出。父 token 预算仍由共享 `TokenCountingProvider` 原子计费；并发只扩大 trip 时在途轮次的过冲上界，不做硬预扣。单 child 超时/失败不取消 sibling；父取消丢弃整批 future，由上述闭合路径收尾。parent `max_tool_calls` 按每个 `delegate_task` 计 1，整批额度不足时回退顺序路径。批事件顺序要求恢复器允许同一轮多个 open tool call，并要求 replay 从记录中推导每轮的顺序/批模式。
+并发与预算：`DelegationLimits.max_concurrent_children`（默认 1）经 G1 批准新增，CLI `[delegation].max_concurrent_children` 同步；`validate()` 要求 ≥ 1。父 token 预算仍由共享 `TokenCountingProvider` 原子计费；并发只扩大 trip 时在途轮次的过冲上界，不做硬预扣。单 child 超时/失败不取消 sibling；父取消丢弃整批 future，由上述闭合路径收尾。parent `max_tool_calls` 按每个 `delegate_task` 计 1，整批额度不足时回退顺序路径。
+
+13.3 实现：`AgentLoop` 新增可选 `BatchPolicy`（`with_batch_policy`），引擎在委派启用时挂 `DelegationBatchPolicy`。批内先整批记录 `ToolCallStarted`，再由协调器 FIFO 派发：上一个 child 的 `ChildSessionStarted` 被 sink 接受后才创建下一个 future，因此在途数 ≤ 上限且 start 顺序恒等于调用顺序。`AgentChildExecutor` 通过 task-local `BatchScope` 参与：start 后上报 ticket，end 只暂存；整批 settle 后按 ticket 顺序经原 sink/广播 flush `ChildSessionEnded`，之后才发 `ToolCallFinished`。批内 sink 拒绝 end 时用与顺序路径相同的 error result 替换。父取消用 `tokio::select!` 丢弃整批 future，由 journal 闭合。`jessica-runtime` 恢复器放宽为允许同一轮多个已 start 未 finish 的调用，仍保留重复 id 与终态/下一轮前的完整性检查；engine replay 依据“调用先于前一结果出现”的相邻关系推断每轮顺序/批模式，并用 `ReplayBatchPolicy` 驱动同一个批分支，使新旧 trace 都逐事件复现。
 
 replay：child 车道按 `(parent attempt, call_id)`、以 `SessionStarted.messages` + 车道事件构造 `StoredSession`，复用 `replay_session` 逐事件比较。只有 `Completed`、`Error`、带 `MaxRounds` 事件的 `BudgetExceeded` 可回放；`Cancelled`、缺失终态、其他预算终止与 `AcceptanceFailed` 标记 `unsupported`，不得伪装 `ok`。缺失终态但前缀停在完整轮次边界时，可用仅存在于内存的合成终态做前缀比对，状态仍为 `unsupported`。整体状态：任一 mismatch → `mismatch`；parent unsupported → `unsupported`；否则任一 child unsupported → `partial`；全部 ok → `ok`。`partial` 与 `unsupported` 一样非 0 退出。仅含 v2 生命周期、没有 `ChildAgent` 证据的 turn 行为不变。
 
