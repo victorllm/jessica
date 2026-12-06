@@ -48,6 +48,14 @@ pub enum ApiConfigError {
         /// Value that could not be parsed.
         value: String,
     },
+    /// An integer setting is not a positive integer.
+    #[error("`{name}` must be a positive integer, got `{value}`")]
+    InvalidInteger {
+        /// Name of the invalid setting.
+        name: &'static str,
+        /// Value that could not be parsed.
+        value: String,
+    },
 }
 
 /// Parses a strict boolean environment value.
@@ -63,6 +71,27 @@ pub(crate) fn parse_boolean(name: &'static str, value: &str) -> Result<bool, Api
             value: value.to_owned(),
         }),
     }
+}
+
+/// Parses a strict positive integer environment value.
+///
+/// The value is trimmed before parsing. Zero and non-numeric values are
+/// rejected instead of silently falling back to a default.
+pub(crate) fn parse_positive_u32(name: &'static str, value: &str) -> Result<u32, ApiConfigError> {
+    let trimmed = value.trim();
+    let parsed = trimmed
+        .parse::<u32>()
+        .map_err(|_| ApiConfigError::InvalidInteger {
+            name,
+            value: value.to_owned(),
+        })?;
+    if parsed == 0 {
+        return Err(ApiConfigError::InvalidInteger {
+            name,
+            value: value.to_owned(),
+        });
+    }
+    Ok(parsed)
 }
 
 /// Configuration for an OpenAI-compatible provider.
@@ -212,5 +241,23 @@ mod tests {
                 value: "yes".to_owned(),
             }
         );
+    }
+
+    #[test]
+    fn positive_integers_accept_only_positive_decimal_values() {
+        assert_eq!(
+            parse_positive_u32("LIMIT", " 16384 ").expect("valid"),
+            16_384
+        );
+        for value in ["0", "-1", "1.5", "64k", ""] {
+            assert_eq!(
+                parse_positive_u32("LIMIT", value).unwrap_err(),
+                ApiConfigError::InvalidInteger {
+                    name: "LIMIT",
+                    value: value.to_owned(),
+                },
+                "value {value:?} must be rejected"
+            );
+        }
     }
 }

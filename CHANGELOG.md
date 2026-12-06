@@ -3,6 +3,23 @@
 Notable changes to Jessica. Older release notes are published on GitHub
 Releases.
 
+## Unreleased
+
+### Added
+
+- `ANTHROPIC_MAX_TOKENS` optionally sets the Anthropic output-token limit.
+  The default remains 8192; raise it only when the endpoint supports a larger
+  output limit.
+
+### Fixed
+
+- Anthropic responses that stop at `max_tokens` are reported as a
+  non-retryable truncation failure instead of an `InvalidResponse` caused by
+  the incomplete tool-call JSON. The partial tool call is suppressed, no
+  `Done` is emitted, and the error names the configured limit. Streams that
+  end without a `max_tokens` stop reason still report malformed tool JSON as
+  `InvalidResponse`.
+
 ## v0.13.0 — 2026-11-29
 
 Theme: context-window governance and verifiable long tasks.

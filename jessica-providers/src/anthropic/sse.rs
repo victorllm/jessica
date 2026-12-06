@@ -169,6 +169,9 @@ pub(crate) enum AnthropicSseEvent {
     },
     /// Final message metadata and usage.
     MessageDelta {
+        /// Stop reason carried by the standard Anthropic `message_delta`.
+        #[serde(default)]
+        delta: MessageDeltaBody,
         /// Updated usage counters.
         #[serde(default)]
         usage: Option<AnthropicUsage>,
@@ -206,6 +209,15 @@ pub(crate) struct MessageStart {
     /// Initial token usage.
     #[serde(default)]
     pub(crate) usage: AnthropicUsage,
+}
+
+/// Final stop metadata carried by `message_delta.delta`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
+pub(crate) struct MessageDeltaBody {
+    /// Why the model stopped generating, such as `end_turn`, `tool_use`, or
+    /// `max_tokens`.
+    #[serde(default)]
+    pub(crate) stop_reason: Option<String>,
 }
 
 /// Start of a content block.

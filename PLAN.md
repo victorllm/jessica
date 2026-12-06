@@ -3154,6 +3154,52 @@ Phase 12 Deferred（不在本 Phase 提前实现）：
 
 ---
 
+Task H1（2026-12-06 规划并完成）：Anthropic 输出截断治理（hotfix 候选）
+
+背景：本地 ACP 会话 `acp-2471300-1796493438934400704-0-2662632-1796529770159434653-t1` 的 turn `turn-2662632-1796530172279299180-1` 在第 11 轮生成一个超大工具调用参数时，累积到 28,506 字节仍停在 JSON 字符串中间；Anthropic provider 在 `content_block_stop` 直接解析半截 JSON，报 `InvalidResponse`，turn 终止，Paseo 只看到 ACP 的 `-32603 prompt failed`。根因有三层：`max_tokens` 固定 8192、忽略 `message_delta.stop_reason`、截断被归为普通坏 JSON 且不可重试。
+
+范围：
+
+1. 新增 `ANTHROPIC_MAX_TOKENS` 环境变量：正整数，默认 8192；`AnthropicConfig` 保存该值并在请求体 `max_tokens` 中使用；非法值启动期返回 `ApiConfigError::InvalidInteger`。保留 `AnthropicConfig::new` 的默认值和签名，新增可链式 `with_max_tokens` 与 `max_tokens()` getter。
+2. 解析 `message_delta.delta.stop_reason`；把工具调用参数的 JSON 校验与 `ToolCallRequested` 发射延迟到 `message_stop`。若 `stop_reason == "max_tokens"`，不发射任何工具调用或 `Done`，改为 `ProviderFailure::truncated(...)`（新增 `ProviderFailureKind::Truncated`，不可重试），消息包含实际配置上限与 `ANTHROPIC_MAX_TOKENS` 提示。
+3. 正常路径保持：`end_turn`/`tool_use` 与缺少 `message_delta` 的既有 fixture 仍按原顺序产出 `ToolCallRequested` + `Done`；非截断的坏 JSON 仍是 `InvalidResponse`。
+4. 文档：README、Arch.md、CHANGELOG 的 provider 环境变量与输出限制说明；`jessica-providers` 公共 API 的 doc comment。
+5. 行为测试：请求体使用配置上限；截断的工具 JSON 归类为 `Truncated` 且不发射工具调用；完整工具调用 + `max_tokens` 仍被截断；`end_turn` + 坏 JSON 仍为 `InvalidResponse`；仅文本的 `max_tokens` 也被识别；可靠性层不重试 `Truncated`。
+
+不做：
+
+- 不修改 `jessica-core` 或 `jessica-engine` 的公共 API；不新增 core 错误变体。
+- 不实现 Agent 自动续写/自动拆分，也不改 runtime 的失败语义；这需要另开 Task 并重新讨论预算、重试上限与 trace 证据。
+- 不改变默认 8192（避免对不支持更大输出的 Anthropic 兼容端点造成 400）；需要更大输出的部署显式设置 `ANTHROPIC_MAX_TOKENS`。
+- 不新增第三方 crate；不发布、不 bump 版本。`jessica-providers` 新增的公共枚举变体属于 additive 但会破坏下游 exhaustive match；若发布，应按 0.x minor 处理，不单独发 v0.13.1。
+
+Deferred（本次发现，另开 Task 决定）：`jessica-cli/src/acp.rs` 的 `run_prompt_worker` 在 `execute_prompt` 返回 `Err` 时直接丢弃错误并回复 `internal_prompt_error()`（`-32603 prompt failed`），所以 provider 的截断说明不会出现在 ACP 响应里。本次修复让原因可被诊断并可通过 `ANTHROPIC_MAX_TOKENS` 规避，但若要让客户端看到分类后的失败原因，需要单独设计不泄露 prompt 内容的错误通知。
+
+验收：
+
+```bash
+cargo fmt --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+cargo tree -p jessica-engine --edges normal
+```
+
+并手动确认 `cargo test -p jessica-providers` 中包含上述截断行为测试。
+
+| Task | 内容 | 状态 |
+| --- | --- | --- |
+| H1 | Anthropic 输出截断治理 | ☑ |
+
+实际耗时：同一天内规划并完成（未单独计时）。偏离计划：
+
+- `message_delta` 的 `delta` 字段加了 `#[serde(default)]`，使不携带该字段的旧端点/fixture 仍可解析。
+- `with_max_tokens(0)` 以 `ApiConfigError::InvalidInteger { name: "max_tokens" }` 拒绝，而不是环境变量名；环境变量路径仍报 `ANTHROPIC_MAX_TOKENS`。
+- 除计划中的单元测试外，另加了一个 provider 级 loopback SSE 测试，验证截断错误携带实际配置的 `16384`。
+- `cargo fmt --all` 同时格式化了此前已修改但未提交的 provider 文件，仅格式变化。
+- 完成初版后曾按用户指示把 `DEFAULT_MAX_TOKENS` 临时上调为 81920，随后按用户指示改回 8192；最终默认值保持 8192，需要更大输出的部署用 `ANTHROPIC_MAX_TOKENS` 覆盖。期间的文档改动已同步还原。
+
+---
+
 Claude Code 执行纪律（写入 CLAUDE.md 末尾）
 
 1. 一次会话只做一个 Task，完成后主动运行该 Task 的所有验收命令，把结果贴出来。

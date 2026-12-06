@@ -1010,9 +1010,12 @@ OPENAI_MODEL
 JESSICA_PROVIDER=anthropic
 ANTHROPIC_API_KEY / ANTHROPIC_BASE_URL / ANTHROPIC_MODEL 等
 ANTHROPIC_PROMPT_CACHE        # 可选，true/1/on 开启显式 prompt caching；默认关闭
+ANTHROPIC_MAX_TOKENS          # 可选，正整数输出 token 上限；默认 8192
 ```
 
-具体变量名由各 provider 的 `from_env` 校验。凭据只来自环境。
+具体变量名由各 provider 的 `from_env` 校验。凭据只来自环境。`ANTHROPIC_MAX_TOKENS` 默认 8192；该值超过端点支持的最大输出时，HTTP 层会拒绝请求，因此应只在确认端点支持后上调。
+
+Anthropic 流中 `message_delta.delta.stop_reason == "max_tokens"` 表示模型在输出上限处被截断。此时 provider 不解析或执行可能不完整的 tool JSON，也不发送 `Done`，而是返回不可重试的 `ProviderFailureKind::Truncated`，错误信息带上生效的 `max_tokens` 与 `ANTHROPIC_MAX_TOKENS` 提示。若 `stop_reason` 不是 `max_tokens` 而 tool JSON 仍无法解析，则仍归类为 `InvalidResponse`。
 
 `jessica-providers` 提供：
 
