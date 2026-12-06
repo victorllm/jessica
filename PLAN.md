@@ -3247,7 +3247,7 @@ cargo test --workspace
 - 验收：`cargo fmt --check` 通过；`cargo clippy --workspace --all-targets -- -D warnings` 通过；`cargo test --workspace` 1266 passed, 0 failed, 2 ignored。
 - 偏离/说明：1) 未改 core/runtime/engine 公共 API，因此截断只能靠 provider 消息标记识别；未把 `ProviderFailureKind` 透传到 CLI，后续若需要结构化分类须单开 Task；2) `OutputTruncated` 的提示文本点名 `ANTHROPIC_MAX_TOKENS`，因为该标记只由 Anthropic provider 产生；3) 新增 `prompt_reply` 与测试 `ObservingSink` 是为可测试性做的小重构，未改变协议语义；4) ACP 的 acceptance 重试固定为 0，`AcceptanceFailed` 只做了映射单测，未构造完整 acceptance 运行。
 
-### Task H2.2：发布 v0.14.0
+### Task H2.2（2026-12-06 完成）：发布 v0.14.0
 
 范围：
 
@@ -3267,7 +3267,14 @@ cargo test --workspace
 
 | Task | 内容 | 状态 |
 | --- | --- | --- |
-| H2.2 | 发布 v0.14.0 | ☐（发布准备完成，等待合并与 tag） |
+| H2.2 | 发布 v0.14.0 | ☑ |
+
+发布记录（2026-12-06）：
+
+- PR [#58](https://github.com/victorllm/jessica/pull/58) 已合并到 main，merge commit `f876397`；CI（fmt/clippy/test）通过。
+- annotated tag `v0.14.0` 已推送；Release workflow run [47622772031](https://github.com/victorllm/jessica/actions/runs/47622772031) 成功，构建、tag/version 校验、打包、发布与资产回读全部通过。
+- GitHub Release：https://github.com/victorllm/jessica/releases/tag/v0.14.0 ，资产 `jessica-linux-x86_64.tar.gz`（11,787,714 bytes，sha256 `b7b21ca6faf5dff6f6a0497fc4af688b7de7bc24cd97c41699ba3d0f5e733d05`）与 `.sha256`；workflow 下载回读并确认 `Verified downloaded release asset: jessica 0.14.0`。
+- release notes 已用 `CHANGELOG.md` 的 v0.14.0 内容覆盖自动生成说明。
 
 v0.14.0 非目标：不实现多子 Agent、不扩展 trace schema、不引入新第三方 crate、不改 ACP stop reason 语义。
 
