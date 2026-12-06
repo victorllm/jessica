@@ -3,13 +3,30 @@
 Notable changes to Jessica. Older release notes are published on GitHub
 Releases.
 
-## Unreleased
+## v0.14.0 — 2026-12-06
+
+Theme: diagnosable failures and a releasable install path.
 
 ### Added
 
 - `ANTHROPIC_MAX_TOKENS` optionally sets the Anthropic output-token limit.
   The default remains 8192; raise it only when the endpoint supports a larger
   output limit.
+- ACP `session/prompt` failures now carry a stable classification in the
+  JSON-RPC error data: `reason` is `provider_output_truncated`,
+  `acceptance_failed`, or `internal`, together with `sessionId` and `turnId`.
+  Truncation errors explain the output limit and name
+  `ANTHROPIC_MAX_TOKENS`; provider messages, prompt content, tool arguments,
+  and credentials are never forwarded.
+- `install.sh --binary <path>` installs an explicitly supplied local binary.
+  It rejects symbolic links and version mismatches, and skips the locked
+  build and release SHA-256 check.
+
+### Changed
+
+- Newly generated `~/.jessica/harness.toml` files enable `[context]`
+  compression with a 128,000-token window. A missing `[context]` section still
+  disables compression, and existing configurations are not rewritten.
 
 ### Fixed
 
@@ -19,6 +36,11 @@ Releases.
   `Done` is emitted, and the error names the configured limit. Streams that
   end without a `max_tokens` stop reason still report malformed tool JSON as
   `InvalidResponse`.
+
+### Compatibility
+
+- The frozen `jessica-core` and `jessica-engine` public APIs are unchanged.
+- No new third-party crates. Trace schema 4 remains current and readable.
 
 ## v0.13.0 — 2026-11-29
 

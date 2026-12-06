@@ -1362,19 +1362,15 @@ async fn run_prompt_worker(
     };
 
     if updates_delivered
-        && terminal != PromptTerminal::Error
+        && matches!(terminal, PromptTerminal::Stop(_))
         && let Some(messages) = commit
     {
         guard.commit(messages);
     }
 
-    let response = if !updates_delivered {
-        responder.respond_with_error(internal_prompt_error())
-    } else {
-        match terminal {
-            PromptTerminal::Stop(reason) => responder.respond(PromptResponse::new(reason)),
-            PromptTerminal::Error => responder.respond_with_error(internal_prompt_error()),
-        }
+    let response = match prompt_reply(terminal, updates_delivered, &session_id, &turn_id) {
+        PromptReply::Stop(reason) => responder.respond(PromptResponse::new(reason)),
+        PromptReply::Failure(error) => responder.respond_with_error(error),
     };
     if response.is_err() {
         // A response that cannot be written means the client is gone even if
@@ -1457,10 +1453,11 @@ async fn execute_prompt(service: &AcpService, request: PromptExecutionRequest) -
         token.cancel();
         return PromptExecution::failure();
     }
-    let terminal = match stop_reason(outcome.reason, observations.budget_kind()) {
-        Some(stop_reason) => PromptTerminal::Stop(stop_reason),
-        None => PromptTerminal::Error,
-    };
+    let terminal = outcome_terminal(
+        outcome.reason,
+        observations.budget_kind(),
+        observations.failure(),
+    );
     let commit = matches!(terminal, PromptTerminal::Stop(_)).then(|| turn_new_messages(&outcome));
     PromptExecution { terminal, commit }
 }
@@ -1500,7 +1497,7 @@ fn budget_notice(terminal: PromptTerminal) -> Option<SessionUpdate> {
                 "The prompt stopped at the configured model request limit. Start a new session or raise the budget to continue.",
             ),
         )),
-        PromptTerminal::Stop(_) | PromptTerminal::Error => None,
+        PromptTerminal::Stop(_) | PromptTerminal::Error(_) => None,
     }
 }
 
@@ -1514,6 +1511,27 @@ fn stop_reason(reason: SessionEndReason, budget: Option<BudgetKind>) -> Option<S
             BudgetStopReason::MaxTurnRequests => StopReason::MaxTurnRequests,
         }),
         SessionEndReason::AcceptanceFailed | SessionEndReason::Error => None,
+    }
+}
+
+/// Maps the outcome reason and observed failure to the protocol terminal.
+///
+/// Acceptance failures are classified from the runtime reason; provider
+/// failures carry the classification observed in the event stream.
+fn outcome_terminal(
+    reason: SessionEndReason,
+    budget: Option<BudgetKind>,
+    failure: PromptFailure,
+) -> PromptTerminal {
+    match reason {
+        SessionEndReason::AcceptanceFailed => {
+            PromptTerminal::Error(PromptFailure::AcceptanceFailed)
+        }
+        SessionEndReason::Error => PromptTerminal::Error(failure),
+        _ => match stop_reason(reason, budget) {
+            Some(stop_reason) => PromptTerminal::Stop(stop_reason),
+            None => PromptTerminal::Error(PromptFailure::Internal),
+        },
     }
 }
 
@@ -1531,8 +1549,74 @@ fn turn_new_messages(outcome: &TurnOutcome) -> Vec<Message> {
 enum PromptTerminal {
     /// Respond with this stop reason.
     Stop(StopReason),
-    /// Respond with an internal JSON-RPC error.
-    Error,
+    /// Respond with a content-free internal error carrying this classification.
+    Error(PromptFailure),
+}
+
+/// Classified cause of a failed prompt that is safe to expose to clients.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PromptFailure {
+    /// The provider stopped at its configured output-token limit.
+    OutputTruncated,
+    /// The turn completed but did not satisfy the acceptance check.
+    AcceptanceFailed,
+    /// Any other failure whose details must not reach the client.
+    Internal,
+}
+
+/// Protocol reply selected for a finished prompt.
+#[derive(Debug)]
+enum PromptReply {
+    /// The prompt reached a protocol stop reason.
+    Stop(StopReason),
+    /// The prompt failed with a content-free error.
+    Failure(Error),
+}
+
+/// Selects the protocol reply for a finished prompt.
+///
+/// A failed update barrier makes every outcome untrustworthy, so it always
+/// maps to [`PromptFailure::Internal`].
+fn prompt_reply(
+    terminal: PromptTerminal,
+    updates_delivered: bool,
+    session_id: &str,
+    turn_id: &SessionId,
+) -> PromptReply {
+    if !updates_delivered {
+        return PromptReply::Failure(prompt_failure_error(
+            PromptFailure::Internal,
+            session_id,
+            turn_id,
+        ));
+    }
+    match terminal {
+        PromptTerminal::Stop(reason) => PromptReply::Stop(reason),
+        PromptTerminal::Error(failure) => {
+            PromptReply::Failure(prompt_failure_error(failure, session_id, turn_id))
+        }
+    }
+}
+
+/// Builds a content-free JSON-RPC error for a failed prompt.
+///
+/// The message and data are fixed strings: provider errors, prompt text, tool
+/// arguments, and credentials never reach the client. `data.reason` lets a
+/// client classify the failure without parsing prose.
+fn prompt_failure_error(failure: PromptFailure, session_id: &str, turn_id: &SessionId) -> Error {
+    let (message, reason) = match failure {
+        PromptFailure::OutputTruncated => (
+            "model output truncated at max_tokens; raise ANTHROPIC_MAX_TOKENS or request a smaller tool call",
+            "provider_output_truncated",
+        ),
+        PromptFailure::AcceptanceFailed => ("prompt failed acceptance checks", "acceptance_failed"),
+        PromptFailure::Internal => ("prompt failed", "internal"),
+    };
+    Error::new(ErrorCode::INTERNAL_ERROR, message).data(json!({
+        "reason": reason,
+        "sessionId": session_id,
+        "turnId": turn_id.to_string(),
+    }))
 }
 
 /// Execution result before the update barrier and history commit.
@@ -1547,36 +1631,60 @@ impl PromptExecution {
     /// A failed execution that changes neither history nor protocol state.
     fn failure() -> Self {
         Self {
-            terminal: PromptTerminal::Error,
+            terminal: PromptTerminal::Error(PromptFailure::Internal),
             commit: None,
         }
     }
 }
 
-/// Budget observations made while mapping the turn's events.
+/// Budget and failure observations made while mapping the turn's events.
 #[derive(Default)]
 struct PromptObservations {
     /// Last budget kind observed, if any.
     budget: Mutex<Option<BudgetKind>>,
+    /// Recognized provider failure observed, if any.
+    failure: Mutex<Option<PromptFailure>>,
 }
 
 impl PromptObservations {
     /// Records an event relevant to the prompt's final stop reason.
     fn observe(&self, event: &AgentEvent) {
-        if let AgentEvent::BudgetExceeded { kind, .. } = event {
-            *self.lock() = Some(*kind);
+        match event {
+            AgentEvent::BudgetExceeded { kind, .. } => *self.budget_lock() = Some(*kind),
+            AgentEvent::Error { message } if is_output_truncation(message) => {
+                *self.failure_lock() = Some(PromptFailure::OutputTruncated);
+            }
+            _ => {}
         }
     }
 
     /// Returns the observed budget kind.
     fn budget_kind(&self) -> Option<BudgetKind> {
-        *self.lock()
+        *self.budget_lock()
     }
 
-    /// Locks the observations, recovering from poisoning.
-    fn lock(&self) -> MutexGuard<'_, Option<BudgetKind>> {
+    /// Returns the recognized failure, or [`PromptFailure::Internal`].
+    fn failure(&self) -> PromptFailure {
+        let failure = *self.failure_lock();
+        failure.unwrap_or(PromptFailure::Internal)
+    }
+
+    /// Locks the budget observation, recovering from poisoning.
+    fn budget_lock(&self) -> MutexGuard<'_, Option<BudgetKind>> {
         self.budget.lock().unwrap_or_else(PoisonError::into_inner)
     }
+
+    /// Locks the failure observation, recovering from poisoning.
+    fn failure_lock(&self) -> MutexGuard<'_, Option<PromptFailure>> {
+        self.failure.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// Matches the stable, content-free prefix built by the Anthropic provider.
+///
+/// Keep in sync with `truncated_failure` in `jessica-providers`.
+fn is_output_truncation(message: &str) -> bool {
+    message.contains("truncated at max_tokens=")
 }
 
 /// Update sink that maps events and enqueues protocol notifications.
@@ -2128,11 +2236,16 @@ mod tests {
         }
     }
 
-    /// No-op update sink for execution-focused tests.
-    struct NullSink;
+    /// Update sink that feeds the prompt's budget and failure observations.
+    struct ObservingSink {
+        /// Shared observations.
+        observations: Arc<PromptObservations>,
+    }
 
-    impl UpdateSink for NullSink {
-        fn publish(&self, _event: &AgentEvent) {}
+    impl UpdateSink for ObservingSink {
+        fn publish(&self, event: &AgentEvent) {
+            self.observations.observe(event);
+        }
     }
 
     /// Builds one successful text response.
@@ -2229,6 +2342,7 @@ mod tests {
         input: &str,
     ) -> PromptTerminal {
         let (history, mut guard) = session.begin_prompt().expect("prompt must start");
+        let observations = Arc::new(PromptObservations::default());
         let execution = execute_prompt(
             service,
             PromptExecutionRequest {
@@ -2237,8 +2351,10 @@ mod tests {
                 user_input: input.to_owned(),
                 turn_id: session.next_turn_id(),
                 token: guard.token().clone(),
-                sink: Arc::new(NullSink),
-                observations: Arc::new(PromptObservations::default()),
+                sink: Arc::new(ObservingSink {
+                    observations: Arc::clone(&observations),
+                }),
+                observations,
                 extra_tools: Vec::new(),
                 permission_gate: None,
             },
@@ -2573,8 +2689,59 @@ mod tests {
 
         let terminal = run_turn_for_test(&service, &session, "will fail").await;
 
-        assert_eq!(terminal, PromptTerminal::Error);
+        assert_eq!(
+            terminal,
+            PromptTerminal::Error(PromptFailure::Internal),
+            "an unrecognized provider error must stay internal"
+        );
         assert_eq!(session.history_len(), 0);
+
+        let reply = prompt_reply(terminal, true, "session-1", &SessionId::new("turn-1"));
+        let PromptReply::Failure(error) = reply else {
+            panic!("a failed turn must reply with an error");
+        };
+        assert_eq!(error.message, "prompt failed");
+        assert_eq!(
+            error.data.as_ref().expect("error data must be present")["reason"],
+            "internal"
+        );
+    }
+
+    #[tokio::test]
+    async fn truncated_provider_errors_are_classified_without_leaking_content() {
+        let root = temp_root("provider-truncated");
+        let prompt_secret = "PROMPT-SECRET-42";
+        let provider = Arc::new(ScriptedProvider::new(vec![vec![LlmEvent::Error {
+            message: format!(
+                "Anthropic response was truncated at max_tokens=8192; increase ANTHROPIC_MAX_TOKENS; echoed {prompt_secret}"
+            ),
+        }]]));
+        let (service, _config) = service_with(provider, &root, HarnessConfig::default());
+        let session = create_session(&service, root).await;
+
+        let terminal = run_turn_for_test(&service, &session, prompt_secret).await;
+
+        assert_eq!(
+            terminal,
+            PromptTerminal::Error(PromptFailure::OutputTruncated),
+            "the H1 truncation marker must select the truncation class"
+        );
+        assert_eq!(session.history_len(), 0);
+
+        let reply = prompt_reply(terminal, true, "session-1", &SessionId::new("turn-1"));
+        let PromptReply::Failure(error) = reply else {
+            panic!("a failed turn must reply with an error");
+        };
+        assert_eq!(error.code, ErrorCode::INTERNAL_ERROR);
+        assert!(error.message.contains("max_tokens"));
+        let data = error.data.as_ref().expect("error data must be present");
+        assert_eq!(data["reason"], "provider_output_truncated");
+        assert_eq!(data["sessionId"], "session-1");
+        assert_eq!(data["turnId"], "turn-1");
+        assert!(
+            !error.to_string().contains(prompt_secret),
+            "the raw provider message must not reach the client: {error}"
+        );
     }
 
     #[tokio::test]
@@ -2665,6 +2832,61 @@ mod tests {
     }
 
     #[test]
+    fn outcome_terminal_keeps_failure_classification() {
+        assert_eq!(
+            outcome_terminal(
+                SessionEndReason::Error,
+                None,
+                PromptFailure::OutputTruncated
+            ),
+            PromptTerminal::Error(PromptFailure::OutputTruncated)
+        );
+        assert_eq!(
+            outcome_terminal(
+                SessionEndReason::AcceptanceFailed,
+                None,
+                PromptFailure::Internal
+            ),
+            PromptTerminal::Error(PromptFailure::AcceptanceFailed),
+            "acceptance failures are classified from the runtime reason"
+        );
+        assert_eq!(
+            outcome_terminal(SessionEndReason::Completed, None, PromptFailure::Internal),
+            PromptTerminal::Stop(StopReason::EndTurn)
+        );
+        assert_eq!(
+            outcome_terminal(SessionEndReason::Error, None, PromptFailure::Internal),
+            PromptTerminal::Error(PromptFailure::Internal)
+        );
+    }
+
+    #[test]
+    fn prompt_failure_errors_are_content_free_and_classified() {
+        let turn_id = SessionId::new("turn-7");
+        for (failure, reason, message_fragment) in [
+            (
+                PromptFailure::OutputTruncated,
+                "provider_output_truncated",
+                "max_tokens",
+            ),
+            (
+                PromptFailure::AcceptanceFailed,
+                "acceptance_failed",
+                "acceptance",
+            ),
+            (PromptFailure::Internal, "internal", "prompt failed"),
+        ] {
+            let error = prompt_failure_error(failure, "session-7", &turn_id);
+            assert_eq!(error.code, ErrorCode::INTERNAL_ERROR);
+            assert!(error.message.contains(message_fragment));
+            let data = error.data.as_ref().expect("error data must be present");
+            assert_eq!(data["reason"], reason);
+            assert_eq!(data["sessionId"], "session-7");
+            assert_eq!(data["turnId"], "turn-7");
+        }
+    }
+
+    #[test]
     fn turn_messages_start_with_the_new_user_message() {
         let outcome = TurnOutcome {
             reason: SessionEndReason::Completed,
@@ -2752,7 +2974,7 @@ mod tests {
                 "non-budget stops must not produce notices"
             );
         }
-        assert!(budget_notice(PromptTerminal::Error).is_none());
+        assert!(budget_notice(PromptTerminal::Error(PromptFailure::Internal)).is_none());
     }
 
     #[test]

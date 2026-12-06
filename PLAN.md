@@ -3145,8 +3145,8 @@ Phase 12 完成标准：
 
 Phase 12 Deferred（不在本 Phase 提前实现）：
 
-- 单 Agent 内部并行工具执行、多 Agent 治理与子轨迹 replay（v0.14.0）。
-- trace retention/GC、隐私删除、fsync/掉电持久性、签名/TSA（v0.15.0）。
+- 单 Agent 内部并行工具执行、多 Agent 治理与子轨迹 replay（v0.15.0 / Phase 13；v0.14.0 只做收口）。
+- trace retention/GC、隐私删除、fsync/掉电持久性、签名/TSA（v0.16.0）。
 - 精确 tokenizer 计数、跨 provider 摘要模型路由、摘要质量评估/自动调参。
 - 压缩摘要的加密/分层保留策略；trace 中写入配置快照（需 core schema 审批）。
 - 子 Agent 独立上下文压缩（子任务当前有独立预算与结果上限，后续单开 Task）。
@@ -3197,6 +3197,146 @@ cargo tree -p jessica-engine --edges normal
 - 除计划中的单元测试外，另加了一个 provider 级 loopback SSE 测试，验证截断错误携带实际配置的 `16384`。
 - `cargo fmt --all` 同时格式化了此前已修改但未提交的 provider 文件，仅格式变化。
 - 完成初版后曾按用户指示把 `DEFAULT_MAX_TOKENS` 临时上调为 81920，随后按用户指示改回 8192；最终默认值保持 8192，需要更大输出的部署用 `ANTHROPIC_MAX_TOKENS` 覆盖。期间的文档改动已同步还原。
+
+---
+
+## v0.14.0 收口（2026-12-06 规划）
+
+主题：让 H1 的截断原因在 ACP 客户端可见，并把已在 main 上的修复与安装改进收成一个可发布版本。本版本不引入新的运行时能力，只做诊断、文档与发布。
+
+背景：H1 修复了 Anthropic `max_tokens` 截断，但 `jessica-cli/src/acp.rs` 的失败路径仍统一返回 `-32603 prompt failed`，客户端无法区分“输出被截断”“acceptance 失败”和真正的内部错误。安装侧 `install.sh --binary <path>` 与安装模板默认启用 `[context]` 已合入 main；运行时空缺 `[context]` 仍为关闭，README/Arch 需要把这两件事分别说清。
+
+### Task H2.1（2026-12-06 规划并完成）：ACP prompt 失败分类诊断
+
+范围：
+
+1. 在 `jessica-cli/src/acp.rs` 内新增私有 `PromptFailure`：`OutputTruncated`、`AcceptanceFailed`、`Internal`；`PromptTerminal::Error` 改为携带该分类。
+2. `PromptObservations` 在 `AgentEvent::Error { message }` 中识别 H1 的稳定截断标记 `truncated at max_tokens=`，记录 `OutputTruncated`；`SessionEndReason::AcceptanceFailed` 映射 `AcceptanceFailed`；runtime 装配失败、`TurnScope` 失败、broadcast lag 与普通 provider 错误映射 `Internal`。
+3. 新增 `prompt_failure_error(failure, session_id, turn_id)`：错误码仍为 `-32603`，`message` 只用固定安全文本：
+   - `OutputTruncated`：说明输出达到 `max_tokens`，建议提高 `ANTHROPIC_MAX_TOKENS` 或拆分工具调用；
+   - `AcceptanceFailed`：`prompt failed acceptance checks`；
+   - `Internal`：保持 `prompt failed`。
+   `data` 固定为 `{"reason": "...", "sessionId": "...", "turnId": "..."}`，`reason` 分别为 `provider_output_truncated`、`acceptance_failed`、`internal`。
+4. `run_prompt_worker` 的响应选择收敛到可测试的 `prompt_reply`；update barrier 失败仍返回 `Internal`；取消优先、commit 条件、错误码与既有 stop reason 语义不变。
+5. 行为测试：真实 scripted provider 产生 H1 截断消息时，turn 被分类为 `OutputTruncated`；错误 message/data 携带分类与 turn 身份，但即使 provider 原始消息回显 prompt 内容也不得出现在响应中；普通 provider 错误仍为 `Internal` 且 message 为 `prompt failed`；`AcceptanceFailed` 映射有覆盖。
+
+不做：
+
+- 不修改 `jessica-core`、`jessica-runtime`、`jessica-engine` 的任何公共 API，不给 core 增加错误码或结构化失败字段。
+- 不转发 provider 原始错误、prompt、工具参数或凭据；不新增 notice，不改变 `-32603` 与 `StopReason` 映射。
+- 不发布、不 bump 版本；发布在 H2.2。
+
+验收：
+
+```bash
+cargo fmt --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+```
+
+| Task | 内容 | 状态 |
+| --- | --- | --- |
+| H2.1 | ACP prompt 失败分类诊断 | ☑ |
+
+完成记录（2026-12-06）：
+
+- `PromptTerminal::Error` 改为携带 `PromptFailure`（`OutputTruncated` / `AcceptanceFailed` / `Internal`）；`PromptObservations` 在 `AgentEvent::Error` 中匹配 H1 的稳定标记 `truncated at max_tokens=`，`SessionEndReason::AcceptanceFailed` 单独分类，其余统一 `Internal`。
+- `prompt_failure_error` 仍返回 `-32603`，message 为固定安全文本，data 为 `{reason, sessionId, turnId}`；`reason` 为 `provider_output_truncated` / `acceptance_failed` / `internal`。原始 provider 消息、prompt、工具参数与凭据均不进入响应。
+- `run_prompt_worker` 的响应选择抽成 `prompt_reply`；update barrier 失败仍为 `Internal`，取消优先与 commit 条件不变。测试用 `ObservingSink` 替换无操作 sink，使 scripted provider 产生的真实事件进入分类。
+- 行为测试：截断 provider 错误被分类为 `OutputTruncated` 且即使原始消息回显 prompt 也不泄露；普通 provider 错误仍为 `Internal` + `prompt failed`；`outcome_terminal` 覆盖 acceptance/error/completed；三类错误 payload 的 message/data 有表驱动断言。
+- 验收：`cargo fmt --check` 通过；`cargo clippy --workspace --all-targets -- -D warnings` 通过；`cargo test --workspace` 1266 passed, 0 failed, 2 ignored。
+- 偏离/说明：1) 未改 core/runtime/engine 公共 API，因此截断只能靠 provider 消息标记识别；未把 `ProviderFailureKind` 透传到 CLI，后续若需要结构化分类须单开 Task；2) `OutputTruncated` 的提示文本点名 `ANTHROPIC_MAX_TOKENS`，因为该标记只由 Anthropic provider 产生；3) 新增 `prompt_reply` 与测试 `ObservingSink` 是为可测试性做的小重构，未改变协议语义；4) ACP 的 acceptance 重试固定为 0，`AcceptanceFailed` 只做了映射单测，未构造完整 acceptance 运行。
+
+### Task H2.2：发布 v0.14.0
+
+范围：
+
+- workspace 版本升至 `0.14.0`（9 个成员与 `Cargo.lock`），`jessica --version` 与 tag 一致。
+- `CHANGELOG.md` 记录：`ANTHROPIC_MAX_TOKENS` 与截断治理（H1）、ACP 失败分类（H2.1）、`install.sh --binary <path>`、安装模板默认启用 `[context]`。
+- 对齐 README/Arch：运行时空缺 `[context]` 仍为关闭；`install.sh` 生成的 `harness.toml` 默认启用并给出 128k 上限；文档不得把两者混为一谈。更新版本快照日期。
+- 全量验收后由用户明确授权再打 annotated tag、跑 `.github/workflows/release.yml`、回读资产与 `--version`。
+
+完成标准：fmt/clippy/test 全绿；Release workflow 成功；资产报告 `jessica 0.14.0`；release notes 使用 CHANGELOG 内容。
+
+发布准备（2026-12-06，用户已授权发布）：
+
+- workspace 版本 `0.13.0` → `0.14.0`（根 `Cargo.toml` 与 `Cargo.lock` 的 9 个成员）；`cargo build --release --locked -p jessica-cli` 成功，`target/release/jessica --version` 输出 `jessica 0.14.0`。
+- `CHANGELOG.md` 新增 v0.14.0：`ANTHROPIC_MAX_TOKENS`、截断治理、ACP 失败分类、`install.sh --binary`、安装模板默认启用 `[context]`、兼容性说明。
+- README 增加 ACP prompt 失败分类说明，并澄清 `[context]` 运行时空缺为关闭、安装模板默认启用；Arch 更新为 2026-12-06 / `0.14.0`，同步 ACP 错误分类与 `[context]` 默认值说明。
+- 验收：`cargo fmt --check` 通过；`cargo clippy --workspace --all-targets -- -D warnings` 通过；`cargo test --workspace` 1266 passed, 0 failed, 2 ignored；release binary 版本一致。
+
+| Task | 内容 | 状态 |
+| --- | --- | --- |
+| H2.2 | 发布 v0.14.0 | ☐（发布准备完成，等待合并与 tag） |
+
+v0.14.0 非目标：不实现多子 Agent、不扩展 trace schema、不引入新第三方 crate、不改 ACP stop reason 语义。
+
+---
+
+## Phase 13（v0.15.0）：同级多子 Agent 治理与子轨迹 replay（2026-12-06 规划）
+
+主题：在保持 depth=1、子 Agent 隔离与现有预算语义不变的前提下，让一个 turn 能治理多个同级子 Agent，并让子轨迹进入可验证 replay。Phase 12 Deferred 原先把“多 Agent 治理与子轨迹 replay”列为 v0.14.0，现调整为 v0.15.0；v0.14.0 只做收口。
+
+前置审批门 G1（阻塞 13.3 及任何依赖它的实现）：`DelegationLimits` 由 `jessica-engine` 通过 `pub use jessica_runtime::{ChildToolFactory, DelegationLimits};` 再导出，属于自 Task E5 起冻结的 engine 公共 API。为其新增并发上限字段（以及可能的 `DelegationConfig`/`to_limits` 变化）必须先获得用户明确批准并单开 Task；未批准前只能做 13.1 的文档与设计，不得改结构体。若设计需要新的 engine 公共方法或 trace schema 变更，同样先审批。
+
+### Task 13.1：设计与证据契约（仅文档，先于代码）
+
+范围：
+
+- 定义“同级多子 Agent”：一个 parent turn 内的多个 `delegate_task` 调用；depth 仍为 1，子 Agent 仍无 harness/memory/skills/sensors/acceptance，工具仍收窄到 native 子集并移除 `delegate_task`/WASM/MCP。
+- 定义确定性：父 turn 的 tool call 顺序、child session id、`ChildSessionStarted`/`ChildSessionEnded` 的记录顺序、并发完成顺序与重放顺序必须可复现；不得依赖 wall-clock 或调度顺序。
+- 定义预算与失败聚合：每个 child 的 `max_rounds`/`timeout`/`max_child_tool_calls`、父 token/工具预算的共享方式、单 child 失败如何进入父 tool result、父取消如何传播到所有 child。
+- 定义 replay 证据契约：child `SessionStarted.messages` 与 child 事件必须足以重建子会话；哪些 child 终止（timeout、cancel、tool-call limit、截断）只能标记 `unsupported`，不得伪装成 `ok`；truncated 的子轨迹若证据完整，仍应逐事件比对。
+- 输出设计记录到 PLAN/Arch，并明确是否需要 G1 审批、trace schema 是否保持 v4。
+
+### Task 13.2：父取消/超时下的子生命周期闭合（不依赖 G1）
+
+范围：
+
+- 父 turn 在工具执行中被取消或失败时，`AgentChildExecutor` 的在途 child 可能来不及发出自己的终止事件；定义唯一的闭合路径，确保每个已 `ChildSessionStarted` 的 child 恰好有一个 `ChildSessionEnded`，原因为 `Cancelled` 或已记录的真实原因。
+- 闭合必须发生在 journal `finish_turn` 判定“open child”之前，且按事件顺序写入 trace；不得把未完成的 child 伪造成 `Completed`，不得让 `finish_turn` 因父取消而拒绝收尾。
+- 行为测试：父在 child 模型轮中取消；父在 child 工具执行中取消；父因 provider 错误失败；三种情况都满足 trace verify 的 bracket/count 约束，且 child replay 结果为 `unsupported` 而非 `ok`。
+
+### Task 13.3：同级多子 Agent 并发治理（G1 批准后执行）
+
+范围：
+
+- 在 `DelegationLimits` 增加有界并发配置（名称、默认值与是否暴露到 `[delegation]` 由 13.1 与 G1 决定）；`jessica-cli` 的 `DelegationConfig`/`to_limits` 同步。
+- 同一 assistant 消息中的多个 `delegate_task` 调用按 tool call 顺序启动、在并发上限内执行；父 transcript 中的 tool results 仍按 tool call 顺序落位，trace 中的 child 记录带确定性顺序。
+- 共享父 token 预算与工具预算；任一 child 超时/失败/取消不终止同级其他 child，除非父取消；父取消传播到所有在途 child 并通过 13.2 的闭合路径收尾。
+- 行为测试：两个 child 并发（用可控 barrier 证明重叠执行）；并发上限为 1 时退化为顺序且结果一致；一个 child 超时另一个成功；父取消关闭全部 child；预算在并发下不超额。
+
+### Task 13.4：子轨迹 replay 与 verify
+
+范围：
+
+- `jessica-cli/src/trace_replay.rs` 不再忽略 `TracePayload::ChildAgent`：按 `call_id`/child `session_id` 分组，构造 child `StoredSession`（`SessionStarted.messages` + child 事件），复用 `jessica_engine::replay::replay_session` 逐事件比对。
+- `ReplayStatus` 增加 `Partial`：父 turn 复现成功但至少一个 child 为 `unsupported` 时，turn 状态为 `partial`；任一 child `mismatch` 则整个 turn 失败；child 全部 `ok` 才是 `ok`。
+- `trace verify --replay` 的文本/JSON 输出与退出码覆盖 `partial`；现有 `child_evidence_is_ignored_and_never_replayed` 测试改为断言真实 child replay。
+- 测试：成功的单 child/多 child 轨迹 `ok`；被篡改的 child 事件 `mismatch`；timeout/父取消的 child `unsupported` 且父 turn `partial`；trace v1/v2 无 child 证据时行为不变。
+
+### Task 13.5：验收与发布 v0.15.0
+
+范围：
+
+- 全量 fmt/clippy/test、engine 依赖边界与 `governed_turn` 示例、engine docs。
+- 更新 README/Arch/CHANGELOG；版本升至 `0.15.0`；由用户授权后发布并回读资产。
+- 兼容性：trace v1–v4 可读；无 child 的 turn 行为不变。
+
+Phase 13 非目标：
+
+- 不实现递归/多层子 Agent（depth > 1）、子 Agent 之间的通信或共享记忆。
+- 不为每个 child 单独选择 provider/model，不做分布式执行。
+- 不引入新第三方 crate；不改变 `jessica-core` 错误模型；不在未获 G1 批准时改 `DelegationLimits`。
+- 不在本 Phase 实现 trace retention/GC、签名或隐私删除。
+
+| Task | 内容 | 状态 |
+| --- | --- | --- |
+| 13.1 | 设计与证据契约 | ☐ |
+| 13.2 | 父取消/超时下的子生命周期闭合 | ☐ |
+| 13.3 | 同级多子 Agent 并发治理（G1） | ☐（阻塞于 G1） |
+| 13.4 | 子轨迹 replay 与 verify | ☐ |
+| 13.5 | 验收与发布 v0.15.0 | ☐（等待授权） |
 
 ---
 
