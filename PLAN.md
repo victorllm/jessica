@@ -3369,6 +3369,13 @@ Task 13.1 设计记录（2026-12-06，仅文档；未改任何代码或冻结 AP
 
 发布准备（2026-12-06，用户指令“执行13.5”按 Task 范围授权发布）：workspace 版本 `0.14.0` → `0.15.0`（根 `Cargo.toml` 与 `Cargo.lock` 的 9 个成员）；`cargo build --release --locked -p jessica-cli` 成功，`target/release/jessica --version` 输出 `jessica 0.15.0`。`CHANGELOG.md` 新增 v0.15.0：`max_concurrent_children` 有界并发批、父取消/失败时的 child bracket 闭合、child 车道 replay 与 `partial`，以及兼容性说明。README 补充并发批语义与 `trace verify --replay` 的 child/`partial` 行为；Arch 状态快照与版本单一来源更新为 `0.15.0`。兼容性由全量测试覆盖：trace v1–v4 可读、无 child 证据的 turn 行为不变。验收：`cargo fmt --check` 通过；`cargo clippy --workspace --all-targets -- -D warnings` 通过；`cargo test --workspace --locked` 1289 passed, 0 failed, 2 ignored；`cargo tree -p jessica-engine --edges normal` 仅 core/harness/memory/runtime；`cargo run -p jessica-engine --example governed_turn` 12 durable events；`RUSTDOCFLAGS="-D warnings" cargo doc -p jessica-engine --no-deps` 通过。
 
+发布记录（2026-12-06）：
+
+- PR [#60](https://github.com/victorllm/jessica/pull/60) 已合并到 main，merge commit `a5babbc`；CI（fmt/clippy/test）通过（4m46s）。
+- annotated tag `v0.15.0` 已推送；Release workflow run [47666216609](https://github.com/victorllm/jessica/actions/runs/47666216609) 成功，构建、tag/version 校验、打包、发布与资产回读全部通过。
+- GitHub Release：https://github.com/victorllm/jessica/releases/tag/v0.15.0 ，资产 `jessica-linux-x86_64.tar.gz`（11,910,471 bytes，sha256 `500b248e98e6f60113abe4607352e80d952ff1af0751af3b522b950f24605d78`）与 `.sha256`；workflow 下载回读并确认 `Verified downloaded release asset: jessica 0.15.0`。
+- release notes 已用 `CHANGELOG.md` 的 v0.15.0 内容覆盖自动生成说明。
+
 Phase 13 非目标：
 
 - 不实现递归/多层子 Agent（depth > 1）、子 Agent 之间的通信或共享记忆。
@@ -3382,7 +3389,7 @@ Phase 13 非目标：
 | 13.2 | 父取消/超时下的子生命周期闭合 | ☑（2026-12-06） |
 | 13.3 | 同级多子 Agent 并发治理（G1） | ☑（2026-12-06，G1 已批准） |
 | 13.4 | 子轨迹 replay 与 verify | ☑（2026-12-06） |
-| 13.5 | 验收与发布 v0.15.0 | ☐（等待授权） |
+| 13.5 | 验收与发布 v0.15.0 | ☑（2026-12-06） |
 
 ---
 
