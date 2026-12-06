@@ -203,7 +203,7 @@ async fn run_verify(
         report = TraceVerifyReport::new(report.turns);
     }
 
-    let mut unsupported = None;
+    let mut failure = None;
     if replay {
         let Some(turn) = report.turns.first_mut() else {
             return Err(CliError::TraceVerificationFailed {
@@ -211,7 +211,7 @@ async fn run_verify(
             });
         };
         let outcome = replay_outcome(turn, replay_entries).await;
-        unsupported = apply_replay_outcome(turn, outcome);
+        failure = apply_replay_outcome(turn, outcome);
         report = TraceVerifyReport::new(report.turns);
     }
 
@@ -226,8 +226,14 @@ async fn run_verify(
         return Err(CliError::TraceVerificationFailed { summary });
     }
 
-    if let Some((turn_id, reason)) = unsupported {
-        return Err(CliError::TraceReplayUnsupported { turn_id, reason });
+    match failure {
+        Some(ReplayFailure::Unsupported { turn_id, reason }) => {
+            return Err(CliError::TraceReplayUnsupported { turn_id, reason });
+        }
+        Some(ReplayFailure::Partial { turn_id, reason }) => {
+            return Err(CliError::TraceReplayPartial { turn_id, reason });
+        }
+        None => {}
     }
 
     Ok(())
@@ -254,6 +260,7 @@ async fn run_all_replay(database: &Path, json: bool) -> Result<(), CliError> {
 
     let mut turns = Vec::with_capacity(turn_ids.len());
     let mut unsupported = Vec::new();
+    let mut partial = Vec::new();
     for turn_id in turn_ids {
         let loaded = load_verified_turn(database.to_path_buf(), turn_id.clone()).await?;
         let (mut turn, entries) = match loaded {
@@ -267,8 +274,14 @@ async fn run_all_replay(database: &Path, json: bool) -> Result<(), CliError> {
             ),
         };
         let outcome = replay_outcome(&turn, Some(entries)).await;
-        if let Some(item) = apply_replay_outcome(&mut turn, outcome) {
-            unsupported.push(item);
+        match apply_replay_outcome(&mut turn, outcome) {
+            Some(ReplayFailure::Unsupported { turn_id, reason }) => {
+                unsupported.push((turn_id, reason));
+            }
+            Some(ReplayFailure::Partial { turn_id, reason }) => {
+                partial.push((turn_id, reason));
+            }
+            None => {}
         }
         turns.push(turn);
     }
@@ -289,6 +302,18 @@ async fn run_all_replay(database: &Path, json: bool) -> Result<(), CliError> {
             .collect::<Vec<_>>()
             .join(", ");
         return Err(CliError::TraceReplayUnsupportedBatch {
+            count,
+            turns: names,
+        });
+    }
+    if !partial.is_empty() {
+        let count = partial.len();
+        let names = partial
+            .iter()
+            .map(|(turn_id, _)| format!("`{turn_id}`"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Err(CliError::TraceReplayPartialBatch {
             count,
             turns: names,
         });
@@ -342,12 +367,30 @@ fn replay_unsupported_reason(status: TraceStatus) -> &'static str {
     }
 }
 
-/// Applies one replay result to a turn and returns an unsupported finding.
+/// Why a valid trace could not be fully replay-verified.
+enum ReplayFailure {
+    /// The whole trace is outside the replayable subset.
+    Unsupported {
+        /// Turn whose parity check could not run.
+        turn_id: String,
+        /// Why the trace is outside the replayable subset.
+        reason: String,
+    },
+    /// The parent attempt replayed, but a delegated child lane is unsupported.
+    Partial {
+        /// Turn with a partially replayed trace.
+        turn_id: String,
+        /// How many child lanes could not be replayed.
+        reason: String,
+    },
+}
+
+/// Applies one replay result to a turn and returns a replay failure.
 fn apply_replay_outcome(
     turn: &mut TurnVerification,
     outcome: ReplayOutcome,
-) -> Option<(String, String)> {
-    let unsupported = match outcome.verification.status {
+) -> Option<ReplayFailure> {
+    let failure = match outcome.verification.status {
         ReplayStatus::Mismatch => {
             for problem in &outcome.problems {
                 turn.problems.push(TraceProblem::new(
@@ -359,18 +402,33 @@ fn apply_replay_outcome(
             turn.status = TraceStatus::Invalid;
             None
         }
-        ReplayStatus::Unsupported => Some((
-            turn.turn_id.clone(),
-            outcome
+        ReplayStatus::Unsupported => Some(ReplayFailure::Unsupported {
+            turn_id: turn.turn_id.clone(),
+            reason: outcome
                 .verification
                 .reason
                 .clone()
                 .unwrap_or_else(|| "replay is not supported for this trace".to_owned()),
-        )),
+        }),
+        ReplayStatus::Partial => {
+            let total = outcome.verification.children.len();
+            let unsupported = outcome
+                .verification
+                .children
+                .iter()
+                .filter(|child| child.status == ReplayStatus::Unsupported)
+                .count();
+            Some(ReplayFailure::Partial {
+                turn_id: turn.turn_id.clone(),
+                reason: format!(
+                    "{unsupported} of {total} delegated child session(s) cannot be replayed"
+                ),
+            })
+        }
         ReplayStatus::Ok => None,
     };
     turn.replay = Some(outcome.verification);
-    unsupported
+    failure
 }
 
 /// Renders one report as JSON or text.
@@ -820,6 +878,20 @@ pub(crate) fn print_verification_text(turns: &[TurnVerification], summary: Trace
                     replay.attempts,
                     replay.events
                 ),
+            }
+            for child in &replay.children {
+                let summary = format!(
+                    "  child attempt={} call={} session={}: {} events={}",
+                    child.attempt,
+                    child.call_id,
+                    child.session_id,
+                    child.status.as_str(),
+                    child.events
+                );
+                match &child.reason {
+                    Some(reason) => println!("{summary} ({reason})"),
+                    None => println!("{summary}"),
+                }
             }
         }
     }

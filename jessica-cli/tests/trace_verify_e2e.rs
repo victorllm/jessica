@@ -273,6 +273,10 @@ fn replay_reproduces_a_closed_fresh_trace_and_reports_it() {
     assert_eq!(turn["replay"]["attempts"], 1);
     assert_eq!(turn["replay"]["events"], 5);
     assert!(turn["replay"]["reason"].is_null());
+    assert!(
+        turn["replay"].get("children").is_none(),
+        "a trace without child lanes must keep the existing report shape"
+    );
 }
 
 #[test]

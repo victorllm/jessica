@@ -23,7 +23,7 @@ use jessica_core::tool::{Tool, ToolRegistry, ToolRegistryError, ToolSchema};
 use jessica_core::types::{
     AgentEvent, Budget, Message, SessionEndReason, SessionId, TokenUsage, ToolCall, ToolResult,
 };
-use jessica_runtime::{AgentLoop, RecordedEvent, SessionCheckpoint};
+use jessica_runtime::{AgentLoop, BatchPolicy, RecordedEvent, SessionCheckpoint};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
@@ -108,6 +108,7 @@ async fn replay_from(
         max_rounds,
         explicit_rounds,
         started_with_messages,
+        batch_rounds,
     } = script;
 
     let total_rounds = match resumed_rounds {
@@ -123,12 +124,19 @@ async fn replay_from(
     let scripted = Arc::new(ScriptedProvider::new(provider_rounds));
     let provider = Arc::new(ReplayContextProvider::new(Arc::clone(&scripted), evidence));
     let (sender, receiver) = broadcast::channel(EVENT_BUFFER);
-    let agent = AgentLoop::new(
+    let mut agent = AgentLoop::new(
         Arc::clone(&provider) as Arc<dyn LlmProvider>,
         registry,
         Budget::new(u64::MAX, Duration::ZERO, total_rounds),
         sender,
     );
+    if batch_rounds.iter().any(|batch| *batch) {
+        let first_round = resumed_rounds.unwrap_or(0).saturating_add(1);
+        agent = agent.with_batch_policy(Arc::new(ReplayBatchPolicy {
+            first_round,
+            rounds: batch_rounds,
+        }));
+    }
 
     let collector = tokio::spawn(collect_events(receiver));
     let reason = match resumed_rounds {
@@ -718,6 +726,11 @@ struct Script {
     explicit_rounds: bool,
     /// Whether the recorded `SessionStarted` carried bootstrap messages.
     started_with_messages: bool,
+    /// Whether each provider round was executed as a sibling batch.
+    ///
+    /// Parallel to `provider_rounds`; a round is a batch when it recorded a
+    /// tool call before the previous call's result.
+    batch_rounds: Vec<bool>,
 }
 
 impl Script {
@@ -737,6 +750,26 @@ impl Script {
     }
 }
 
+/// [`BatchPolicy`] reconstructed from the recorded tool-call interleaving.
+///
+/// Replay must drive the same loop branch the recording used: a round whose
+/// calls started before earlier results arrived reproduces the batch event
+/// shape (all starts, then all finishes), while every other round keeps the
+/// sequential shape.
+struct ReplayBatchPolicy {
+    /// One-based round number of `rounds[0]`.
+    first_round: u32,
+    /// Whether each recorded round was a sibling batch.
+    rounds: Vec<bool>,
+}
+
+impl BatchPolicy for ReplayBatchPolicy {
+    fn batch_limit(&self, round: u32, calls: &[ToolCall]) -> Option<u32> {
+        let index = usize::try_from(round.checked_sub(self.first_round)?).ok()?;
+        (self.rounds.get(index).copied().unwrap_or(false) && calls.len() >= 2).then_some(u32::MAX)
+    }
+}
+
 /// One model turn being reconstructed.
 #[derive(Default)]
 struct ReplayRound {
@@ -748,6 +781,11 @@ struct ReplayRound {
     results: Vec<Option<ToolResult>>,
     /// Whether the turn ended with a provider error.
     failed: bool,
+    /// Whether a call was requested before an earlier call's result arrived.
+    ///
+    /// The runtime only does that for a sibling batch, so this is the marker
+    /// replay uses to reproduce the same execution branch.
+    batch: bool,
     /// Usage reported by the explicit `RoundFinished` event, when present.
     ///
     /// Version-1 streams have no usage and leave this as `None`.
@@ -998,14 +1036,30 @@ impl<'a> ScriptBuilder<'a> {
     }
 
     /// Records a requested tool call.
+    ///
+    /// A call requested while an earlier call of the same model round is still
+    /// waiting for its result marks a sibling batch: the runtime records every
+    /// parent `ToolCallStarted` before dispatching the children. Sequential
+    /// rounds record each result before the next call starts, so they keep the
+    /// rotate-on-complete behaviour.
     fn on_call(&mut self, seq: u64, call: &ToolCall) -> Result<(), ReplayError> {
         if let Some(round) = self.explicit_round {
             if self.explicit_open {
                 // The runtime emits `RoundFinished` before executing tools.
                 return Err(ReplayError::RoundNotFinished { seq, round });
             }
+            if self.current.pending().is_some() {
+                self.current.batch = true;
+            }
         } else {
-            self.prepare_turn(seq)?;
+            if self.current.failed {
+                return Err(ReplayError::EventAfterError { seq });
+            }
+            if self.current.pending().is_some() {
+                self.current.batch = true;
+            } else {
+                self.prepare_turn(seq)?;
+            }
         }
         if self
             .current
@@ -1221,6 +1275,7 @@ impl<'a> ScriptBuilder<'a> {
         let explicit_rounds = self.explicit_round.is_some();
         let started_with_messages = self.started_with_messages;
         let mut provider_rounds = Vec::with_capacity(self.rounds.len());
+        let mut batch_rounds = Vec::with_capacity(self.rounds.len());
         let mut tool_results: BTreeMap<String, VecDeque<ToolResult>> = BTreeMap::new();
 
         for mut round in self.rounds {
@@ -1241,6 +1296,7 @@ impl<'a> ScriptBuilder<'a> {
                     .or_default()
                     .push_back(result.clone());
             }
+            batch_rounds.push(round.batch);
             provider_rounds.push(round.events);
         }
 
@@ -1253,6 +1309,7 @@ impl<'a> ScriptBuilder<'a> {
             max_rounds,
             explicit_rounds,
             started_with_messages,
+            batch_rounds,
         })
     }
 }
@@ -1558,6 +1615,83 @@ mod tests {
             },
         ])
         .await;
+    }
+
+    #[tokio::test]
+    async fn replay_reproduces_batch_and_sequential_sibling_rounds() {
+        let first = ToolCall::new(
+            "call-a",
+            "delegate_task",
+            json!({"task": "alpha", "tools": []}),
+        );
+        let second = ToolCall::new(
+            "call-b",
+            "delegate_task",
+            json!({"task": "beta", "tools": []}),
+        );
+        let opened = || {
+            vec![
+                AgentEvent::SessionStarted {
+                    session_id: session_id(),
+                    messages: vec![Message::user("replay this")],
+                },
+                AgentEvent::RoundStarted { round: 1 },
+                AgentEvent::RoundFinished {
+                    round: 1,
+                    usage: None,
+                },
+            ]
+        };
+        let finished = || {
+            vec![
+                AgentEvent::RoundStarted { round: 2 },
+                AgentEvent::ModelDelta {
+                    text: "done".to_owned(),
+                },
+                AgentEvent::RoundFinished {
+                    round: 2,
+                    usage: None,
+                },
+                AgentEvent::SessionEnded {
+                    session_id: session_id(),
+                    reason: SessionEndReason::Completed,
+                },
+            ]
+        };
+
+        // A sibling batch records every parent start before any result.
+        let mut batch = opened();
+        batch.push(AgentEvent::ToolCallStarted {
+            call: first.clone(),
+        });
+        batch.push(AgentEvent::ToolCallStarted {
+            call: second.clone(),
+        });
+        batch.push(AgentEvent::ToolCallFinished {
+            result: ToolResult::success("call-a", "answer a"),
+        });
+        batch.push(AgentEvent::ToolCallFinished {
+            result: ToolResult::success("call-b", "answer b"),
+        });
+        batch.extend(finished());
+        assert_replays_exactly(batch).await;
+
+        // A sequential round pairs each result with its own call.
+        let mut sequential = opened();
+        sequential.push(AgentEvent::ToolCallStarted {
+            call: first.clone(),
+        });
+        sequential.push(AgentEvent::ToolCallFinished {
+            result: ToolResult::success("call-a", "answer a"),
+        });
+        sequential.push(AgentEvent::ToolCallStarted {
+            call: second.clone(),
+        });
+        sequential.push(AgentEvent::ToolCallFinished {
+            result: ToolResult::success("call-b", "answer b"),
+        });
+        sequential.extend(finished());
+        assert_replays_exactly(sequential).await;
     }
 
     #[tokio::test]

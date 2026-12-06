@@ -465,6 +465,10 @@ impl<'a> RecoveryBuilder<'a> {
     }
 
     /// Records a tool call, opening a round when it is the first event.
+    ///
+    /// Several calls may be started before any result arrives: a sibling batch
+    /// records every parent `ToolCallStarted` before dispatching. Results are
+    /// still required before the round can be flushed as a stable checkpoint.
     fn on_tool_started(&mut self, seq: u64, call: &ToolCall) -> Result<(), RecoveryError> {
         if self.saw_explicit_round {
             if self.explicit_round.is_some() {
@@ -473,12 +477,6 @@ impl<'a> RecoveryBuilder<'a> {
             let Some(index) = self.assistant_index else {
                 return Err(RecoveryError::MissingRoundStart { seq });
             };
-            if let Some(missing) = self.pending.iter().find(|pending| pending.result.is_none()) {
-                return Err(RecoveryError::IncompleteRound {
-                    seq,
-                    tool_call_id: missing.call.id.clone(),
-                });
-            }
             if self
                 .pending
                 .iter()
@@ -499,12 +497,6 @@ impl<'a> RecoveryBuilder<'a> {
 
         if !self.round_open {
             self.begin_round();
-        }
-        if let Some(missing) = self.pending.iter().find(|pending| pending.result.is_none()) {
-            return Err(RecoveryError::IncompleteRound {
-                seq,
-                tool_call_id: missing.call.id.clone(),
-            });
         }
         if self
             .pending

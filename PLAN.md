@@ -3286,7 +3286,7 @@ v0.14.0 非目标：不实现多子 Agent、不扩展 trace schema、不引入�
 
 前置审批门 G1（阻塞 13.3 及任何依赖它的实现）：`DelegationLimits` 由 `jessica-engine` 通过 `pub use jessica_runtime::{ChildToolFactory, DelegationLimits};` 再导出，属于自 Task E5 起冻结的 engine 公共 API。为其新增并发上限字段（以及可能的 `DelegationConfig`/`to_limits` 变化）必须先获得用户明确批准并单开 Task；未批准前只能做 13.1 的文档与设计，不得改结构体。若设计需要新的 engine 公共方法或 trace schema 变更，同样先审批。
 
-### Task 13.1：设计与证据契约（仅文档，先于代码）
+### Task 13.1（2026-12-06 设计完成，仅文档）：设计与证据契约（先于代码）
 
 范围：
 
@@ -3296,6 +3296,19 @@ v0.14.0 非目标：不实现多子 Agent、不扩展 trace schema、不引入�
 - 定义 replay 证据契约：child `SessionStarted.messages` 与 child 事件必须足以重建子会话；哪些 child 终止（timeout、cancel、tool-call limit、截断）只能标记 `unsupported`，不得伪装成 `ok`；truncated 的子轨迹若证据完整，仍应逐事件比对。
 - 输出设计记录到 PLAN/Arch，并明确是否需要 G1 审批、trace schema 是否保持 v4。
 
+Task 13.1 设计记录（2026-12-06，仅文档；未改任何代码或冻结 API）：
+
+- **D1 定义与批边界**：同级多子 Agent 指同一 parent turn 的同一 assistant 消息内出现多个 `delegate_task` 调用；depth 恒为 1，子 Agent 隔离面不变（无 harness/memory/skills/sensors/acceptance，工具收窄到 native 子集并移除 `delegate_task`/WASM/MCP）。只有“该消息的全部 tool call 都是 `delegate_task` 且数量 ≥ 2，且 `max_concurrent_children ≥ 2`”才进入并发批；混合消息、单调用与并发上限 1 一律走现有顺序路径，保持事件顺序与恢复语义不变。批内若 parent `max_tool_calls` 的剩余额度不足以容纳全部调用，也整批回退顺序路径，使超限错误点与现状一致。
+- **D2 确定性契约**：批内 parent `ToolCallStarted` 在派发前按 assistant 消息中的 tool call 顺序记录；child 按调用顺序 FIFO 派发，`ChildSessionStarted` 因而按调用顺序记录；所有已派发 child 结束后，parent 侧 `ChildSessionEnded` 再按调用顺序记录；`ToolCallFinished` 与 transcript tool result 也按调用顺序落位。child 自身事件只保证“车道内发射顺序”确定；跨 child 的 seq 交错与物理完成顺序由调度决定，不属于证据顺序，verify/replay 一律按 `(parent attempt, call_id, child_session_id)` 分组，禁止按 seq 交错推断语义。并发批内 `PermissionDecided` 的先后可能交错，属 trace-only 审计事实，不纳入顺序契约。`child_session_hash` 不变；相同 task/tools 的 sibling 允许同 id，证据身份是 `(call_id, child_session_id)` 对。
+- **D3 13.2 闭合路径（无 G1）**：`TurnJournal` 在记录 parent attempt 的 `SessionEnded` 之前，若 reason 不是 `Completed`/`AcceptanceFailed`，按 child 的 start 序为同 attempt/session 的每个 open bracket 合成 parent 侧 `ChildSessionEnded`：reason 取该 child 已记录的真实 terminal，否则 `Cancelled`；rounds/tool_calls/tool_errors 取 journal 已接受的 child 事件计数（`RoundFinished`、`ToolCallStarted`、error `ToolCallFinished`），并在“已记录 terminal 为 Error 且 child 命中 tool-call limit”时按现有 verify 规则补 1 个 tool call。合成事件先于 parent `SessionEnded` 入同一 writer 队列，只写 trace、不广播。`Completed`/`AcceptanceFailed` 下仍有 open child 仍视为完整性错误，不伪造收尾。合成闭合后迟到到达的同一 bracket 的 child 事件与重复 parent 侧 end 一律丢弃（返回成功、不写 trace），以关闭取消竞态；未合成的普通重复 end 仍报错。`finish_turn` 的 open-child 检查保留为最后防线。运行时正常路径仍由 `AgentChildExecutor` 发出 end，journal 只兜底 future 被 drop 的情形。前提是 child timeout 严格小于 parent tool timeout（CLI 已校验）；parent tool timeout 丢掉在途 child 的路径不在本 Task 定义内，记入 Deferred。
+- **D4 13.3 并发设计（需 G1）**：`DelegationLimits` 新增 `max_concurrent_children: u32`，默认 1，`validate()` 要求 ≥ 1；CLI `[delegation].max_concurrent_children` 默认 1 并映射到 `to_limits`。因该结构体经 `jessica-engine` 再导出，属冻结公共 API 变更，必须获 G1 批准后单开 Task。调度：批内先做整批 `max_tool_calls` 准入并记录全部 `ToolCallStarted`，再以 FIFO 派发，在途 child 数不超过上限；先完成者不提前发 parent 侧 end，整批 settle 后按调用顺序发 end 与 finish/result。单 child 超时/失败只产生该调用的 error result，不取消 sibling；父取消通过 `tokio::select!` 丢弃整批 future（不 spawn 脱离任务）实现，所有 bracket 由 D3 闭合。token 预算仍由共享 `TokenCountingProvider` 原子计费，trip 后取消父 token、不再发起新 provider 调用；并发只把 trip 时在途轮次的过冲上界从 1 提高到并发上限，计费仍精确，不做硬预扣。parent `max_tool_calls` 每个 `delegate_task` 计 1；`max_child_tool_calls` 仍按 child 独立。批事件顺序要求 `jessica-runtime` 的恢复器允许“同一轮多个已 start 未 finish 的 tool call”（当前会以 `IncompleteRound` 拒绝），13.3 需同步放宽并保留终态/下一轮前的完整性检查；replay 需从每轮记录中推导“顺序/批”模式并驱动同样的 `AgentLoop` 分支，使旧顺序 trace 与新批 trace 都能逐事件复现。
+- **D5 13.4 子轨迹 replay 证据契约**：按 `(parent attempt, call_id)` 收集 `ChildAgent` 车道，并要求 envelope 的 child session 等于该次 `ChildSessionStarted` 的 child session、parent 侧 bracket 完整。child `StoredSession` 由 `SessionStarted.messages` + 车道事件构成，复用 `jessica_engine::replay::replay_session` 与父 attempt 相同的 `is_replayable` 过滤逐事件比较。可回放 child 终态：`Completed`、`Error`、带 `MaxRounds` 事件的 `BudgetExceeded`；`Cancelled`、缺失终态、非 `MaxRounds` 的 `BudgetExceeded`（含 tool-call limit）、`AcceptanceFailed` 一律 `unsupported`，不得伪装 `ok`。`max_result_bytes` 截断只影响父可见 result，不截断 child 证据。缺失终态但前缀停在完整轮次边界时，用仅存在于内存的合成终态驱动 replay 并只比较记录中实际存在的前缀事件，状态仍为 `unsupported`；前缀停在半轮/半工具调用时不比较。仅含 parent 侧生命周期、没有 `ChildAgent` 车道事件的 child（v2 生产者）不降级状态，保持 v1/v2 行为不变。状态优先级：任一 parent/child mismatch → `mismatch`；parent `unsupported` → `unsupported`；否则任一 child `unsupported` → `partial`；全部 `ok` → `ok`。`partial` 与 `unsupported` 一样非 0 退出；文本/JSON 明示 `partial` 及每个 child 状态；无 child 证据时 JSON 形状与现状一致（新增字段仅在存在 child 证据时出现）。
+- **D6 trace schema**：保持 v4。child 生命周期、`ChildAgent{call_id,event}`、child `SessionStarted.messages` 与计数均已存在，无需新增 variant/字段；v1–v4 仍可读。13.2/13.4 不改 schema。
+- **D7 G1 结论**：13.3 需要 G1，且仅因 `DelegationLimits` 字段新增；13.2、13.4 不需要。本 Task 未修改任何冻结 API。
+- **D8 风险**：物理完成顺序与跨 child seq 交错不可复现，只承诺语义顺序；并发批内权限决策交错；混合 delegate/native 消息不并发；相同 `(child_session_hash, call_id)` 跨 attempt 复用会撞 journal key（既有问题）；token 预算无硬预扣；engine 未校验 delegation timeout < parent tool timeout；parent tool timeout 丢 child 的闭合路径未定义。跨 attempt key 冲突、engine 嵌套超时校验与 parent tool timeout 丢 child 的闭合路径记入 Deferred；token 预算无硬预扣与混合消息不并发属设计取舍；恢复器放宽是 13.3 的实现依赖，随 13.3 一并验收。
+
+完成记录（2026-12-06，实际耗时未精确计时；跨上下文调研 + 文档，无代码改动）：13.1 仅产出本设计记录与 Arch.md 第 13 节的设计子节；未修改 `jessica-core`、`jessica-engine` 或任何实现代码，未新增依赖。结论：trace schema 保持 v4；13.3 的 `DelegationLimits.max_concurrent_children` 需要 G1 批准，未获批前不得实施。偏离：原计划只要求“输出设计记录”，实际额外把 13.3 所需的恢复器/replay 影响写入 D4，并登记 2 项 Deferred，供后续 Task 决策。验收：`cargo fmt --check` 通过；`cargo clippy --workspace --all-targets -- -D warnings` 通过；`cargo test --workspace` 通过（1266 passed, 0 failed, 2 ignored，70 个测试二进制/文档测试套件）。
+
 ### Task 13.2：父取消/超时下的子生命周期闭合（不依赖 G1）
 
 范围：
@@ -3303,6 +3316,12 @@ v0.14.0 非目标：不实现多子 Agent、不扩展 trace schema、不引入�
 - 父 turn 在工具执行中被取消或失败时，`AgentChildExecutor` 的在途 child 可能来不及发出自己的终止事件；定义唯一的闭合路径，确保每个已 `ChildSessionStarted` 的 child 恰好有一个 `ChildSessionEnded`，原因为 `Cancelled` 或已记录的真实原因。
 - 闭合必须发生在 journal `finish_turn` 判定“open child”之前，且按事件顺序写入 trace；不得把未完成的 child 伪造成 `Completed`，不得让 `finish_turn` 因父取消而拒绝收尾。
 - 行为测试：父在 child 模型轮中取消；父在 child 工具执行中取消；父因 provider 错误失败；三种情况都满足 trace verify 的 bracket/count 约束，且 child replay 结果为 `unsupported` 而非 `ok`。
+
+完成记录（2026-12-06，实际耗时约 40 分钟；跨上下文压缩恢复，未精确计时）：13.2 在 `jessica-engine/src/journal.rs` 内实现唯一闭合路径，未改 `jessica-core`/`jessica-engine` 公共 API、未新增依赖、未改 trace schema（保持 v4）。`JournalState` 新增按 `(child_session, call_id)` 的 `ChildBracket` 与 start 序，记录 child 自有轨迹的 start/end/reason，以及 `RoundFinished`、`ToolCallStarted`、error `ToolCallFinished` 与 tool-call-limit 证据。父 attempt 的 `SessionEnded` 若 reason 不是 `Completed`/`AcceptanceFailed`，`prepare_event` 在放行 parent `SessionEnded` 前按 start 序为每个 open child 合成 parent 侧 `ChildSessionEnded`：reason 取 child 已记录 terminal，否则 `Cancelled`；计数与 `trace verify` 一致（finished rounds、started calls、error results，child terminal 为 `Error` 且命中 tool-call limit 时补 1 call），绝不伪造 `Completed`。合成闭合与 parent 结束作为同一 `JournalCommand::TraceBatch` 入队：先在 `reserve_command` 取得队列 permit，再在无 await 的临界区内更新 journal 状态并 `permit.send`，因此被取消的 emitter 不会留下“状态已闭合但事件未入队”的半闭合 bracket；合成在 parent `SessionEnded` 入队时即置 `parent_ended=true`，`finish_turn` 的 open-child 检查保留为最后防线，但父取消不再触发它。`Completed`/`AcceptanceFailed` 下仍有 open child 仍是完整性错误。合成后迟到的同一 bracket child 事件与重复 parent 侧 end 一律丢弃（返回成功、不写 trace），未合成的普通重复 end 仍报错。
+
+测试：journal 新增 4 个行为测试（父取消于 child 模型轮、父取消于 child 工具执行、父失败保留 child 真实 reason 与 tool-limit 计数、合成后迟到证据丢弃且恰好闭合一次），并把既有 open-child 测试改为只拒绝 `Completed`；新增 `jessica-cli/tests/child_closure_e2e.rs` 3 个端到端场景，均经真实 `TurnJournal` + SQLite `EventRecorder` 记录后运行编译出的 `jessica trace verify`：取消于 child 模型轮、取消于 child 工具执行、父 provider 错误失败。三者都断言 bracket 顺序（start < 合成 end < parent end、唯一 end、合成后无 child 证据）与 counts（`(0,0,0)`、`(1,1,0)`、`(0,0,0)`），并从 `ChildAgent` 车道重建 child 会话后断言 `replay_session` 返回 `MissingSessionEnd`（证据级 unsupported，而非 ok）；取消场景额外断言 `trace verify --turn --replay` 以 “was cancelled” 拒绝并输出 `replay: unsupported`，失败场景断言父 trace 的 `--replay` 仍为 ok。
+
+偏离：provider 错误场景在 journal 边界建模为“delegate 外层超时丢弃 child → 下一次 provider 调用失败”，因为 parent tool timeout 后父仍以 `Completed` 收尾的完整运行时路径属于 13.1 已登记的 Deferred，本 Task 只覆盖非正常父终止。child replay 的 CLI `unsupported` 呈现属于 13.4，本 Task 以引擎 `replay_session` 的证据级断言证明“非 ok”。验收：`cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace` 通过；`cargo tree -p jessica-engine --edges normal` 仅 core/runtime/harness/memory；`cargo run -p jessica-engine --example governed_turn` 通过。
 
 ### Task 13.3：同级多子 Agent 并发治理（G1 批准后执行）
 
@@ -3313,6 +3332,16 @@ v0.14.0 非目标：不实现多子 Agent、不扩展 trace schema、不引入�
 - 共享父 token 预算与工具预算；任一 child 超时/失败/取消不终止同级其他 child，除非父取消；父取消传播到所有在途 child 并通过 13.2 的闭合路径收尾。
 - 行为测试：两个 child 并发（用可控 barrier 证明重叠执行）；并发上限为 1 时退化为顺序且结果一致；一个 child 超时另一个成功；父取消关闭全部 child；预算在并发下不超额。
 
+完成记录（2026-12-06，实际耗时未精确计时；跨上下文压缩恢复，含调研、实现与测试。用户指令“执行13.3”构成 G1 的明确批准）：
+
+实现：冻结 API 仅新增 `DelegationLimits.max_concurrent_children`（默认 1；`validate()` 新增 `ZeroMaxConcurrentChildren`），并同步 CLI `DEFAULT_DELEGATION_MAX_CONCURRENT_CHILDREN`、`DelegationConfig.max_concurrent_children`、`validate` 与 `to_limits`；`jessica-core` 与 `jessica-engine` 其余公共 API 未变。`jessica-runtime` 新增公共 `BatchPolicy` / `DelegationBatchPolicy` / `AgentLoop::with_batch_policy`（runtime 不在冻结层），并新增私有 `batch` 模块：task-local `BatchScope` 保存按调用顺序分配的 ticket、start 信号通道、首个 child 注册的 sink/广播句柄与暂存 terminal。批边界按 D1：同一轮 ≥2 个且全部 `delegate_task`、call id 唯一、策略上限 ≥2、整批 `max_tool_calls` 额度足够；否则保持顺序路径，超限错误点不变。批路径先整批记录 `ToolCallStarted`，再以 `tokio::select!` 竞争父取消与协调器；协调器按 FIFO 派发，只有上一 child 的 `ChildSessionStarted` 被 sink 接受（或该 future 提前结束）后才创建下一个 future，因此在途数 ≤ 上限且 start 顺序恒等于调用顺序。`AgentChildExecutor` 在批内把 `ChildSessionEnded` 暂存而不立即记录；整批 settle 后由协调器按 ticket 顺序经同一 sink/广播 flush，随后父循环才按调用顺序发 `ToolCallFinished` 并写入 transcript；sink 拒绝时用与顺序路径相同的 error result 替换。单 child 超时/失败只产生该调用的 error result；父取消丢弃整批 future（无 detached spawn），所有 open bracket 由 13.2 的 journal 闭合路径收尾。恢复器放宽 `on_tool_started` 以接受同轮多个已 start 未 finish 的调用，保留重复 id、轮次边界与终态完整性检查。engine replay 以“新调用到达时上一调用仍无 result”推断该轮为批，`finish()` 输出逐轮 `batch_rounds`，`replay_from` 用 `ReplayBatchPolicy`（含 resumed 首轮偏移）驱动同一批分支，使旧顺序 trace 与新批 trace 都逐事件复现。`build_turn_setup` 仅在委派实际可用（allow_delegation、delegation 配置存在、allowlist 含 `delegate_task`）时挂 `DelegationBatchPolicy`。trace schema 保持 v4，未新增依赖。
+
+测试：`jessica-runtime/tests/sibling_batch.rs` 新增 6 个行为测试（barrier 证明两个 child 同时进入模型调用且 start/end/result 全按调用顺序；上限 1 退化为顺序且 transcript 与批路径完全一致；一个 child 超时后 sibling 成功、父完成；父取消只留下两个 start、无 end/finish；整批配额不足回退顺序并在原错误点报错；配额足够时整批执行）。engine 新增 journal“父取消按 start 序合成两个 child terminal 且均先于父 end”测试，以及 replay“同一组 `delegate_task` 调用的批/顺序两种记录均逐事件复现”测试。CLI e2e 新增 `concurrent_delegations_keep_call_order_in_the_parent_and_trace`（`max_concurrent_children = 2`，真实 journal + SQLite，断言 parent 全 start 先于 finish、child start/end 按调用顺序、`trace verify` 与 `trace verify --replay` 均通过）与 `concurrent_children_share_one_parent_token_budget`（共享 token 预算 trip 后父不再发起下一轮，持久化 `BudgetExceeded{TokenLimit}`）。
+
+偏离：为实现调度新增了 `jessica-runtime` 公共 API（`BatchPolicy`、`DelegationBatchPolicy`、`AgentLoop::with_batch_policy`），runtime 未冻结，且 engine 仅内部使用、未改 engine 公共 API；G1 只覆盖 `DelegationLimits` 字段。批路径仍只承诺语义顺序，跨 child 的证据交错与物理完成顺序保持 D8 的既有取舍。
+
+验收：`cargo fmt --check` 通过；`cargo clippy --workspace --all-targets -- -D warnings` 通过；`cargo test --workspace` 通过（1283 passed, 0 failed，72 个测试二进制/文档测试套件）；`cargo tree -p jessica-engine --edges normal` 仅 core/harness/memory/runtime；`cargo run -p jessica-engine --example governed_turn` 通过（12 durable events）。
+
 ### Task 13.4：子轨迹 replay 与 verify
 
 范围：
@@ -3322,6 +3351,14 @@ v0.14.0 非目标：不实现多子 Agent、不扩展 trace schema、不引入�
 - `trace verify --replay` 的文本/JSON 输出与退出码覆盖 `partial`；现有 `child_evidence_is_ignored_and_never_replayed` 测试改为断言真实 child replay。
 - 测试：成功的单 child/多 child 轨迹 `ok`；被篡改的 child 事件 `mismatch`；timeout/父取消的 child `unsupported` 且父 turn `partial`；trace v1/v2 无 child 证据时行为不变。
 
+完成记录（2026-12-06，实际耗时未精确计时；跨上下文压缩恢复，含实现、tool-call-limit 分类修复与全量验收）：`jessica-cli/src/trace_replay.rs` 不再忽略 `TracePayload::ChildAgent`。child 车道按 `(parent attempt, call_id, envelope child session)` 分组，要求 parent 侧 `ChildSessionStarted`/`ChildSessionEnded` 完整、车道首条为 `SessionStarted` 且只有一个末位终态；`StoredSession` 以车道 `SessionStarted.messages` 为初始对话、`is_replay_input` 事件为输入，复用 `jessica_engine::replay::replay_session`，并按父 attempt 相同口径的 `is_replayable` 过滤逐事件比较。可回放终态为 `Completed`、普通 provider `Error`、带 `MaxRounds` 事件的 `BudgetExceeded`；`Cancelled`、`AcceptanceFailed`、非 `MaxRounds` 预算、缺失/重复/非法终态、缺失 parent bracket 均为 `unsupported`。运行时 tool-call limit 记录为 `Error`（消息 `maximum tool calls (...) exceeded`）而非 `BudgetExceeded`，实现按该证据识别并标为 `unsupported`，避免误报 `mismatch`。缺失终态但前缀停在完整轮次边界（末条为 `RoundFinished`/`ToolCallFinished`、无 open round/tool call）时，注入仅存在于内存的合成 `Completed` 终态驱动 replay，只比较记录前缀，状态仍为 `unsupported`；前缀停在半轮/半工具调用时不比较。`ReplayStatus` 新增 `Partial`，`ReplayVerification` 新增 `children`（`skip_serializing_if` 为空时不出现，保持无 child 证据时 JSON 形状不变）；状态优先级为任一 parent/child mismatch → `mismatch`、parent unsupported → `unsupported`、否则任一 child unsupported → `partial`、全部 ok → `ok`。`jessica-cli/src/trace_verify.rs` 以 `ReplayFailure::{Unsupported, Partial}` 分流：单 turn 返回新增的 `CliError::TraceReplayPartial`，`--all` 批量在 unsupported 之后单独汇总为 `TraceReplayPartialBatch`；文本在每个 replay 行后逐 child 输出 `attempt/call/session/status/events`（unsupported 附带原因），partial 与 unsupported 一样非 0 退出且不 invalidate turn。未改冻结的 `jessica-core`/`jessica-engine` 公共 API，未新增依赖，trace schema 保持 v4。
+
+测试：`trace_replay` 模块新增 7 个行为测试（两个 child 逐事件成功且事件数 22；篡改 child 终态定位 `mismatch`；无终态但前缀完整 → child unsupported/turn `partial` 且 events=4；半轮截断不比较；父取消时 child 证据仍被检查且父 unsupported；tool-call-limit child 为 unsupported 而非 mismatch；child `MaxRounds` 精确回放 ok），既有 `child_evidence_is_ignored_and_never_replayed` 已由真实 child replay 断言取代，模块共 22 个测试。`child_closure_e2e` 的失败父场景追加真实 CLI 断言：stdout `replay: partial`、逐 child `unsupported` 行、stderr `replay is partial`，JSON `turns[0].replay.status == "partial"` 且 child 的 `call_id`/`session_id` 对齐。`delegation_e2e` 的并发委派场景追加 `trace verify --turn --replay --json`，断言两个 child 均 `ok`、每个 5 个事件。`trace_verify_e2e` 断言无 child 证据时 JSON 不含 `children` 字段。
+
+偏离：1) D5 将 tool-call limit 归入不可回放终态，但运行时以 `Error` 而非非 `MaxRounds` 的 `BudgetExceeded` 记录，故以错误消息证据识别，消息格式与 journal/verify 现有规则一致；2) 合成终态只存在于内存，不写 trace；3) envelope child session 与 `ChildSessionStarted` 不匹配时车道因找不到 bracket 而 `unsupported`，结构 verifier 另行报告 attribution 问题，本 Task 未改 schema；4) 前缀比较的 unsupported child 仍把已比较的前缀事件计入 `events`。
+
+验收：`cargo fmt --check` 通过；`cargo clippy --workspace --all-targets -- -D warnings` 通过；`cargo test --workspace` 通过（1289 passed, 0 failed, 2 ignored）；`cargo tree -p jessica-engine --edges normal` 仅 core/harness/memory/runtime；`cargo run -p jessica-engine --example governed_turn` 通过（12 durable events）。
+
 ### Task 13.5：验收与发布 v0.15.0
 
 范围：
@@ -3329,6 +3366,8 @@ v0.14.0 非目标：不实现多子 Agent、不扩展 trace schema、不引入�
 - 全量 fmt/clippy/test、engine 依赖边界与 `governed_turn` 示例、engine docs。
 - 更新 README/Arch/CHANGELOG；版本升至 `0.15.0`；由用户授权后发布并回读资产。
 - 兼容性：trace v1–v4 可读；无 child 的 turn 行为不变。
+
+发布准备（2026-12-06，用户指令“执行13.5”按 Task 范围授权发布）：workspace 版本 `0.14.0` → `0.15.0`（根 `Cargo.toml` 与 `Cargo.lock` 的 9 个成员）；`cargo build --release --locked -p jessica-cli` 成功，`target/release/jessica --version` 输出 `jessica 0.15.0`。`CHANGELOG.md` 新增 v0.15.0：`max_concurrent_children` 有界并发批、父取消/失败时的 child bracket 闭合、child 车道 replay 与 `partial`，以及兼容性说明。README 补充并发批语义与 `trace verify --replay` 的 child/`partial` 行为；Arch 状态快照与版本单一来源更新为 `0.15.0`。兼容性由全量测试覆盖：trace v1–v4 可读、无 child 证据的 turn 行为不变。验收：`cargo fmt --check` 通过；`cargo clippy --workspace --all-targets -- -D warnings` 通过；`cargo test --workspace --locked` 1289 passed, 0 failed, 2 ignored；`cargo tree -p jessica-engine --edges normal` 仅 core/harness/memory/runtime；`cargo run -p jessica-engine --example governed_turn` 12 durable events；`RUSTDOCFLAGS="-D warnings" cargo doc -p jessica-engine --no-deps` 通过。
 
 Phase 13 非目标：
 
@@ -3339,10 +3378,10 @@ Phase 13 非目标：
 
 | Task | 内容 | 状态 |
 | --- | --- | --- |
-| 13.1 | 设计与证据契约 | ☐ |
-| 13.2 | 父取消/超时下的子生命周期闭合 | ☐ |
-| 13.3 | 同级多子 Agent 并发治理（G1） | ☐（阻塞于 G1） |
-| 13.4 | 子轨迹 replay 与 verify | ☐ |
+| 13.1 | 设计与证据契约 | ☑（2026-12-06，仅文档） |
+| 13.2 | 父取消/超时下的子生命周期闭合 | ☑（2026-12-06） |
+| 13.3 | 同级多子 Agent 并发治理（G1） | ☑（2026-12-06，G1 已批准） |
+| 13.4 | 子轨迹 replay 与 verify | ☑（2026-12-06） |
 | 13.5 | 验收与发布 v0.15.0 | ☐（等待授权） |
 
 ---
@@ -3448,6 +3487,9 @@ Task 9.1 ☑ 耗时未精确计时（含方案确认、实现、测试与全量�
 ---
 
 Deferred（待办，由用户决定是否单开 Task）
+
+· Task 13.1 设计发现（不在 13.1 实现）：`delegate_task` 的超时嵌套目前只在 CLI 校验（child `[delegation].timeout` < parent tool timeout）。engine 作为公共嵌入入口不校验该不变量；若 embedder 让 parent tool timeout 更短，外层 `GovernedTool` 超时会丢掉在途 child future，而父循环继续运行并以 `Completed` 收尾，journal 会因 open child 拒绝关闭 turn（13.2 的闭合路径只覆盖非正常父终止）。若要让 engine 自身守住该不变量，需单开 Task 决定在 engine 配置/委派校验中加入父工具超时，或提供可取消的工具执行钩子；未获批准前不得改冻结 API。
+· Task 13.1 设计发现（既有问题，不阻塞 13.2–13.4）：journal 的 child bracket key 是 `(child_session_id, call_id)`，不含 attempt。同一 turn 的两次 acceptance attempt 若生成相同 task/tools（相同 `child_session_hash`）且使用相同 parent call id，会被判为 “started twice”。13.3 的 sibling 并发不触发（同一消息内 call id 不同），只有跨 attempt 复用才触发。若需修复，须单开 Task 决定 key 是否加入 attempt，并评估 verify/replay 分组与旧 trace 兼容。
 
 · Phase 12（2026-11-28 规划，2026-11-29 完成；v0.13.0 已发布）：上下文窗口治理与长任务可验证性。用户已确认版本主题对调：v0.13.0 先补上下文窗口/长任务短板，v0.14.0 再做多 Agent 治理与子轨迹可验证。12.1 已完成（2026-11-28）：`[context]` 配置、每轮预算快照、保守估算、usage 校正与 `tracing` 观测。12.2 已完成（2026-11-29）：最老连续已完成 turn 的摘要式压缩、tool 对完整性、前缀/最近 turn 保留、fail-open、无递归摘要与 disabled 零调用。12.3 已完成（2026-11-29，core v4 已批准）：`ContextCompressed` trace-only 证据与 `trace verify --replay` 确定性重建，压缩收紧为有 trace sink 才运行。12.4 已完成（2026-11-29）：固定前缀字节稳定、Anthropic 显式缓存 opt-in、cache usage 仅 tracing、不改 `TokenUsage`。12.5 已完成（2026-11-29）：30+ turn 脚本化 SSE E2E 覆盖多次压缩/fail-open/大工具结果 artifact/resume/trace verify，CLI 与 ACP 默认关闭回归，README/Arch 限制说明。12.6 已完成（2026-11-29）：v0.13.0 已通过 PR #54 合并、tag `v0.13.0` 与 Release workflow 发布（run 46217916354）；12.7 的 9.3b/9.7b 依赖审批，未实施且不阻塞本版。压缩仍默认 disabled。详见 Phase 12 章；各 Task 仍须逐个确认后实施。
 · Task 12.5 发现（既有行为，不在 12.5 修复）：one-shot CLI 在 `main` 中经 `std::process::exit` 退出，不会 drop `EventStore`，文件库因此留下非空 `-wal` sidecar；紧接着运行 `jessica trace verify` 会被只读审计以 `PendingWal` 拒绝。当前 E2E 先以读写方式重开事件库完成 checkpoint 再审计。若要让“运行后立即审计”无需人工步骤，需单独 Task 选择在 exit 前显式 checkpoint，或调整审计入口的 WAL 契约（后者需重新评估 `immutable=1` 的只读语义）。

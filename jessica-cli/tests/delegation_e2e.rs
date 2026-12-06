@@ -80,6 +80,8 @@ struct Settings<'a> {
     max_result_bytes: usize,
     /// Maximum child tool calls.
     max_child_tool_calls: u32,
+    /// Maximum concurrent sibling children.
+    max_concurrent_children: u32,
     /// Optional child `bash` deadline.
     bash_timeout_ms: Option<u64>,
     /// Optional result size below which a child result stays inline.
@@ -100,6 +102,7 @@ impl Default for Settings<'_> {
             timeout_ms: 8_000,
             max_result_bytes: 32_768,
             max_child_tool_calls: 20,
+            max_concurrent_children: 1,
             bash_timeout_ms: None,
             inline_threshold_bytes: None,
             max_inline_bytes: None,
@@ -143,7 +146,8 @@ fn enabled_config(settings: &Settings<'_>) -> String {
          [budget]\nmax_tokens = {}\ntool_timeout_ms = {}\nmax_rounds = 16\n\n\
          [policy]\nallowed_tools = [{allowed}]\n\n\
          [delegation]\nenabled = true\nmax_rounds = {}\ntimeout_ms = {}\n\
-         max_task_bytes = 8192\nmax_result_bytes = {}\nmax_child_tool_calls = {}\n\n\
+         max_task_bytes = 8192\nmax_result_bytes = {}\nmax_child_tool_calls = {}\n\
+         max_concurrent_children = {}\n\n\
          {tools}[tools.bash]\nenabled = true\n{bash_timeout}",
         settings.max_tokens,
         settings.tool_timeout_ms,
@@ -151,6 +155,7 @@ fn enabled_config(settings: &Settings<'_>) -> String {
         settings.timeout_ms,
         settings.max_result_bytes,
         settings.max_child_tool_calls,
+        settings.max_concurrent_children,
     )
 }
 
@@ -839,7 +844,7 @@ fn delegated_child_trajectory_is_verifiable_trace_evidence() {
     );
     assert!(
         replayed.status.success(),
-        "replay must ignore child evidence without diverging\nstdout:\n{}\nstderr:\n{}",
+        "replay must reproduce the parent and the child lane\nstdout:\n{}\nstderr:\n{}",
         String::from_utf8_lossy(&replayed.stdout),
         String::from_utf8_lossy(&replayed.stderr)
     );
@@ -1601,6 +1606,256 @@ fn two_delegations_in_one_round_keep_their_transcripts_separate() {
         let (_, child_session) = child_trace(task, &["read_file"], ALL_TOOLS);
         assert_session_absent(&database, &child_session);
     }
+}
+
+#[test]
+fn concurrent_delegations_keep_call_order_in_the_parent_and_trace() {
+    let temp = TempDir::new("batch");
+    let config = temp.path.join("harness.toml");
+    let settings = Settings {
+        max_concurrent_children: 2,
+        ..Settings::default()
+    };
+    write_config(&config, &enabled_config(&settings));
+
+    let run = run_turn(
+        &temp.path,
+        &config,
+        "delegate both tasks",
+        vec![
+            Plan::Sse(tool_calls_response(&[
+                (
+                    "delegate_alpha",
+                    DELEGATE_TASK_TOOL_NAME,
+                    json!({"task": "task alpha", "tools": []}),
+                ),
+                (
+                    "delegate_beta",
+                    DELEGATE_TASK_TOOL_NAME,
+                    json!({"task": "task beta", "tools": []}),
+                ),
+            ])),
+            // Identical child responses keep arrival order irrelevant.
+            Plan::Sse(text_response("child answer")),
+            Plan::Sse(text_response("child answer")),
+            Plan::Sse(text_response("parent done")),
+        ],
+    );
+
+    assert_success(&run.output);
+    assert_eq!(
+        run.requests.len(),
+        4,
+        "parent, two concurrent children, parent"
+    );
+    let parent = run.parent_requests();
+    assert_eq!(parent.len(), 2);
+    let results = tool_result_jsons(parent[1]);
+    assert_eq!(results.len(), 2);
+    assert_eq!(results[0]["status"], "ok");
+    assert_eq!(results[1]["status"], "ok");
+    let (alpha_hash, _) = child_trace("task alpha", &[], ALL_TOOLS);
+    let (beta_hash, _) = child_trace("task beta", &[], ALL_TOOLS);
+    assert_eq!(results[0]["child_session_hash"], alpha_hash);
+    assert_eq!(results[1]["child_session_hash"], beta_hash);
+
+    let database = temp.path.join("events.sqlite");
+    let store = EventStore::open(&database).expect("event store should open");
+    let summaries = store.trace_turns(10).expect("trace turns should list");
+    assert_eq!(summaries.len(), 1, "the turn must produce one trace");
+    let turn = summaries[0].turn_id().clone();
+    let trace = store
+        .trace_turn(&turn)
+        .expect("trace should read")
+        .expect("trace should exist");
+    let entries = trace.events();
+
+    let mut starts: Vec<(usize, String)> = Vec::new();
+    let mut finishes: Vec<(usize, String)> = Vec::new();
+    let mut child_starts: Vec<(usize, String, SessionId)> = Vec::new();
+    let mut child_ends: Vec<(usize, String, SessionId)> = Vec::new();
+    for (index, entry) in entries.iter().enumerate() {
+        let TracePayload::Agent { event } = &entry.event().payload else {
+            continue;
+        };
+        match event {
+            AgentEvent::ToolCallStarted { call } if call.name == DELEGATE_TASK_TOOL_NAME => {
+                starts.push((index, call.id.clone()));
+            }
+            AgentEvent::ToolCallFinished { result } => {
+                finishes.push((index, result.tool_call_id.clone()));
+            }
+            AgentEvent::ChildSessionStarted {
+                child_session_id,
+                call_id,
+            } => child_starts.push((index, call_id.clone(), child_session_id.clone())),
+            AgentEvent::ChildSessionEnded {
+                child_session_id,
+                call_id,
+                ..
+            } => child_ends.push((index, call_id.clone(), child_session_id.clone())),
+            _ => {}
+        }
+    }
+    let call_ids = |entries: &[(usize, String)]| -> Vec<String> {
+        entries.iter().map(|(_, id)| id.clone()).collect()
+    };
+    assert_eq!(
+        call_ids(&starts),
+        vec!["delegate_alpha", "delegate_beta"],
+        "parent starts must follow call order"
+    );
+    assert_eq!(
+        call_ids(&finishes),
+        vec!["delegate_alpha", "delegate_beta"],
+        "parent results must follow call order"
+    );
+    assert!(
+        starts.last().unwrap().0 < finishes[0].0,
+        "every parent start must be recorded before any finish"
+    );
+    assert_eq!(
+        child_starts
+            .iter()
+            .map(|(_, call_id, session)| (call_id.clone(), session.clone()))
+            .collect::<Vec<_>>(),
+        vec![
+            (
+                "delegate_alpha".to_owned(),
+                SessionId::new(alpha_hash.as_str())
+            ),
+            (
+                "delegate_beta".to_owned(),
+                SessionId::new(beta_hash.as_str())
+            ),
+        ],
+        "child sessions must start in call order"
+    );
+    assert_eq!(
+        child_ends
+            .iter()
+            .map(|(_, call_id, session)| (call_id.clone(), session.clone()))
+            .collect::<Vec<_>>(),
+        vec![
+            (
+                "delegate_alpha".to_owned(),
+                SessionId::new(alpha_hash.as_str())
+            ),
+            (
+                "delegate_beta".to_owned(),
+                SessionId::new(beta_hash.as_str())
+            ),
+        ],
+        "child sessions must end in call order"
+    );
+    assert!(
+        child_ends.last().unwrap().0 < finishes[0].0,
+        "every child terminal must be recorded before the parent results"
+    );
+    drop(store);
+
+    let turn = turn.to_string();
+    let verified = run_trace_command(&temp.path, &config, &["verify", "--turn", turn.as_str()]);
+    assert!(
+        verified.status.success(),
+        "the batch trace must verify\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&verified.stdout),
+        String::from_utf8_lossy(&verified.stderr)
+    );
+    let replayed = run_trace_command(
+        &temp.path,
+        &config,
+        &["verify", "--turn", turn.as_str(), "--replay"],
+    );
+    assert!(
+        replayed.status.success(),
+        "the batch trace must replay identically\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&replayed.stdout),
+        String::from_utf8_lossy(&replayed.stderr)
+    );
+    let replayed_json = run_trace_command(
+        &temp.path,
+        &config,
+        &["verify", "--turn", turn.as_str(), "--replay", "--json"],
+    );
+    assert!(
+        replayed_json.status.success(),
+        "the batch trace JSON report must pass\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&replayed_json.stdout),
+        String::from_utf8_lossy(&replayed_json.stderr)
+    );
+    let report: serde_json::Value =
+        serde_json::from_slice(&replayed_json.stdout).expect("the report must be JSON");
+    let replay = &report["turns"][0]["replay"];
+    assert_eq!(replay["status"], "ok", "{replay}");
+    let children = replay["children"]
+        .as_array()
+        .expect("a successful batch must list child statuses");
+    assert_eq!(children.len(), 2, "{children:?}");
+    assert!(
+        children
+            .iter()
+            .all(|child| child["status"] == "ok" && child["events"] == 5),
+        "{children:?}"
+    );
+}
+
+#[test]
+fn concurrent_children_share_one_parent_token_budget() {
+    let temp = TempDir::new("batch-budget");
+    let config = temp.path.join("harness.toml");
+    let settings = Settings {
+        max_tokens: 10,
+        max_concurrent_children: 2,
+        ..Settings::default()
+    };
+    write_config(&config, &enabled_config(&settings));
+
+    let run = run_turn(
+        &temp.path,
+        &config,
+        "delegate two costly jobs",
+        vec![
+            Plan::Sse(tool_calls_response(&[
+                (
+                    "delegate_alpha",
+                    DELEGATE_TASK_TOOL_NAME,
+                    json!({"task": "costly alpha", "tools": []}),
+                ),
+                (
+                    "delegate_beta",
+                    DELEGATE_TASK_TOOL_NAME,
+                    json!({"task": "costly beta", "tools": []}),
+                ),
+            ])),
+            Plan::Sse(text_response_with_usage("costly answer", 8, 8)),
+            Plan::Sse(text_response_with_usage("costly answer", 8, 8)),
+        ],
+    );
+
+    assert_eq!(
+        run.output.status.code(),
+        Some(1),
+        "the shared parent budget must fail the turn"
+    );
+    assert_eq!(
+        run.parent_requests().len(),
+        1,
+        "the parent must not start another round after the budget trips"
+    );
+
+    let database = temp.path.join("events.sqlite");
+    let events = read_events(&database, &run.session(0));
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            AgentEvent::BudgetExceeded {
+                kind: BudgetKind::TokenLimit,
+                ..
+            }
+        )),
+        "the token-limit event must be persisted: {events:?}"
+    );
 }
 
 #[test]

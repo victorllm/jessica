@@ -396,11 +396,16 @@ pub struct DelegationLimits {
     pub max_result_bytes: usize,
     /// Maximum number of tool calls the child may request.
     pub max_child_tool_calls: u32,
+    /// Maximum number of sibling children that may run at the same time.
+    ///
+    /// The default of 1 keeps the original sequential behaviour: delegates in
+    /// one assistant message run one after another in call order.
+    pub max_concurrent_children: u32,
 }
 
 impl Default for DelegationLimits {
     /// Returns the fixed v1 defaults: 4 rounds, 8000 ms, 8192 task bytes,
-    /// 32768 result bytes, and 20 child tool calls.
+    /// 32768 result bytes, 20 child tool calls, and one concurrent child.
     fn default() -> Self {
         Self {
             max_rounds: 4,
@@ -408,6 +413,7 @@ impl Default for DelegationLimits {
             max_task_bytes: 8_192,
             max_result_bytes: 32_768,
             max_child_tool_calls: 20,
+            max_concurrent_children: 1,
         }
     }
 }
@@ -423,14 +429,18 @@ impl DelegationLimits {
     /// # Errors
     ///
     /// Returns a structured error for every zero round/tool-call/task-byte
-    /// limit, a result limit below [`MIN_RESULT_BYTES`], or a timeout that does
-    /// not exceed [`CHILD_TOOL_TIMEOUT`].
+    /// limit, a zero concurrency limit, a result limit below
+    /// [`MIN_RESULT_BYTES`], or a timeout that does not exceed
+    /// [`CHILD_TOOL_TIMEOUT`].
     pub fn validate(&self) -> Result<(), DelegationError> {
         if self.max_rounds == 0 {
             return Err(DelegationError::ZeroMaxRounds);
         }
         if self.max_child_tool_calls == 0 {
             return Err(DelegationError::ZeroMaxChildToolCalls);
+        }
+        if self.max_concurrent_children == 0 {
+            return Err(DelegationError::ZeroMaxConcurrentChildren);
         }
         if self.max_task_bytes == 0 {
             return Err(DelegationError::ZeroMaxTaskBytes);
@@ -504,6 +514,9 @@ pub enum DelegationError {
     /// `max_child_tool_calls` was zero.
     #[error("delegation max_child_tool_calls must be at least 1")]
     ZeroMaxChildToolCalls,
+    /// `max_concurrent_children` was zero.
+    #[error("delegation max_concurrent_children must be at least 1")]
+    ZeroMaxConcurrentChildren,
     /// `max_task_bytes` was zero.
     #[error("delegation max_task_bytes must be at least 1")]
     ZeroMaxTaskBytes,
@@ -1122,6 +1135,8 @@ impl AgentChildExecutor {
     /// and error result report the rounds, tool calls, and tool errors accepted
     /// by the child sink before cancellation; no final transcript exists.
     pub async fn execute_with_call(&self, args: Value, call_id: &str) -> ToolResult {
+        let batch = crate::batch::current();
+        let ticket = batch.as_ref().and_then(|scope| scope.ticket(call_id));
         let fallback_hash = best_effort_child_session_hash(&args);
         let parsed = match parse_delegate_task_args(&args, self.limits.max_task_bytes) {
             Ok(parsed) => parsed,
@@ -1159,6 +1174,11 @@ impl AgentChildExecutor {
             );
         }
 
+        if let (Some(scope), Some(ticket)) = (&batch, ticket) {
+            scope.register_lifecycle(self.sink.clone(), self.events.clone());
+            scope.mark_started(ticket);
+        }
+
         let messages = vec![
             Message::system(CHILD_AGENT_SYSTEM_PROMPT),
             Message::user(parsed.task()),
@@ -1193,23 +1213,29 @@ impl AgentChildExecutor {
             Err(_) => {
                 cancel.cancel();
                 let (rounds, tool_calls, tool_errors) = counting.counts();
+                let fallback = self.error_result(
+                    rounds,
+                    tool_calls,
+                    "event sink failed while recording child session end".to_owned(),
+                    child_session_hash.clone(),
+                );
                 if !self
-                    .emit_child_event(AgentEvent::ChildSessionEnded {
-                        child_session_id,
-                        call_id: call_id.to_owned(),
-                        reason: SessionEndReason::Cancelled,
-                        rounds,
-                        tool_calls,
-                        tool_errors,
-                    })
+                    .finish_child(
+                        batch.as_ref(),
+                        ticket,
+                        AgentEvent::ChildSessionEnded {
+                            child_session_id,
+                            call_id: call_id.to_owned(),
+                            reason: SessionEndReason::Cancelled,
+                            rounds,
+                            tool_calls,
+                            tool_errors,
+                        },
+                        fallback.clone(),
+                    )
                     .await
                 {
-                    return self.error_result(
-                        rounds,
-                        tool_calls,
-                        "event sink failed while recording child session end".to_owned(),
-                        child_session_hash,
-                    );
+                    return fallback;
                 }
                 return self.error_result(
                     rounds,
@@ -1228,28 +1254,54 @@ impl AgentChildExecutor {
         let tool_errors = transcript.tool_errors;
         let reason = transcript.reason;
         let outcome = self.outcome(transcript, child_session_hash.clone());
-        if !self
-            .emit_child_event(AgentEvent::ChildSessionEnded {
-                child_session_id,
-                call_id: call_id.to_owned(),
-                reason,
+        let fallback = render_child_outcome(
+            ChildOutcome::Error {
                 rounds,
                 tool_calls,
-                tool_errors,
-            })
-            .await
-        {
-            return render_child_outcome(
-                ChildOutcome::Error {
+                error: "event sink failed while recording child session end".to_owned(),
+                child_session_hash,
+            },
+            self.limits.max_result_bytes,
+        );
+        if !self
+            .finish_child(
+                batch.as_ref(),
+                ticket,
+                AgentEvent::ChildSessionEnded {
+                    child_session_id,
+                    call_id: call_id.to_owned(),
+                    reason,
                     rounds,
                     tool_calls,
-                    error: "event sink failed while recording child session end".to_owned(),
-                    child_session_hash,
+                    tool_errors,
                 },
-                self.limits.max_result_bytes,
-            );
+                fallback.clone(),
+            )
+            .await
+        {
+            return fallback;
         }
         render_child_outcome(outcome, self.limits.max_result_bytes)
+    }
+
+    /// Records a child terminal event, or defers it in a sibling batch.
+    ///
+    /// Returns false only when the sink rejected the event outside a batch;
+    /// the caller then returns `fallback`. Inside a batch the event is deferred
+    /// so the loop can record every end in call order, and a rejected sink is
+    /// reported by [`BatchScope::flush_ends`] instead.
+    async fn finish_child(
+        &self,
+        batch: Option<&Arc<crate::batch::BatchScope>>,
+        ticket: Option<usize>,
+        event: AgentEvent,
+        fallback: ToolResult,
+    ) -> bool {
+        if let (Some(scope), Some(ticket)) = (batch, ticket) {
+            scope.defer_end(ticket, event, fallback);
+            return true;
+        }
+        self.emit_child_event(event).await
     }
 
     /// Offers a child lifecycle event to the sink, then broadcasts it.
@@ -1675,6 +1727,7 @@ mod tests {
         assert_eq!(limits.max_task_bytes, 8_192);
         assert_eq!(limits.max_result_bytes, 32_768);
         assert_eq!(limits.max_child_tool_calls, 20);
+        assert_eq!(limits.max_concurrent_children, 1);
         assert_eq!(CHILD_TOOL_TIMEOUT, Duration::from_millis(5_000));
         assert_eq!(MIN_RESULT_BYTES, 128);
         assert_eq!(limits.validate(), Ok(()));
@@ -1703,6 +1756,13 @@ mod tests {
                     ..DelegationLimits::default()
                 },
                 DelegationError::ZeroMaxTaskBytes,
+            ),
+            (
+                DelegationLimits {
+                    max_concurrent_children: 0,
+                    ..DelegationLimits::default()
+                },
+                DelegationError::ZeroMaxConcurrentChildren,
             ),
             (
                 DelegationLimits {
@@ -1746,6 +1806,7 @@ mod tests {
             max_task_bytes: 1,
             max_result_bytes: MIN_RESULT_BYTES,
             max_child_tool_calls: 1,
+            max_concurrent_children: 1,
         };
 
         assert_eq!(limits.validate(), Ok(()));

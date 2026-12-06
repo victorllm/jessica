@@ -4,9 +4,11 @@
 //! round limit is enforced here; token, tool-timeout, stuck and result-size
 //! limits are added by harness guards later.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use futures::StreamExt;
+use futures::stream::FuturesUnordered;
 use jessica_core::events::EventSink;
 use jessica_core::llm::{LlmEvent, LlmProvider};
 use jessica_core::tool::{ToolRegistry, ToolSchema};
@@ -17,7 +19,47 @@ use jessica_core::types::{
 use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
 
+use crate::batch::BatchScope;
+use crate::delegation::DELEGATE_TASK_TOOL_NAME;
 use crate::recovery::SessionCheckpoint;
+
+/// Decides whether a round of tool calls runs as a bounded sibling batch.
+///
+/// The loop asks its policy after the model requests tools. A batch is only
+/// formed when the round requests at least two calls, every call is
+/// `delegate_task`, every call id is unique, and the policy returns a limit of
+/// at least two. Anything else keeps the sequential path.
+pub trait BatchPolicy: Send + Sync {
+    /// Returns the maximum number of calls that may run at once for `round`,
+    /// or `None` to keep the sequential path.
+    ///
+    /// `round` is the one-based model round number within the session
+    /// transcript; `calls` are the round's calls in request order.
+    fn batch_limit(&self, round: u32, calls: &[ToolCall]) -> Option<u32>;
+}
+
+/// [`BatchPolicy`] that batches sibling `delegate_task` calls.
+///
+/// A limit below two disables batching, so the default
+/// [`DelegationLimits`](crate::delegation::DelegationLimits) keeps the original
+/// sequential behaviour.
+pub struct DelegationBatchPolicy {
+    /// Maximum concurrently running children.
+    limit: u32,
+}
+
+impl DelegationBatchPolicy {
+    /// Creates a policy allowing up to `limit` concurrent children.
+    pub fn new(limit: u32) -> Self {
+        Self { limit }
+    }
+}
+
+impl BatchPolicy for DelegationBatchPolicy {
+    fn batch_limit(&self, _round: u32, _calls: &[ToolCall]) -> Option<u32> {
+        (self.limit >= 2).then_some(self.limit)
+    }
+}
 
 /// Result of a transcript-preserving agent-loop run.
 ///
@@ -66,6 +108,7 @@ pub struct AgentLoop {
     budget: Budget,
     events: broadcast::Sender<AgentEvent>,
     sink: Option<Arc<dyn EventSink>>,
+    batch: Option<Arc<dyn BatchPolicy>>,
 }
 
 impl AgentLoop {
@@ -86,6 +129,7 @@ impl AgentLoop {
             budget,
             events,
             sink: None,
+            batch: None,
         }
     }
 
@@ -99,6 +143,14 @@ impl AgentLoop {
     /// sink for the authoritative integrity failure.
     pub fn with_event_sink(mut self, sink: Arc<dyn EventSink>) -> Self {
         self.sink = Some(sink);
+        self
+    }
+
+    /// Attaches the policy that enables bounded sibling batches.
+    ///
+    /// Without a policy every round runs tools sequentially in call order.
+    pub fn with_batch_policy(mut self, policy: Arc<dyn BatchPolicy>) -> Self {
+        self.batch = Some(policy);
         self
     }
 
@@ -264,6 +316,56 @@ impl AgentLoop {
                     .await;
             }
 
+            if let Some(limit) =
+                self.batch_limit(round, &tool_calls, max_tool_calls, state.tool_calls)
+            {
+                // The whole batch is admitted before any child starts, so an
+                // over-limit round keeps the sequential error point.
+                state.tool_calls += u32::try_from(tool_calls.len()).unwrap_or(u32::MAX);
+                for call in &tool_calls {
+                    if !self
+                        .emit(AgentEvent::ToolCallStarted { call: call.clone() })
+                        .await
+                    {
+                        return aborted_run(messages, state);
+                    }
+                }
+
+                let results = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => {
+                        return self
+                            .finish(session_id, SessionEndReason::Cancelled, messages, state)
+                            .await;
+                    }
+                    results = self.run_batch(&tool_calls, limit) => results,
+                };
+
+                for (call, result) in tool_calls.iter().zip(results) {
+                    let result = ToolResult {
+                        tool_call_id: call.id.clone(),
+                        ..result
+                    };
+                    if result.is_error {
+                        state.tool_errors += 1;
+                        if state.first_tool_error.is_none() {
+                            state.first_tool_error =
+                                Some(summarize_tool_error(&call.name, &result.content));
+                        }
+                    }
+                    if !self
+                        .emit(AgentEvent::ToolCallFinished {
+                            result: result.clone(),
+                        })
+                        .await
+                    {
+                        return aborted_run(messages, state);
+                    }
+                    messages.push(tool_message(call, &result));
+                }
+                continue;
+            }
+
             for call in tool_calls {
                 state.tool_calls += 1;
                 if let Some(max) = max_tool_calls
@@ -343,6 +445,134 @@ impl AgentLoop {
             messages,
             state,
         )
+        .await
+    }
+
+    /// Returns the batch limit for this round when a batch may be formed.
+    ///
+    /// Returns `None` for the sequential path: no policy, fewer than two calls,
+    /// a non-delegation call, duplicate call ids, a policy limit below two, or
+    /// a parent tool-call quota that cannot admit the whole round. The quota
+    /// case falls back on purpose, so the sequential loop still reports the
+    /// over-limit error at exactly the same call.
+    fn batch_limit(
+        &self,
+        round: u32,
+        calls: &[ToolCall],
+        max_tool_calls: Option<u32>,
+        used_tool_calls: u32,
+    ) -> Option<u32> {
+        let policy = self.batch.as_ref()?;
+        if calls.len() < 2
+            || !calls
+                .iter()
+                .all(|call| call.name == DELEGATE_TASK_TOOL_NAME)
+        {
+            return None;
+        }
+        let mut ids = BTreeSet::new();
+        if !calls.iter().all(|call| ids.insert(call.id.as_str())) {
+            return None;
+        }
+        let limit = policy.batch_limit(round, calls)?;
+        if limit < 2 {
+            return None;
+        }
+        if let Some(max) = max_tool_calls {
+            let requested = u32::try_from(calls.len()).unwrap_or(u32::MAX);
+            if used_tool_calls.saturating_add(requested) > max {
+                return None;
+            }
+        }
+        Some(limit)
+    }
+
+    /// Runs one `delegate_task` round as a bounded sibling batch.
+    ///
+    /// The caller has already recorded every parent `ToolCallStarted` in call
+    /// order. Children are dispatched FIFO: the next future is created only
+    /// after the previous call reported `ChildSessionStarted` (or completed
+    /// before starting), so child starts follow call order and at most `limit`
+    /// children run at once. A child that fails or times out completes only its
+    /// own future; siblings keep running. Deferred child terminals are recorded
+    /// in call order after all children settle. Returns one result per call, in
+    /// call order.
+    ///
+    /// Dropping this future (parent cancellation) drops every in-flight child.
+    /// Their open brackets are closed by the journal's interrupted-turn path.
+    async fn run_batch(&self, calls: &[ToolCall], limit: u32) -> Vec<ToolResult> {
+        let (scope, mut started) = BatchScope::new(calls);
+        crate::batch::with_scope(Arc::clone(&scope), async {
+            let mut in_flight = FuturesUnordered::new();
+            let mut results: Vec<Option<ToolResult>> = calls.iter().map(|_| None).collect();
+            let mut next = 0usize;
+            let mut waiting: Option<usize> = None;
+
+            loop {
+                while waiting.is_none()
+                    && next < calls.len()
+                    && in_flight.len() < usize::try_from(limit).unwrap_or(usize::MAX)
+                {
+                    let index = next;
+                    next += 1;
+                    match self.tools.get(&calls[index].name) {
+                        Some(tool) => {
+                            let call = calls[index].clone();
+                            in_flight.push(Box::pin(async move {
+                                (index, tool.execute_with_call(&call).await)
+                            }));
+                            waiting = Some(index);
+                        }
+                        None => {
+                            results[index] = Some(ToolResult::error(
+                                calls[index].id.clone(),
+                                format!("unknown tool `{}`", calls[index].name),
+                            ));
+                        }
+                    }
+                }
+
+                if in_flight.is_empty() {
+                    break;
+                }
+
+                tokio::select! {
+                    biased;
+                    ticket = started.recv() => {
+                        if let Some(ticket) = ticket
+                            && waiting == Some(ticket)
+                        {
+                            waiting = None;
+                        }
+                    }
+                    completed = in_flight.next() => {
+                        if let Some((index, result)) = completed {
+                            results[index] = Some(result);
+                            if waiting == Some(index) {
+                                waiting = None;
+                            }
+                        }
+                    }
+                }
+            }
+
+            for (index, fallback) in scope.flush_ends().await {
+                results[index] = Some(fallback);
+            }
+
+            results
+                .into_iter()
+                .enumerate()
+                .map(|(index, result)| {
+                    result.unwrap_or_else(|| {
+                        ToolResult::error(
+                            calls[index].id.clone(),
+                            "tool execution was interrupted".to_owned(),
+                        )
+                    })
+                })
+                .collect()
+        })
         .await
     }
 

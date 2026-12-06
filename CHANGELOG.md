@@ -3,6 +3,46 @@
 Notable changes to Jessica. Older release notes are published on GitHub
 Releases.
 
+## v0.15.0 — 2026-12-06
+
+Theme: sibling child agents and replayable child traces.
+
+### Added
+
+- `[delegation].max_concurrent_children` (default `1`) runs the
+  `delegate_task` calls from one assistant message as a bounded concurrent
+  batch. Calls start in call order within the limit; the parent records all
+  `tool_call_started` events first, then emits `child_session_ended` and
+  `tool_call_finished` in call order after the batch settles. A single child
+  timeout or failure only fails that call, while parent cancellation closes
+  every open child. The shared parent token and tool-call budgets still apply.
+- `trace verify --replay` now replays nested delegated child lanes from their
+  own recorded `session_started.messages` and child events, comparing each lane
+  with the same deterministic replay engine used for parent attempts. Lanes
+  ending `completed`, in a provider error, or on the max-rounds budget are
+  replayed event for event. A cancelled lane, a tool-call-limit stop, a lane
+  missing a reproducible terminal, or a lane truncated mid-round makes the turn
+  `replay.status: "partial"` and exits `1`, with every child's status shown in
+  text and JSON. A divergent child event makes the turn invalid. A trace
+  without child-agent evidence keeps the existing report shape.
+
+### Fixed
+
+- A parent turn that is cancelled or fails now closes every open
+  child-session bracket in the journal before the parent `session_ended`,
+  using the child's recorded terminal when available and `cancelled`
+  otherwise. Late child evidence after the synthetic closure is dropped once,
+  so cancellation no longer leaves a trace that fails its own child-bracket
+  integrity check.
+
+### Compatibility
+
+- The only frozen-API change is the additive, explicitly approved
+  `DelegationLimits.max_concurrent_children` field. `jessica-core` is
+  unchanged, and the rest of the `jessica-engine` public API is unchanged.
+- No new third-party crates. Trace schema 4 remains current and readable
+  (versions 1 through 4); turns without child evidence behave as before.
+
 ## v0.14.0 — 2026-12-06
 
 Theme: diagnosable failures and a releasable install path.
