@@ -1157,9 +1157,9 @@ Workspace scope 是 canonical workspace path 的 SHA-256 前 16 位十六进制�
 - 子 Agent 共享父 provider 和 token budget，可能触发父轮次取消；
 - 超时或取消的孩子如果缺少 terminal 证据，验证器只在父子计数一致且确实取消时接受。
 
-### 13.1 同级多子 Agent 与子轨迹 replay 的证据契约（v0.15.0 设计，尚未实现）
+### 13.1 同级多子 Agent 与子轨迹 replay 的证据契约（v0.15.0 设计；13.2 已实现，13.3/13.4 尚未实现）
 
-> 本节是 Task 13.1 的设计产出，先于 13.2–13.4 的实现；当前代码尚未具备下述并发与 replay 行为。
+> 本节是 Task 13.1 的设计产出。13.2 的闭合路径已于 2026-12-06 在 journal 落地；13.3 的并发治理与 13.4 的 replay 行为尚未实现。
 
 批边界：只有同一 assistant 消息内全部 tool call 都是 `delegate_task`、数量 ≥ 2 且并发上限 ≥ 2 时进入并发批；其余（单调用、混合 delegate/native、并发上限 1）保持现有顺序路径。depth 恒为 1，隔离面与工具收窄不变。
 

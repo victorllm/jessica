@@ -87,6 +87,8 @@ struct JournalState {
     closed: bool,
     /// Child lifecycle and trajectory state keyed by `(child_session, call_id)`.
     children: BTreeMap<(SessionId, String), ChildBracket>,
+    /// Monotonic start order for child brackets.
+    next_child_ordinal: u64,
 }
 
 /// One delegated child's journal bracket.
@@ -99,16 +101,60 @@ struct ChildBracket {
     trajectory_ended: bool,
     /// Whether the parent's `child_session_ended` was recorded.
     parent_ended: bool,
+    /// Start order used to synthesize closures deterministically.
+    started_ordinal: u64,
+    /// Whether the journal closed the bracket because the parent ended
+    /// abnormally, rather than the child executor reporting its own end.
+    synthesized: bool,
+    /// Terminal reason recorded by the child's own `session_ended`.
+    trajectory_reason: Option<SessionEndReason>,
+    /// Completed model rounds observed in child evidence.
+    rounds: u32,
+    /// Started tool calls observed in child evidence.
+    tool_calls: u32,
+    /// Finished tool calls whose result was an error.
+    tool_errors: u32,
+    /// Whether the child stopped on `maximum tool calls` before announcing the
+    /// offending call.
+    tool_call_limit_hit: bool,
+}
+
+impl ChildBracket {
+    /// Builds the parent-side terminal event for this child.
+    ///
+    /// The reason is the child's own recorded terminal when it had one.
+    /// Otherwise the child was dropped mid-run and `Cancelled` is the only
+    /// honest report. The counts mirror the verifier's rules: completed
+    /// rounds, started tool calls, error results, and the unannounced call
+    /// that tripped the child's tool-call limit.
+    fn synthesized_end(&self, child_session_id: &SessionId, call_id: &str) -> AgentEvent {
+        let reason = self
+            .trajectory_reason
+            .unwrap_or(SessionEndReason::Cancelled);
+        let limit_extra = u32::from(self.tool_call_limit_hit && reason == SessionEndReason::Error);
+        AgentEvent::ChildSessionEnded {
+            child_session_id: child_session_id.clone(),
+            call_id: call_id.to_owned(),
+            reason,
+            rounds: self.rounds,
+            tool_calls: self.tool_calls.saturating_add(limit_extra),
+            tool_errors: self.tool_errors,
+        }
+    }
 }
 
 /// One attributed agent event ready for the writer.
 struct PreparedEvent {
+    /// Trace envelopes written immediately before `trace`.
+    ///
+    /// These are journal-synthesized closures; they are trace-only and never
+    /// broadcast, but they must be durably ordered before the parent event
+    /// that made them necessary.
+    before: Vec<TraceEvent>,
     /// Trace envelope carrying the event and its attribution.
     trace: TraceEvent,
     /// Legacy mirror for session-scoped events.
     legacy: Option<(SessionId, AgentEvent)>,
-    /// Whether the event ends the current attempt.
-    clear_current: bool,
 }
 
 /// Attempt currently receiving session-scoped events.
@@ -145,6 +191,21 @@ enum JournalCommand {
         legacy: Option<Box<(SessionId, AgentEvent)>>,
         /// Acknowledges the write when the caller must wait for it.
         ack: Option<Ack>,
+    },
+    /// Records synthesized trace-only entries before one traced event.
+    ///
+    /// A single command keeps the synthesized child closures and the parent
+    /// terminal event in one queue position: the writer cannot interleave
+    /// another event between them, and acquiring the queue permit before
+    /// mutating journal state makes a dropped emitter leave no half-closed
+    /// bracket behind.
+    TraceBatch {
+        /// Synthesized trace-only entries, in write order.
+        before: Vec<TraceEvent>,
+        /// Final trace entry to append.
+        trace: Box<TraceEvent>,
+        /// Session-scoped legacy event for the final entry.
+        legacy: Option<Box<(SessionId, AgentEvent)>>,
     },
     /// Closes the turn trace.
     Finish {
@@ -478,17 +539,26 @@ impl TurnJournal {
     }
 
     /// Attributes and enqueues one agent event.
+    ///
+    /// A queue permit is acquired before the journal state is prepared. The
+    /// preparation and the enqueue then run without an await point in between,
+    /// so dropping the emitter can never leave state that claims an event the
+    /// writer never received. This matters most for child brackets: a bracket
+    /// that looked closed while its terminal event was lost would be
+    /// unverifiable.
     async fn record_agent_event(&self, event: AgentEvent) -> Result<(), RecorderError> {
         if !self.enabled {
             return Ok(());
         }
+        let Some(permit) = self.reserve_command().await? else {
+            return Ok(());
+        };
 
-        let PreparedEvent {
-            trace,
-            legacy,
-            clear_current,
-        } = match self.prepare_event(&event) {
-            Ok(prepared) => prepared,
+        let prepared = match self.prepare_event(&event) {
+            Ok(Some(prepared)) => prepared,
+            // A late duplicate lifecycle event for a bracket the journal
+            // already synthesized is dropped without touching the trace.
+            Ok(None) => return Ok(()),
             Err(cause) => {
                 // A completed turn rejects late events without retroactively
                 // marking the committed trace as failed.
@@ -498,17 +568,26 @@ impl TurnJournal {
                 return Err(integrity(cause));
             }
         };
+        let PreparedEvent {
+            before,
+            trace,
+            legacy,
+        } = prepared;
 
-        self.send_agent_command(JournalCommand::Trace {
-            trace: Box::new(trace),
-            legacy: legacy.map(Box::new),
-            ack: None,
-        })
-        .await?;
-
-        if clear_current {
-            self.lock_state().current = None;
-        }
+        let command = if before.is_empty() {
+            JournalCommand::Trace {
+                trace: Box::new(trace),
+                legacy: legacy.map(Box::new),
+                ack: None,
+            }
+        } else {
+            JournalCommand::TraceBatch {
+                before,
+                trace: Box::new(trace),
+                legacy: legacy.map(Box::new),
+            }
+        };
+        permit.send(command);
         Ok(())
     }
 
@@ -516,7 +595,9 @@ impl TurnJournal {
     ///
     /// Child events are trace-only: they never enter the legacy event log, and
     /// the child's own session has no attempt attribution. The entry is nested
-    /// under the parent attempt and the child session.
+    /// under the parent attempt and the child session. Events that arrive after
+    /// the journal synthesized this bracket's closure are dropped: the runtime
+    /// may lose the race, but the trace must not gain a second terminal.
     async fn record_child_event(
         &self,
         child_session_id: SessionId,
@@ -526,9 +607,13 @@ impl TurnJournal {
         if !self.enabled {
             return Ok(());
         }
+        let Some(permit) = self.reserve_command().await? else {
+            return Ok(());
+        };
 
         let trace = match self.prepare_child_event(&child_session_id, &call_id, &event) {
-            Ok(trace) => trace,
+            Ok(Some(trace)) => trace,
+            Ok(None) => return Ok(()),
             Err(cause) => {
                 if !self.lock_state().closed {
                     self.fail_integrity(cause.clone(), true);
@@ -537,22 +622,32 @@ impl TurnJournal {
             }
         };
 
-        self.send_agent_command(JournalCommand::Trace {
+        permit.send(JournalCommand::Trace {
             trace: Box::new(trace),
             legacy: None,
             ack: None,
-        })
-        .await
+        });
+        Ok(())
     }
 
     /// Builds the trace envelope for one child event.
+    ///
+    /// Returns `Ok(None)` when the event belongs to a bracket the journal
+    /// already closed after an abnormal parent end. Such events lose a race
+    /// with cancellation; they must not reopen or duplicate the bracket.
     fn prepare_child_event(
         &self,
         child_session_id: &SessionId,
         call_id: &str,
         event: &AgentEvent,
-    ) -> Result<TraceEvent, String> {
+    ) -> Result<Option<TraceEvent>, String> {
         let mut state = self.lock_state();
+        let key = (child_session_id.clone(), call_id.to_owned());
+        if let Some(bracket) = state.children.get(&key)
+            && bracket.synthesized
+        {
+            return Ok(None);
+        }
         if state.closed {
             return Err("the turn trace is already closed".to_owned());
         }
@@ -572,7 +667,6 @@ impl TurnJournal {
                 "child session `{child_session_id}` emitted an event with no active parent session"
             )
         })?;
-        let key = (child_session_id.clone(), call_id.to_owned());
         let bracket = state.children.get_mut(&key).ok_or_else(|| {
             format!(
                 "child session `{child_session_id}` for call `{call_id}` emitted an event \
@@ -612,7 +706,7 @@ impl TurnJournal {
                 }
                 bracket.trajectory_started = true;
             }
-            AgentEvent::SessionEnded { session_id, .. } => {
+            AgentEvent::SessionEnded { session_id, reason } => {
                 if session_id != child_session_id {
                     return Err(format!(
                         "child session `{child_session_id}` ended as `{session_id}`"
@@ -630,6 +724,7 @@ impl TurnJournal {
                     ));
                 }
                 bracket.trajectory_ended = true;
+                bracket.trajectory_reason = Some(*reason);
             }
             AgentEvent::ChildSessionStarted { .. }
             | AgentEvent::ChildSessionEnded { .. }
@@ -648,10 +743,28 @@ impl TurnJournal {
                          event outside its session bracket: {event:?}"
                     ));
                 }
+                match event {
+                    AgentEvent::RoundFinished { .. } => {
+                        bracket.rounds = bracket.rounds.saturating_add(1);
+                    }
+                    AgentEvent::ToolCallStarted { .. } => {
+                        bracket.tool_calls = bracket.tool_calls.saturating_add(1);
+                    }
+                    AgentEvent::ToolCallFinished { result } if result.is_error => {
+                        bracket.tool_errors = bracket.tool_errors.saturating_add(1);
+                    }
+                    AgentEvent::Error { message }
+                        if message.starts_with("maximum tool calls (")
+                            && message.ends_with(") exceeded") =>
+                    {
+                        bracket.tool_call_limit_hit = true;
+                    }
+                    _ => {}
+                }
             }
         }
 
-        Ok(TraceEvent::new(
+        Ok(Some(TraceEvent::new(
             turn_id,
             Some(bracket.parent.attempt),
             Some(child_session_id.clone()),
@@ -659,12 +772,28 @@ impl TurnJournal {
                 call_id: call_id.to_owned(),
                 event: event.clone(),
             },
-        ))
+        )))
     }
 
     /// Builds the trace envelope and legacy mirror for one event.
-    fn prepare_event(&self, event: &AgentEvent) -> Result<PreparedEvent, String> {
+    fn prepare_event(&self, event: &AgentEvent) -> Result<Option<PreparedEvent>, String> {
         let mut state = self.lock_state();
+        // A duplicate parent-side end for a bracket the journal already
+        // synthesized is dropped, even after the turn closed: the runtime may
+        // lose the cancellation race, but the trace must not gain a second
+        // terminal.
+        if let AgentEvent::ChildSessionEnded {
+            child_session_id,
+            call_id,
+            ..
+        } = event
+            && let Some(bracket) = state
+                .children
+                .get(&(child_session_id.clone(), call_id.clone()))
+            && bracket.synthesized
+        {
+            return Ok(None);
+        }
         if state.closed {
             return Err("the turn trace is already closed".to_owned());
         }
@@ -692,7 +821,8 @@ impl TurnJournal {
                 let session_id = state.attempts.get(attempt).cloned().ok_or_else(|| {
                     format!("acceptance failure for attempt {attempt} has no attributed session")
                 })?;
-                Ok(PreparedEvent {
+                Ok(Some(PreparedEvent {
+                    before: Vec::new(),
                     trace: TraceEvent::new(
                         turn_id,
                         Some(*attempt),
@@ -702,8 +832,7 @@ impl TurnJournal {
                         },
                     ),
                     legacy: None,
-                    clear_current: false,
-                })
+                }))
             }
             AgentEvent::SessionStarted { session_id, .. } => {
                 let attempt = attempt_for_session(&state, session_id).ok_or_else(|| {
@@ -721,7 +850,8 @@ impl TurnJournal {
                     attempt,
                     session_id: session_id.clone(),
                 });
-                Ok(PreparedEvent {
+                Ok(Some(PreparedEvent {
+                    before: Vec::new(),
                     trace: TraceEvent::new(
                         turn_id,
                         Some(attempt),
@@ -731,10 +861,11 @@ impl TurnJournal {
                         },
                     ),
                     legacy: Some((session_id.clone(), event.clone())),
-                    clear_current: false,
-                })
+                }))
             }
-            AgentEvent::SessionEnded { session_id, .. } => {
+            AgentEvent::SessionEnded {
+                session_id, reason, ..
+            } => {
                 let attempt = attempt_for_session(&state, session_id).ok_or_else(|| {
                     format!("session `{session_id}` ended without an attributed attempt")
                 })?;
@@ -746,17 +877,51 @@ impl TurnJournal {
                         current.session_id
                     ));
                 }
-                if let Some((key, _)) = state.children.iter().find(|(_, bracket)| {
-                    bracket.parent.attempt == attempt
-                        && bracket.parent.session_id == *session_id
-                        && !bracket.parent_ended
-                }) {
+                let mut open: Vec<(u64, (SessionId, String))> = state
+                    .children
+                    .iter()
+                    .filter(|(_, bracket)| {
+                        bracket.parent.attempt == attempt
+                            && bracket.parent.session_id == *session_id
+                            && !bracket.parent_ended
+                    })
+                    .map(|(key, bracket)| (bracket.started_ordinal, key.clone()))
+                    .collect();
+                open.sort_by_key(|(ordinal, _)| *ordinal);
+                let normal = matches!(
+                    reason,
+                    SessionEndReason::Completed | SessionEndReason::AcceptanceFailed
+                );
+                if normal && let Some((_, key)) = open.first() {
                     return Err(format!(
                         "session `{session_id}` ended while child `{}` from call `{}` was still open",
                         key.0, key.1
                     ));
                 }
-                Ok(PreparedEvent {
+                let mut before = Vec::new();
+                if !normal {
+                    // A cancelled or failed parent drops its in-flight
+                    // children before they can emit their own terminal event.
+                    // Close each open bracket exactly once, in start order,
+                    // with the reason the child already recorded or with
+                    // cancellation. Never invent normal completion.
+                    for (_, key) in open {
+                        if let Some(bracket) = state.children.get_mut(&key) {
+                            let synthesized = bracket.synthesized_end(&key.0, &key.1);
+                            bracket.parent_ended = true;
+                            bracket.synthesized = true;
+                            before.push(TraceEvent::new(
+                                turn_id.clone(),
+                                Some(attempt),
+                                Some(session_id.clone()),
+                                TracePayload::Agent { event: synthesized },
+                            ));
+                        }
+                    }
+                }
+                state.current = None;
+                Ok(Some(PreparedEvent {
+                    before,
                     trace: TraceEvent::new(
                         turn_id,
                         Some(attempt),
@@ -766,8 +931,7 @@ impl TurnJournal {
                         },
                     ),
                     legacy: Some((session_id.clone(), event.clone())),
-                    clear_current: true,
-                })
+                }))
             }
             // Audit facts describe work whose observable effects already reach
             // the legacy log through the surrounding tool events. Replay does
@@ -778,7 +942,8 @@ impl TurnJournal {
                     .current
                     .clone()
                     .ok_or_else(|| "an event arrived with no active session".to_owned())?;
-                Ok(PreparedEvent {
+                Ok(Some(PreparedEvent {
+                    before: Vec::new(),
                     trace: TraceEvent::new(
                         turn_id,
                         Some(current.attempt),
@@ -788,8 +953,7 @@ impl TurnJournal {
                         },
                     ),
                     legacy: None,
-                    clear_current: false,
-                })
+                }))
             }
             AgentEvent::ContextCompressed {
                 provider_call,
@@ -811,7 +975,8 @@ impl TurnJournal {
                     .current
                     .clone()
                     .ok_or_else(|| "an event arrived with no active session".to_owned())?;
-                Ok(PreparedEvent {
+                Ok(Some(PreparedEvent {
+                    before: Vec::new(),
                     trace: TraceEvent::new(
                         turn_id,
                         Some(current.attempt),
@@ -821,8 +986,7 @@ impl TurnJournal {
                         },
                     ),
                     legacy: None,
-                    clear_current: false,
-                })
+                }))
             }
             AgentEvent::ChildSessionStarted {
                 child_session_id,
@@ -838,6 +1002,8 @@ impl TurnJournal {
                         "child session `{child_session_id}` for call `{call_id}` started twice"
                     ));
                 }
+                let started_ordinal = state.next_child_ordinal;
+                state.next_child_ordinal = state.next_child_ordinal.saturating_add(1);
                 state.children.insert(
                     key,
                     ChildBracket {
@@ -845,9 +1011,17 @@ impl TurnJournal {
                         trajectory_started: false,
                         trajectory_ended: false,
                         parent_ended: false,
+                        started_ordinal,
+                        synthesized: false,
+                        trajectory_reason: None,
+                        rounds: 0,
+                        tool_calls: 0,
+                        tool_errors: 0,
+                        tool_call_limit_hit: false,
                     },
                 );
-                Ok(PreparedEvent {
+                Ok(Some(PreparedEvent {
+                    before: Vec::new(),
                     trace: TraceEvent::new(
                         turn_id,
                         Some(current.attempt),
@@ -857,8 +1031,7 @@ impl TurnJournal {
                         },
                     ),
                     legacy: None,
-                    clear_current: false,
-                })
+                }))
             }
             AgentEvent::ChildSessionEnded {
                 child_session_id,
@@ -866,19 +1039,17 @@ impl TurnJournal {
                 reason,
                 ..
             } => {
+                let key = (child_session_id.clone(), call_id.clone());
                 let current = state
                     .current
                     .clone()
                     .ok_or_else(|| "an event arrived with no active session".to_owned())?;
-                let bracket = state
-                    .children
-                    .get_mut(&(child_session_id.clone(), call_id.clone()))
-                    .ok_or_else(|| {
-                        format!(
-                            "child session `{child_session_id}` for call `{call_id}` ended \
+                let bracket = state.children.get_mut(&key).ok_or_else(|| {
+                    format!(
+                        "child session `{child_session_id}` for call `{call_id}` ended \
                              without a matching start"
-                        )
-                    })?;
+                    )
+                })?;
                 if bracket.parent_ended {
                     return Err(format!(
                         "child session `{child_session_id}` for call `{call_id}` ended twice"
@@ -909,7 +1080,8 @@ impl TurnJournal {
                     ));
                 }
                 bracket.parent_ended = true;
-                Ok(PreparedEvent {
+                Ok(Some(PreparedEvent {
+                    before: Vec::new(),
                     trace: TraceEvent::new(
                         turn_id,
                         Some(bracket.parent.attempt),
@@ -919,15 +1091,15 @@ impl TurnJournal {
                         },
                     ),
                     legacy: None,
-                    clear_current: false,
-                })
+                }))
             }
             _ => {
                 let current = state
                     .current
                     .clone()
                     .ok_or_else(|| "an event arrived with no active session".to_owned())?;
-                Ok(PreparedEvent {
+                Ok(Some(PreparedEvent {
+                    before: Vec::new(),
                     trace: TraceEvent::new(
                         turn_id,
                         Some(current.attempt),
@@ -937,8 +1109,7 @@ impl TurnJournal {
                         },
                     ),
                     legacy: Some((current.session_id, event.clone())),
-                    clear_current: false,
-                })
+                }))
             }
         }
     }
@@ -971,27 +1142,23 @@ impl TurnJournal {
         })
     }
 
-    /// Enqueues a high-volume agent event, waiting for capacity when needed.
+    /// Reserves a queue slot before an event is prepared.
     ///
-    /// The wait ignores the cancellation token: a cancelled turn may still
-    /// emit its terminal event, and an observer-gap failure still records the
-    /// producer tail. Waiting is safe because the independent writer keeps
-    /// draining the queue; if it has stopped, the closed channel reports that
-    /// immediately instead of dropping the event.
-    async fn send_agent_command(&self, command: JournalCommand) -> Result<(), RecorderError> {
+    /// Reserving first makes preparation and enqueueing atomic with respect to
+    /// the producer: once bracket state is updated, the matching trace command
+    /// is guaranteed to occupy the slot even if the emitting future is dropped
+    /// while waiting for capacity. Waiting ignores the cancellation token for
+    /// the same reason a cancelled turn must still emit its terminal event; if
+    /// the writer has stopped, the closed channel reports that immediately.
+    async fn reserve_command(
+        &self,
+    ) -> Result<Option<mpsc::Permit<'_, JournalCommand>>, RecorderError> {
         let Some(sender) = &self.sender else {
-            return Ok(());
+            return Ok(None);
         };
-        match sender.try_send(command) {
-            Ok(()) => Ok(()),
-            Err(mpsc::error::TrySendError::Full(command)) => {
-                sender.send(command).await.map_err(|_| {
-                    let cause = "the journal writer is not running".to_owned();
-                    self.fail_integrity(cause.clone(), true);
-                    integrity(cause)
-                })
-            }
-            Err(mpsc::error::TrySendError::Closed(_)) => {
+        match sender.reserve().await {
+            Ok(permit) => Ok(Some(permit)),
+            Err(_) => {
                 let cause = "the journal writer is not running".to_owned();
                 self.fail_integrity(cause.clone(), true);
                 Err(integrity(cause))
@@ -1136,6 +1303,35 @@ async fn writer_loop(
                         }
                         break;
                     }
+                }
+            }
+            JournalCommand::TraceBatch {
+                before,
+                trace,
+                legacy,
+            } => {
+                let mut failure = None;
+                for entry in before {
+                    if let Err(error) = journal.record_traced(entry, None).await {
+                        failure = Some(error);
+                        break;
+                    }
+                }
+                if failure.is_none()
+                    && let Err(error) = journal
+                        .record_traced(*trace, legacy.map(|legacy| *legacy))
+                        .await
+                {
+                    failure = Some(error);
+                }
+                if let Some(error) = failure {
+                    record_failure(
+                        &shared,
+                        &cancel,
+                        format!("failed to record an event for the turn trace: {error}"),
+                        true,
+                    );
+                    break;
                 }
             }
             JournalCommand::Finish {
@@ -2585,7 +2781,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_parent_session_cannot_end_while_its_child_is_open() {
+    async fn a_completed_parent_session_cannot_end_while_its_child_is_open() {
         let (_recorder, journal, parent, child) = journal_with_parent_session().await;
         let sink = journal.sink().expect("sink");
         let child_sink = journal.child_sink().expect("child sink");
@@ -2605,16 +2801,441 @@ mod tests {
         let error = sink
             .emit(AgentEvent::SessionEnded {
                 session_id: parent,
-                reason: SessionEndReason::Cancelled,
+                reason: SessionEndReason::Completed,
             })
             .await
-            .expect_err("the parent must wait for its child");
+            .expect_err("a completed parent must wait for its child");
 
         assert!(
             error.to_string().contains("was still open"),
             "unexpected error: {error}"
         );
         journal.shutdown();
+    }
+
+    /// Finds the parent-side child terminal recorded for `call_id`.
+    fn parent_child_end(
+        records: &[RecordedEntry],
+        call_id: &str,
+    ) -> (usize, TraceEvent, AgentEvent) {
+        records
+            .iter()
+            .enumerate()
+            .find_map(|(index, (trace, _))| match &trace.payload {
+                TracePayload::Agent {
+                    event:
+                        event @ AgentEvent::ChildSessionEnded {
+                            call_id: recorded, ..
+                        },
+                } if recorded == call_id => Some((index, trace.clone(), event.clone())),
+                _ => None,
+            })
+            .expect("a parent-side child terminal must be recorded")
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_parent_synthesizes_the_child_terminal_before_its_own_end() {
+        let (recorder, journal, parent, child) = journal_with_parent_session().await;
+        let sink = journal.sink().expect("sink");
+        let child_sink = journal.child_sink().expect("child sink");
+        open_child_bracket(&sink, &child).await;
+        child_sink
+            .emit(
+                child.clone(),
+                "parent-call".to_owned(),
+                AgentEvent::SessionStarted {
+                    session_id: child.clone(),
+                    messages: Vec::new(),
+                },
+            )
+            .await
+            .expect("child start");
+        child_sink
+            .emit(
+                child.clone(),
+                "parent-call".to_owned(),
+                AgentEvent::RoundStarted { round: 1 },
+            )
+            .await
+            .expect("round start");
+        child_sink
+            .emit(
+                child.clone(),
+                "parent-call".to_owned(),
+                AgentEvent::ModelDelta {
+                    text: "partial".to_owned(),
+                },
+            )
+            .await
+            .expect("partial model output");
+
+        // The parent is cancelled while the child model round is in flight;
+        // the child runtime is dropped before it can emit its own terminal.
+        sink.emit(AgentEvent::SessionEnded {
+            session_id: parent.clone(),
+            reason: SessionEndReason::Cancelled,
+        })
+        .await
+        .expect("a cancelled parent must close its open child");
+        journal
+            .finish_turn(SessionEndReason::Cancelled)
+            .await
+            .expect("the synthesized closure satisfies the open-child check");
+        journal.shutdown();
+
+        let records = recorder.records();
+        let (index, trace, event) = parent_child_end(&records, "parent-call");
+        assert_eq!(trace.attempt, Some(1));
+        assert_eq!(trace.session_id.as_ref(), Some(&parent));
+        match event {
+            AgentEvent::ChildSessionEnded {
+                child_session_id,
+                reason,
+                rounds,
+                tool_calls,
+                tool_errors,
+                ..
+            } => {
+                assert_eq!(child_session_id, child);
+                assert_eq!(reason, SessionEndReason::Cancelled);
+                assert_eq!(
+                    (rounds, tool_calls, tool_errors),
+                    (0, 0, 0),
+                    "an interrupted model round has no finished evidence"
+                );
+            }
+            other => panic!("unexpected child terminal: {other:?}"),
+        }
+        let parent_end = records
+            .iter()
+            .position(|(trace, _)| {
+                matches!(
+                    &trace.payload,
+                    TracePayload::Agent {
+                        event: AgentEvent::SessionEnded {
+                            session_id,
+                            reason: SessionEndReason::Cancelled,
+                        }
+                    } if *session_id == parent
+                )
+            })
+            .expect("the parent terminal event");
+        assert!(
+            index < parent_end,
+            "the synthesized child end must precede the parent end"
+        );
+        assert!(
+            journal.integrity_failure().is_none(),
+            "a cancelled close is not an integrity failure"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_parent_counts_the_child_tool_call_that_was_in_flight() {
+        let (recorder, journal, parent, child) = journal_with_parent_session().await;
+        let sink = journal.sink().expect("sink");
+        let child_sink = journal.child_sink().expect("child sink");
+        open_child_bracket(&sink, &child).await;
+        child_sink
+            .emit(
+                child.clone(),
+                "parent-call".to_owned(),
+                AgentEvent::SessionStarted {
+                    session_id: child.clone(),
+                    messages: Vec::new(),
+                },
+            )
+            .await
+            .expect("child start");
+        child_sink
+            .emit(
+                child.clone(),
+                "parent-call".to_owned(),
+                AgentEvent::RoundStarted { round: 1 },
+            )
+            .await
+            .expect("round start");
+        child_sink
+            .emit(
+                child.clone(),
+                "parent-call".to_owned(),
+                AgentEvent::RoundFinished {
+                    round: 1,
+                    usage: None,
+                },
+            )
+            .await
+            .expect("round finish");
+        child_sink
+            .emit(
+                child.clone(),
+                "parent-call".to_owned(),
+                AgentEvent::ToolCallStarted {
+                    call: ToolCall::new("child-call", "echo", serde_json::json!({})),
+                },
+            )
+            .await
+            .expect("tool call start");
+
+        // The tool future is dropped with the cancellation: no result and no
+        // child terminal event reach the journal.
+        sink.emit(AgentEvent::SessionEnded {
+            session_id: parent.clone(),
+            reason: SessionEndReason::Cancelled,
+        })
+        .await
+        .expect("a cancelled parent must close its open child");
+        journal
+            .finish_turn(SessionEndReason::Cancelled)
+            .await
+            .expect("the synthesized closure satisfies the open-child check");
+        journal.shutdown();
+
+        let records = recorder.records();
+        let (_, trace, event) = parent_child_end(&records, "parent-call");
+        assert_eq!(trace.session_id.as_ref(), Some(&parent));
+        match event {
+            AgentEvent::ChildSessionEnded {
+                reason,
+                rounds,
+                tool_calls,
+                tool_errors,
+                ..
+            } => {
+                assert_eq!(reason, SessionEndReason::Cancelled);
+                assert_eq!(
+                    (rounds, tool_calls, tool_errors),
+                    (1, 1, 0),
+                    "the finished round and the in-flight tool call are evidence"
+                );
+            }
+            other => panic!("unexpected child terminal: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn an_errored_parent_keeps_the_child_reason_and_limit_evidence() {
+        let (recorder, journal, parent, child) = journal_with_parent_session().await;
+        let sink = journal.sink().expect("sink");
+        let child_sink = journal.child_sink().expect("child sink");
+        open_child_bracket(&sink, &child).await;
+        child_sink
+            .emit(
+                child.clone(),
+                "parent-call".to_owned(),
+                AgentEvent::SessionStarted {
+                    session_id: child.clone(),
+                    messages: Vec::new(),
+                },
+            )
+            .await
+            .expect("child start");
+        child_sink
+            .emit(
+                child.clone(),
+                "parent-call".to_owned(),
+                AgentEvent::RoundStarted { round: 1 },
+            )
+            .await
+            .expect("round start");
+        child_sink
+            .emit(
+                child.clone(),
+                "parent-call".to_owned(),
+                AgentEvent::RoundFinished {
+                    round: 1,
+                    usage: None,
+                },
+            )
+            .await
+            .expect("round finish");
+        child_sink
+            .emit(
+                child.clone(),
+                "parent-call".to_owned(),
+                AgentEvent::ToolCallStarted {
+                    call: ToolCall::new("child-call", "echo", serde_json::json!({})),
+                },
+            )
+            .await
+            .expect("tool call start");
+        child_sink
+            .emit(
+                child.clone(),
+                "parent-call".to_owned(),
+                AgentEvent::ToolCallFinished {
+                    result: ToolResult::error("child-call", "denied"),
+                },
+            )
+            .await
+            .expect("tool call failure");
+        child_sink
+            .emit(
+                child.clone(),
+                "parent-call".to_owned(),
+                AgentEvent::Error {
+                    message: "maximum tool calls (1) exceeded".to_owned(),
+                },
+            )
+            .await
+            .expect("child budget error");
+        child_sink
+            .emit(
+                child.clone(),
+                "parent-call".to_owned(),
+                AgentEvent::SessionEnded {
+                    session_id: child.clone(),
+                    reason: SessionEndReason::Error,
+                },
+            )
+            .await
+            .expect("child terminal");
+
+        // The parent fails after the child recorded its own terminal reason.
+        sink.emit(AgentEvent::Error {
+            message: "provider failed".to_owned(),
+        })
+        .await
+        .expect("parent error");
+        sink.emit(AgentEvent::SessionEnded {
+            session_id: parent.clone(),
+            reason: SessionEndReason::Error,
+        })
+        .await
+        .expect("a failed parent must close its open child");
+        journal
+            .finish_turn(SessionEndReason::Error)
+            .await
+            .expect("the synthesized closure satisfies the open-child check");
+        journal.shutdown();
+
+        let records = recorder.records();
+        let (_, trace, event) = parent_child_end(&records, "parent-call");
+        assert_eq!(trace.session_id.as_ref(), Some(&parent));
+        match event {
+            AgentEvent::ChildSessionEnded {
+                reason,
+                rounds,
+                tool_calls,
+                tool_errors,
+                ..
+            } => {
+                assert_eq!(reason, SessionEndReason::Error);
+                assert_eq!(
+                    (rounds, tool_calls, tool_errors),
+                    (1, 2, 1),
+                    "the tool-limit evidence adds the rejected call"
+                );
+            }
+            other => panic!("unexpected child terminal: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn late_child_evidence_after_a_synthesized_closure_is_discarded() {
+        let (recorder, journal, parent, child) = journal_with_parent_session().await;
+        let sink = journal.sink().expect("sink");
+        let child_sink = journal.child_sink().expect("child sink");
+        open_child_bracket(&sink, &child).await;
+        child_sink
+            .emit(
+                child.clone(),
+                "parent-call".to_owned(),
+                AgentEvent::SessionStarted {
+                    session_id: child.clone(),
+                    messages: Vec::new(),
+                },
+            )
+            .await
+            .expect("child start");
+        child_sink
+            .emit(
+                child.clone(),
+                "parent-call".to_owned(),
+                AgentEvent::RoundStarted { round: 1 },
+            )
+            .await
+            .expect("round start");
+        sink.emit(AgentEvent::SessionEnded {
+            session_id: parent.clone(),
+            reason: SessionEndReason::Cancelled,
+        })
+        .await
+        .expect("a cancelled parent must close its open child");
+        let before_late = recorder.records().len();
+
+        // The dropped child may still win a race and emit after the journal
+        // synthesized its closure; those entries must not reopen nor duplicate
+        // the bracket.
+        child_sink
+            .emit(
+                child.clone(),
+                "parent-call".to_owned(),
+                AgentEvent::RoundStarted { round: 2 },
+            )
+            .await
+            .expect("late child evidence is dropped, not rejected");
+        child_sink
+            .emit(
+                child.clone(),
+                "parent-call".to_owned(),
+                AgentEvent::SessionEnded {
+                    session_id: child.clone(),
+                    reason: SessionEndReason::Completed,
+                },
+            )
+            .await
+            .expect("a late child terminal is dropped, not rejected");
+        sink.emit(AgentEvent::ChildSessionEnded {
+            child_session_id: child.clone(),
+            call_id: "parent-call".to_owned(),
+            reason: SessionEndReason::Completed,
+            rounds: 1,
+            tool_calls: 0,
+            tool_errors: 0,
+        })
+        .await
+        .expect("a duplicate parent-side end is dropped, not rejected");
+
+        assert_eq!(
+            recorder.records().len(),
+            before_late,
+            "dropped entries must not reach the writer"
+        );
+        journal
+            .finish_turn(SessionEndReason::Cancelled)
+            .await
+            .expect("the synthesized closure still satisfies the open-child check");
+        // A duplicate parent-side end stays harmless even after the turn
+        // closed: it is dropped instead of being reported as a closed-trace
+        // violation.
+        sink.emit(AgentEvent::ChildSessionEnded {
+            child_session_id: child.clone(),
+            call_id: "parent-call".to_owned(),
+            reason: SessionEndReason::Completed,
+            rounds: 0,
+            tool_calls: 0,
+            tool_errors: 0,
+        })
+        .await
+        .expect("a duplicate end after closure is dropped");
+        journal.shutdown();
+
+        let records = recorder.records();
+        assert_eq!(
+            records
+                .iter()
+                .filter(|(trace, _)| match &trace.payload {
+                    TracePayload::Agent {
+                        event: AgentEvent::ChildSessionEnded { call_id, .. },
+                    } => call_id == "parent-call",
+                    _ => false,
+                })
+                .count(),
+            1,
+            "the bracket must close exactly once"
+        );
+        assert!(journal.integrity_failure().is_none());
     }
 
     #[tokio::test]

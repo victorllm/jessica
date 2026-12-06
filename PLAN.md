@@ -3317,6 +3317,12 @@ Task 13.1 设计记录（2026-12-06，仅文档；未改任何代码或冻结 AP
 - 闭合必须发生在 journal `finish_turn` 判定“open child”之前，且按事件顺序写入 trace；不得把未完成的 child 伪造成 `Completed`，不得让 `finish_turn` 因父取消而拒绝收尾。
 - 行为测试：父在 child 模型轮中取消；父在 child 工具执行中取消；父因 provider 错误失败；三种情况都满足 trace verify 的 bracket/count 约束，且 child replay 结果为 `unsupported` 而非 `ok`。
 
+完成记录（2026-12-06，实际耗时约 40 分钟；跨上下文压缩恢复，未精确计时）：13.2 在 `jessica-engine/src/journal.rs` 内实现唯一闭合路径，未改 `jessica-core`/`jessica-engine` 公共 API、未新增依赖、未改 trace schema（保持 v4）。`JournalState` 新增按 `(child_session, call_id)` 的 `ChildBracket` 与 start 序，记录 child 自有轨迹的 start/end/reason，以及 `RoundFinished`、`ToolCallStarted`、error `ToolCallFinished` 与 tool-call-limit 证据。父 attempt 的 `SessionEnded` 若 reason 不是 `Completed`/`AcceptanceFailed`，`prepare_event` 在放行 parent `SessionEnded` 前按 start 序为每个 open child 合成 parent 侧 `ChildSessionEnded`：reason 取 child 已记录 terminal，否则 `Cancelled`；计数与 `trace verify` 一致（finished rounds、started calls、error results，child terminal 为 `Error` 且命中 tool-call limit 时补 1 call），绝不伪造 `Completed`。合成闭合与 parent 结束作为同一 `JournalCommand::TraceBatch` 入队：先在 `reserve_command` 取得队列 permit，再在无 await 的临界区内更新 journal 状态并 `permit.send`，因此被取消的 emitter 不会留下“状态已闭合但事件未入队”的半闭合 bracket；合成在 parent `SessionEnded` 入队时即置 `parent_ended=true`，`finish_turn` 的 open-child 检查保留为最后防线，但父取消不再触发它。`Completed`/`AcceptanceFailed` 下仍有 open child 仍是完整性错误。合成后迟到的同一 bracket child 事件与重复 parent 侧 end 一律丢弃（返回成功、不写 trace），未合成的普通重复 end 仍报错。
+
+测试：journal 新增 4 个行为测试（父取消于 child 模型轮、父取消于 child 工具执行、父失败保留 child 真实 reason 与 tool-limit 计数、合成后迟到证据丢弃且恰好闭合一次），并把既有 open-child 测试改为只拒绝 `Completed`；新增 `jessica-cli/tests/child_closure_e2e.rs` 3 个端到端场景，均经真实 `TurnJournal` + SQLite `EventRecorder` 记录后运行编译出的 `jessica trace verify`：取消于 child 模型轮、取消于 child 工具执行、父 provider 错误失败。三者都断言 bracket 顺序（start < 合成 end < parent end、唯一 end、合成后无 child 证据）与 counts（`(0,0,0)`、`(1,1,0)`、`(0,0,0)`），并从 `ChildAgent` 车道重建 child 会话后断言 `replay_session` 返回 `MissingSessionEnd`（证据级 unsupported，而非 ok）；取消场景额外断言 `trace verify --turn --replay` 以 “was cancelled” 拒绝并输出 `replay: unsupported`，失败场景断言父 trace 的 `--replay` 仍为 ok。
+
+偏离：provider 错误场景在 journal 边界建模为“delegate 外层超时丢弃 child → 下一次 provider 调用失败”，因为 parent tool timeout 后父仍以 `Completed` 收尾的完整运行时路径属于 13.1 已登记的 Deferred，本 Task 只覆盖非正常父终止。child replay 的 CLI `unsupported` 呈现属于 13.4，本 Task 以引擎 `replay_session` 的证据级断言证明“非 ok”。验收：`cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace` 通过；`cargo tree -p jessica-engine --edges normal` 仅 core/runtime/harness/memory；`cargo run -p jessica-engine --example governed_turn` 通过。
+
 ### Task 13.3：同级多子 Agent 并发治理（G1 批准后执行）
 
 范围：
@@ -3353,7 +3359,7 @@ Phase 13 非目标：
 | Task | 内容 | 状态 |
 | --- | --- | --- |
 | 13.1 | 设计与证据契约 | ☑（2026-12-06，仅文档） |
-| 13.2 | 父取消/超时下的子生命周期闭合 | ☐ |
+| 13.2 | 父取消/超时下的子生命周期闭合 | ☑（2026-12-06） |
 | 13.3 | 同级多子 Agent 并发治理（G1） | ☐（阻塞于 G1） |
 | 13.4 | 子轨迹 replay 与 verify | ☐ |
 | 13.5 | 验收与发布 v0.15.0 | ☐（等待授权） |
