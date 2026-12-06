@@ -3367,6 +3367,8 @@ Task 13.1 设计记录（2026-12-06，仅文档；未改任何代码或冻结 AP
 - 更新 README/Arch/CHANGELOG；版本升至 `0.15.0`；由用户授权后发布并回读资产。
 - 兼容性：trace v1–v4 可读；无 child 的 turn 行为不变。
 
+发布准备（2026-12-06，用户指令“执行13.5”按 Task 范围授权发布）：workspace 版本 `0.14.0` → `0.15.0`（根 `Cargo.toml` 与 `Cargo.lock` 的 9 个成员）；`cargo build --release --locked -p jessica-cli` 成功，`target/release/jessica --version` 输出 `jessica 0.15.0`。`CHANGELOG.md` 新增 v0.15.0：`max_concurrent_children` 有界并发批、父取消/失败时的 child bracket 闭合、child 车道 replay 与 `partial`，以及兼容性说明。README 补充并发批语义与 `trace verify --replay` 的 child/`partial` 行为；Arch 状态快照与版本单一来源更新为 `0.15.0`。兼容性由全量测试覆盖：trace v1–v4 可读、无 child 证据的 turn 行为不变。验收：`cargo fmt --check` 通过；`cargo clippy --workspace --all-targets -- -D warnings` 通过；`cargo test --workspace --locked` 1289 passed, 0 failed, 2 ignored；`cargo tree -p jessica-engine --edges normal` 仅 core/harness/memory/runtime；`cargo run -p jessica-engine --example governed_turn` 12 durable events；`RUSTDOCFLAGS="-D warnings" cargo doc -p jessica-engine --no-deps` 通过。
+
 Phase 13 非目标：
 
 - 不实现递归/多层子 Agent（depth > 1）、子 Agent 之间的通信或共享记忆。

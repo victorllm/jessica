@@ -1,6 +1,6 @@
 # Jessica 架构（当前实现）
 
-> 状态快照：2026-12-06，对应 workspace 版本 `0.14.0`。
+> 状态快照：2026-12-06，对应 workspace 版本 `0.15.0`。
 >
 > 除第 13 节末尾明确标注为“v0.15.0 设计（尚未实现）”的子节外，本文只描述**已经落地并可验收**的架构，不描述未来计划。`README.md` 面向使用与行为说明，`PLAN.md` 面向任务与进度，本文面向代码结构与运行时数据流。若三者冲突，以代码与验收测试为准。
 
@@ -76,7 +76,7 @@ Jessica 是一个确定性 Rust Agent 运行时，核心目标不是让模型“
 
 ## 3. Workspace 与依赖方向
 
-Workspace 使用 `resolver = "2"`，版本单一来源为根 `Cargo.toml` 的 `[workspace.package] version = "0.14.0"`。
+Workspace 使用 `resolver = "2"`，版本单一来源为根 `Cargo.toml` 的 `[workspace.package] version = "0.15.0"`。
 
 | Crate | 角色 | 允许的内部依赖 | 关键实现依赖 |
 | --- | --- | --- | --- |

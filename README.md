@@ -792,6 +792,16 @@ child cannot reach a tool the parent did not expose or start a nested
 delegation. A request for a name outside the parent's exposed set fails before
 any child provider request is made.
 
+Several `delegate_task` calls in one assistant message can run as a bounded
+concurrent batch when `[delegation].max_concurrent_children` is greater than
+`1` (the default is `1`, which keeps the sequential path). Calls start in call
+order within the limit, and the parent records all `tool_call_started` events
+before the batch settles; `child_session_ended` and `tool_call_finished` follow
+in call order. A child timeout or failure only fails its own call, sibling
+children continue, and parent cancellation closes every open child. Siblings
+still share the parent token budget, and the parent `max_tool_calls` budget
+counts each `delegate_task` call once.
+
 Child `bash` and `exec` use the resolved supervisor settings described above,
 including the environment allowlist, deadlines, and output caps. Every child
 tool result passes through the parent turn's result manager, so oversized
@@ -933,18 +943,28 @@ silently skipped. Compression evidence is a replay input, not a replayed
 output: replay applies each recorded summary before the matching provider call,
 validates the reconstructed view, and never calls a provider or re-summarises.
 Unused, duplicate, misplaced, or tampered evidence fails the replay. Nested
-child-agent entries are validated first and then ignored by replay: it never
-executes a delegated child or issues a child provider call, because the parent's
-recorded `delegate_task` tool result already reproduces the delegation boundary. `--all --replay` loads, verifies, and replays one turn at a
-time so memory stays bounded by the largest single trace. A mismatch invalidates
-that turn and the batch continues; an unsupported but otherwise valid trace
-stays `ok` with `replay.status: "unsupported"`, and the run exits `1` naming the
-affected turns. `--expect` requires `--turn` and a 64-character hexadecimal
-digest (case-insensitive); a matching digest leaves the report unchanged, while
-a mismatch adds a `digest_mismatch` problem. Exit code `0` means every selected
+`child_agent` lanes are replayed from their own recorded
+`session_started.messages` and child events, so replay still never executes a
+delegated child or issues a child provider call. A lane is compared event for
+event when it ends `completed`, in a provider error, or on the max-rounds
+budget. A cancelled lane, a tool-call-limit stop, a lane missing a reproducible
+terminal, or a lane truncated mid-round cannot be reproduced: the parent attempt
+may still replay, but the turn reports `replay.status: "partial"` with each
+child's status and exits `1` (a missing terminal at a complete round boundary is
+compared only as a recorded prefix and remains unsupported). A divergent child
+lane invalidates the turn. Traces with only lifecycle child evidence and no
+`child_agent` lanes keep the earlier behavior. `--all --replay` loads, verifies,
+and replays one turn at a time so memory stays bounded by the largest single
+trace. A mismatch invalidates that turn and the batch continues; an unsupported
+but otherwise valid trace stays `ok` with `replay.status: "unsupported"`, a
+parent-replayed trace with unsupported child lanes stays `ok` with
+`replay.status: "partial"`, and the run exits `1` naming the affected turns.
+`--expect` requires `--turn` and a 64-character hexadecimal digest
+(case-insensitive); a matching digest leaves the report unchanged, while a
+mismatch adds a `digest_mismatch` problem. Exit code `0` means every selected
 trace passed; `1` means an invalid trace, an unallowed open trace, an unknown
-turn, a replay mismatch, an unreplayable trace, or a storage/configuration
-error. `--json` emits a stable report with `report_version: 3`, per-turn
+turn, a replay mismatch, an unreplayable or partially replayable trace, or a
+storage/configuration error. `--json` emits a stable report with `report_version: 3`, per-turn
 statuses, per-turn `digest`, optional replay results, and machine-readable
 problem kinds.
 
