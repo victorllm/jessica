@@ -1,6 +1,6 @@
 # Jessica 架构（当前实现）
 
-> 状态快照：2026-11-29，对应 workspace 版本 `0.13.0`。
+> 状态快照：2026-12-06，对应 workspace 版本 `0.14.0`。
 >
 > 本文只描述**已经落地并可验收**的架构，不描述未来计划。`README.md` 面向使用与行为说明，`PLAN.md` 面向任务与进度，本文面向代码结构与运行时数据流。若三者冲突，以代码与验收测试为准。
 
@@ -76,7 +76,7 @@ Jessica 是一个确定性 Rust Agent 运行时，核心目标不是让模型“
 
 ## 3. Workspace 与依赖方向
 
-Workspace 使用 `resolver = "2"`，版本单一来源为根 `Cargo.toml` 的 `[workspace.package] version = "0.13.0"`。
+Workspace 使用 `resolver = "2"`，版本单一来源为根 `Cargo.toml` 的 `[workspace.package] version = "0.14.0"`。
 
 | Crate | 角色 | 允许的内部依赖 | 关键实现依赖 |
 | --- | --- | --- | --- |
@@ -1036,7 +1036,7 @@ Provider 在启动时只包一次可靠性层；不会在轮次或子 Agent 中�
 
 ### 10.1.2 上下文预算与压缩
 
-`[context]` 描述单个 provider 请求的窗口，独立于 `[budget].max_tokens`（后者约束一轮累计 token）。默认 `enabled = false`。启用且该 turn 有 trace sink 时，engine 在每个 provider 调用前做保守估算：
+`[context]` 描述单个 provider 请求的窗口，独立于 `[budget].max_tokens`（后者约束一轮累计 token）。运行时空缺该段时 `enabled = false`；`install.sh` 新生成的 `harness.toml` 显式启用并设置 128k 窗口，两者不是同一默认值。启用且该 turn 有 trace sink 时，engine 在每个 provider 调用前做保守估算：
 
 - 每条消息、每个 tool call 与 tool schema 有固定开销，文本按 UTF-8 字节近似（每 token 3 字节），tool 参数与 schema 也计入；
 - 估算用 provider 报告的 prompt token 在本轮校正，系数夹在 0.25–4.0；
@@ -1194,6 +1194,7 @@ Jessica 只实现**稳定 ACP v1 over stdio**，stdout 专用于 newline-delimit
 - 上限来自 `[acp]`：session 数、prompt 字节数、历史消息数和历史字节数；裁剪只移除最旧的完整 user turn；
 - 权限请求固定 300 秒超时，只提供 `allow_once` / `reject_once`，超时不授权；
 - 顶层 `delegate_task` 请求一次权限，子工具不再请求；
+- 失败 prompt 返回固定的 `-32603`：`error.data.reason` 为 `provider_output_truncated` / `acceptance_failed` / `internal`，并携带 `sessionId` 与 `turnId`；截断消息提示 `ANTHROPIC_MAX_TOKENS`，provider 原始消息、prompt、工具参数与凭据不进入响应；
 - 关闭、断连、进程终止会取消并有限 drain 活跃 prompt。
 
 明确不支持：

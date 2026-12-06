@@ -3258,9 +3258,16 @@ cargo test --workspace
 
 完成标准：fmt/clippy/test 全绿；Release workflow 成功；资产报告 `jessica 0.14.0`；release notes 使用 CHANGELOG 内容。
 
+发布准备（2026-12-06，用户已授权发布）：
+
+- workspace 版本 `0.13.0` → `0.14.0`（根 `Cargo.toml` 与 `Cargo.lock` 的 9 个成员）；`cargo build --release --locked -p jessica-cli` 成功，`target/release/jessica --version` 输出 `jessica 0.14.0`。
+- `CHANGELOG.md` 新增 v0.14.0：`ANTHROPIC_MAX_TOKENS`、截断治理、ACP 失败分类、`install.sh --binary`、安装模板默认启用 `[context]`、兼容性说明。
+- README 增加 ACP prompt 失败分类说明，并澄清 `[context]` 运行时空缺为关闭、安装模板默认启用；Arch 更新为 2026-12-06 / `0.14.0`，同步 ACP 错误分类与 `[context]` 默认值说明。
+- 验收：`cargo fmt --check` 通过；`cargo clippy --workspace --all-targets -- -D warnings` 通过；`cargo test --workspace` 1266 passed, 0 failed, 2 ignored；release binary 版本一致。
+
 | Task | 内容 | 状态 |
 | --- | --- | --- |
-| H2.2 | 发布 v0.14.0 | ☐（等待用户授权） |
+| H2.2 | 发布 v0.14.0 | ☐（发布准备完成，等待合并与 tag） |
 
 v0.14.0 非目标：不实现多子 Agent、不扩展 trace schema、不引入新第三方 crate、不改 ACP stop reason 语义。
 
