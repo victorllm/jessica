@@ -977,6 +977,7 @@ fn parse_trace_verify_args(
     let mut all = false;
     let mut json = false;
     let mut allow_open = false;
+    let mut allow_pruned = false;
     let mut replay = false;
     let mut expect = None;
 
@@ -1014,6 +1015,7 @@ fn parse_trace_verify_args(
             "--all" => all = true,
             "--json" => json = true,
             "--allow-open" => allow_open = true,
+            "--allow-pruned" => allow_pruned = true,
             "--replay" => replay = true,
             _ => {
                 return Err(CliError::InvalidTraceCommand {
@@ -1051,6 +1053,7 @@ fn parse_trace_verify_args(
         selection,
         json,
         allow_open,
+        allow_pruned,
         replay,
         expect,
     }))
@@ -1065,6 +1068,8 @@ fn parse_trace_digest_args(
     let mut turn = None;
     let mut all = false;
     let mut json = false;
+    let mut include_pruned = false;
+    let mut allow_pruned = false;
 
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -1085,6 +1090,8 @@ fn parse_trace_digest_args(
             }
             "--all" => all = true,
             "--json" => json = true,
+            "--include-pruned" => include_pruned = true,
+            "--allow-pruned" => allow_pruned = true,
             _ => {
                 return Err(CliError::InvalidTraceCommand {
                     message: format!("unexpected `trace digest` argument `{arg}`"),
@@ -1096,12 +1103,22 @@ fn parse_trace_digest_args(
     if all && turn.is_some() {
         return Err(CliError::TraceSelectionConflict);
     }
+    if include_pruned && !all {
+        return Err(CliError::InvalidTraceCommand {
+            message: "`--include-pruned` requires `--all`".to_owned(),
+        });
+    }
     let selection = match (turn, all) {
         (Some(turn), false) => TraceSelection::Turn(turn),
         (None, true) => TraceSelection::All,
         _ => return Err(CliError::MissingTraceSelection),
     };
-    Ok(Some(TraceCommand::Digest { selection, json }))
+    Ok(Some(TraceCommand::Digest {
+        selection,
+        json,
+        include_pruned,
+        allow_pruned,
+    }))
 }
 
 /// Parses the arguments following `trace export`.
@@ -1637,6 +1654,9 @@ fn print_trace_usage() {
          --json            Emit the stable JSON report instead of text\n\
          --allow-open      Treat traces without `turn_ended` as verified (with --all;\n\
          \x20                 not with --replay)\n\
+         --allow-pruned    Accept tombstoned turns as verified and skip their replay\n\
+         --include-pruned  Include tombstones and the full-state lifecycle digest\n\
+         \x20                 (trace digest --all only)\n\
          --replay          Re-run each fresh or resumed attempt with recorded inputs\n\
          \x20                 and require the event sequence to match (verify only)\n\
          --expect <digest> Require a turn chain digest (verify) or the bundle\n\
@@ -1951,6 +1971,7 @@ mod tests {
                 selection: TraceSelection::All,
                 json: false,
                 allow_open: false,
+                allow_pruned: false,
                 replay: false,
                 expect: None,
             },
@@ -2004,6 +2025,7 @@ mod tests {
                 selection: TraceSelection::Turn("turn-a".to_owned()),
                 json: true,
                 allow_open: false,
+                allow_pruned: false,
                 replay: false,
                 expect: None,
             })
@@ -2016,6 +2038,7 @@ mod tests {
                 selection: TraceSelection::All,
                 json: true,
                 allow_open: true,
+                allow_pruned: false,
                 replay: false,
                 expect: None,
             })
@@ -2028,6 +2051,7 @@ mod tests {
                 selection: TraceSelection::Turn("turn-b".to_owned()),
                 json: false,
                 allow_open: false,
+                allow_pruned: false,
                 replay: false,
                 expect: None,
             })
@@ -2042,6 +2066,7 @@ mod tests {
                 selection: TraceSelection::Turn("turn-c".to_owned()),
                 json: true,
                 allow_open: false,
+                allow_pruned: false,
                 replay: true,
                 expect: None,
             })
@@ -2054,6 +2079,7 @@ mod tests {
                 selection: TraceSelection::All,
                 json: true,
                 allow_open: false,
+                allow_pruned: false,
                 replay: true,
                 expect: None,
             })
@@ -2068,6 +2094,8 @@ mod tests {
             Some(TraceCommand::Digest {
                 selection: TraceSelection::Turn("turn-a".to_owned()),
                 json: true,
+                include_pruned: false,
+                allow_pruned: false,
             })
         );
 
@@ -2077,6 +2105,8 @@ mod tests {
             Some(TraceCommand::Digest {
                 selection: TraceSelection::All,
                 json: false,
+                include_pruned: false,
+                allow_pruned: false,
             })
         );
 
@@ -2086,6 +2116,8 @@ mod tests {
             Some(TraceCommand::Digest {
                 selection: TraceSelection::Turn("turn-b".to_owned()),
                 json: false,
+                include_pruned: false,
+                allow_pruned: false,
             })
         );
     }
@@ -2107,6 +2139,7 @@ mod tests {
                 selection: TraceSelection::Turn("turn-a".to_owned()),
                 json: false,
                 allow_open: false,
+                allow_pruned: false,
                 replay: false,
                 expect: Some(lowercase.clone()),
             })
@@ -2123,6 +2156,7 @@ mod tests {
                 selection: TraceSelection::Turn("turn-b".to_owned()),
                 json: false,
                 allow_open: false,
+                allow_pruned: false,
                 replay: false,
                 expect: Some(lowercase),
             })

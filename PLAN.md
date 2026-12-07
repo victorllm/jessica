@@ -3538,6 +3538,20 @@ Task 14.1 设计记录（2026-12-07，仅文档；用户指令“开始 v0.16.0 
 - `trace verify --replay`：pruned turn 为 `unsupported` 并给出稳定原因；`--all --replay` 的批量汇总与退出码覆盖 pruned。
 - 行为测试：文本/JSON/退出码、v1/v2 bundle、篡改 tombstone 可检测、无 tombstone 时输出形状不变、pruned turn 不会被静默省略。
 
+完成记录（2026-12-07，实际耗时未精确计时）：
+
+实现：
+
+- `jessica-memory`：新增 `lifecycle_digest`（domain `jessica.trace.lifecycle.v1`，按 turn id 排序、长度前缀编码 live digest 与 tombstone 字段）与 `EventStore::trace_lifecycle_digest`；`TraceTombstone`/`tombstone kind` 作为公共存储 API 暴露。
+- `jessica-cli`：`TraceStatus` 增加 `Pruned`；`TurnVerification` 增加可选 `tombstone` 详情；`trace verify --turn` 对 tombstone 输出 kind/original_digest/last_seq/created_at/removed_at/reason/released_bytes，默认 exit 1，`--allow-pruned` 接受；`--all` 合并 live heads 与 tombstones，有 tombstone 时报告 `report_version: 4` 与 `summary.pruned`，无 tombstone 时保持原有形状与版本 3；`--replay` 对 pruned 返回 `unsupported`（reason `evidence was pruned`），`--allow-pruned` 时结构通过并跳过 replay。
+- `trace digest`：默认 `--all` 保持 live-only `jessica.trace.digest.v1` 契约；新增 `--include-pruned`（仅 `--all`）输出 tombstone 数组、`lifecycle_digest` 与 `jessica.trace.lifecycle.v1`，`report_version: 2`；默认 `--all` 发现 tombstone 时在 stderr 明确提示被排除；`--turn` 指向 tombstone 时默认 exit 1，`--allow-pruned` 接受。
+- bundle：`TraceBundle` 增加可选 `tombstones`；有 tombstone 时写 `bundle_version: 2` / `jessica.trace.bundle.v2`，聚合使用 `lifecycle_digest`；无 tombstone 仍写 v1。`verify-bundle` 同时接受 v1/v2，v2 重建 live chain 后与 bundle tombstones 一起计算聚合，pruned 行计入报告与 `summary.pruned`；`--expect` 对 v2 聚合生效。`trace export --turn <pruned>` 明确拒绝并提示 `--all`；`trace export --all` 导出 tombstone。
+- 测试：新增 3 个 CLI e2e 场景（pruned verify/replay/`--allow-pruned`、pruned digest/`--include-pruned`/full-state digest、v2 bundle 导出/离线验证/篡改 tombstone/`--expect`/pruned single export 拒绝）；既有 `trace_bundle_e2e`、`trace_verify_e2e`、lifecycle e2e 全部通过。
+
+偏离/说明：计划中的“新增可选 `pruned` 数组”改为把 pruned 行放进 `turns` 并附 `tombstone` 字段；无 tombstone 时 JSON 形状和 `report_version: 3` 完全不变，有 tombstone 时 `report_version: 4`，因此审计不会静默遗漏。`trace digest --all` 默认仍只输出 live digest（保持旧契约），但会在 stderr 提示被排除的 tombstone 数量；`--include-pruned` 明确输出 full-state digest。v2 bundle 的聚合 digest 复用 lifecycle digest domain，不另建 bundle v2 domain；合法 v2 bundle 的结构验证退出 0，`--allow-pruned` 不是 bundle 验证的前置条件。`--include-pruned` 只在 `--all` 下允许。
+
+验收：`cargo fmt --check` 通过；`cargo clippy --workspace --all-targets -- -D warnings` 通过；`cargo test --workspace --locked` 通过（1309 passed, 0 failed, 2 ignored）。
+
 ### Task 14.6：验收与发布 v0.16.0
 
 范围：
@@ -3552,7 +3566,7 @@ Task 14.1 设计记录（2026-12-07，仅文档；用户指令“开始 v0.16.0 
 | 14.2 | 审计可用性、干净收尾与文件权限 | ☑（2026-12-07） |
 | 14.3 | turn 级 prune 与 tombstone（G2） | ☑（2026-12-07） |
 | 14.4 | turn/session 级 forget（G2） | ☑（2026-12-07） |
-| 14.5 | verify/digest/bundle/replay 的 pruned 语义 | ☐ |
+| 14.5 | verify/digest/bundle/replay 的 pruned 语义 | ☑（2026-12-07） |
 | 14.6 | 验收与发布 v0.16.0 | ☐ |
 
 Phase 14 优先级与拆分说明：

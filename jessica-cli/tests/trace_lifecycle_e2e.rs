@@ -337,6 +337,374 @@ fn prune_never_deletes_an_open_turn() {
 }
 
 #[test]
+fn verify_and_replay_report_pruned_evidence() {
+    let workspace = TempDir::new("pruned-verify");
+    let database = workspace.path.join("events.db");
+    let config = write_config(&workspace.path);
+    {
+        let mut store = EventStore::open(&database).expect("store should open");
+        seed_closed_turn(&mut store, "turn-a", "session-a", 1_000);
+        seed_closed_turn(&mut store, "turn-b", "session-b", 2_000);
+    }
+    let pruned = run_cli(
+        &workspace.path,
+        &config,
+        &["trace", "prune", "--keep", "1", "--yes", "--json"],
+    );
+    assert!(pruned.status.success());
+
+    let refused = run_cli(
+        &workspace.path,
+        &config,
+        &["trace", "verify", "--turn", "turn-a", "--json"],
+    );
+    assert!(!refused.status.success());
+    let report = parse_json(&refused);
+    assert_eq!(report["report_version"], 4);
+    assert_eq!(report["turns"][0]["status"], "pruned");
+    assert_eq!(report["turns"][0]["tombstone"]["kind"], "pruned");
+    assert_eq!(
+        report["turns"][0]["tombstone"]["original_digest"]
+            .as_str()
+            .expect("digest")
+            .len(),
+        64
+    );
+    assert_eq!(report["summary"]["pruned"], 1);
+
+    let allowed = run_cli(
+        &workspace.path,
+        &config,
+        &[
+            "trace",
+            "verify",
+            "--turn",
+            "turn-a",
+            "--allow-pruned",
+            "--json",
+        ],
+    );
+    assert!(
+        allowed.status.success(),
+        "allow-pruned should accept the tombstone: {}",
+        String::from_utf8_lossy(&allowed.stderr)
+    );
+
+    let all_refused = run_cli(
+        &workspace.path,
+        &config,
+        &["trace", "verify", "--all", "--json"],
+    );
+    assert!(!all_refused.status.success());
+    let report = parse_json(&all_refused);
+    assert_eq!(report["summary"]["pruned"], 1);
+    let all_allowed = run_cli(
+        &workspace.path,
+        &config,
+        &["trace", "verify", "--all", "--allow-pruned", "--json"],
+    );
+    assert!(all_allowed.status.success());
+
+    let replay_refused = run_cli(
+        &workspace.path,
+        &config,
+        &["trace", "verify", "--turn", "turn-a", "--replay", "--json"],
+    );
+    assert!(!replay_refused.status.success());
+    let report = parse_json(&replay_refused);
+    assert_eq!(report["turns"][0]["replay"]["status"], "unsupported");
+    assert!(
+        report["turns"][0]["replay"]["reason"]
+            .as_str()
+            .expect("reason")
+            .contains("pruned")
+    );
+    let replay_allowed = run_cli(
+        &workspace.path,
+        &config,
+        &[
+            "trace",
+            "verify",
+            "--turn",
+            "turn-a",
+            "--replay",
+            "--allow-pruned",
+            "--json",
+        ],
+    );
+    assert!(
+        replay_allowed.status.success(),
+        "allow-pruned should skip pruned replay: {}",
+        String::from_utf8_lossy(&replay_allowed.stderr)
+    );
+
+    let batch_refused = run_cli(
+        &workspace.path,
+        &config,
+        &["trace", "verify", "--all", "--replay", "--json"],
+    );
+    assert!(!batch_refused.status.success());
+    assert!(
+        String::from_utf8_lossy(&batch_refused.stderr).contains("cannot be replay-verified"),
+        "stderr: {}",
+        String::from_utf8_lossy(&batch_refused.stderr)
+    );
+    let batch_allowed = run_cli(
+        &workspace.path,
+        &config,
+        &[
+            "trace",
+            "verify",
+            "--all",
+            "--replay",
+            "--allow-pruned",
+            "--json",
+        ],
+    );
+    assert!(batch_allowed.status.success());
+}
+
+#[test]
+fn digest_reports_pruned_and_full_state_evidence() {
+    let workspace = TempDir::new("pruned-digest");
+    let database = workspace.path.join("events.db");
+    let config = write_config(&workspace.path);
+    {
+        let mut store = EventStore::open(&database).expect("store should open");
+        seed_closed_turn(&mut store, "turn-a", "session-a", 1_000);
+        seed_closed_turn(&mut store, "turn-b", "session-b", 2_000);
+    }
+    let pruned = run_cli(
+        &workspace.path,
+        &config,
+        &["trace", "prune", "--keep", "1", "--yes", "--json"],
+    );
+    assert!(pruned.status.success());
+
+    let refused = run_cli(
+        &workspace.path,
+        &config,
+        &["trace", "digest", "--turn", "turn-a", "--json"],
+    );
+    assert!(!refused.status.success());
+    let report = parse_json(&refused);
+    assert_eq!(report["report_version"], 2);
+    assert_eq!(report["pruned"][0]["turn_id"], "turn-a");
+    assert_eq!(
+        report["pruned"][0]["original_digest"]
+            .as_str()
+            .expect("digest")
+            .len(),
+        64
+    );
+    let allowed = run_cli(
+        &workspace.path,
+        &config,
+        &[
+            "trace",
+            "digest",
+            "--turn",
+            "turn-a",
+            "--allow-pruned",
+            "--json",
+        ],
+    );
+    assert!(allowed.status.success());
+
+    let live_only = run_cli(
+        &workspace.path,
+        &config,
+        &["trace", "digest", "--all", "--json"],
+    );
+    assert!(
+        live_only.status.success(),
+        "live digest must succeed: {}",
+        String::from_utf8_lossy(&live_only.stderr)
+    );
+    let report = parse_json(&live_only);
+    assert_eq!(report["turns"].as_array().expect("turns").len(), 1);
+    assert!(report.get("pruned").is_none());
+    assert!(report.get("lifecycle_digest").is_none());
+    assert!(
+        String::from_utf8_lossy(&live_only.stderr).contains("pruned turn(s) are excluded"),
+        "stderr: {}",
+        String::from_utf8_lossy(&live_only.stderr)
+    );
+
+    let full = run_cli(
+        &workspace.path,
+        &config,
+        &["trace", "digest", "--all", "--include-pruned", "--json"],
+    );
+    assert!(
+        full.status.success(),
+        "full-state digest must succeed: {}",
+        String::from_utf8_lossy(&full.stderr)
+    );
+    let report = parse_json(&full);
+    assert_eq!(report["report_version"], 2);
+    assert_eq!(report["pruned"].as_array().expect("pruned").len(), 1);
+    assert_eq!(
+        report["lifecycle_digest"]
+            .as_str()
+            .expect("lifecycle digest")
+            .len(),
+        64
+    );
+    assert_eq!(
+        report["lifecycle_digest_format"],
+        "jessica.trace.lifecycle.v1"
+    );
+
+    let text = run_cli(
+        &workspace.path,
+        &config,
+        &["trace", "digest", "--all", "--include-pruned"],
+    );
+    let stdout = String::from_utf8_lossy(&text.stdout);
+    assert!(stdout.contains("turn-a\tpruned\t"), "stdout: {stdout}");
+    assert!(stdout.contains("lifecycle\t"), "stdout: {stdout}");
+}
+
+#[test]
+fn export_and_verify_bundle_v2_with_tombstones() {
+    let workspace = TempDir::new("pruned-bundle");
+    let database = workspace.path.join("events.db");
+    let config = write_config(&workspace.path);
+    {
+        let mut store = EventStore::open(&database).expect("store should open");
+        seed_closed_turn(&mut store, "turn-a", "session-a", 1_000);
+        seed_closed_turn(&mut store, "turn-b", "session-b", 2_000);
+    }
+    let pruned = run_cli(
+        &workspace.path,
+        &config,
+        &["trace", "prune", "--keep", "1", "--yes", "--json"],
+    );
+    assert!(pruned.status.success());
+
+    let bundle = workspace.path.join("evidence.json");
+    let exported = run_cli(
+        &workspace.path,
+        &config,
+        &[
+            "trace",
+            "export",
+            "--all",
+            "--out",
+            bundle.to_str().expect("utf-8 path"),
+        ],
+    );
+    let stdout = String::from_utf8_lossy(&exported.stdout);
+    assert!(
+        exported.status.success(),
+        "export must succeed\nstdout:\n{stdout}\nstderr:\n{}",
+        String::from_utf8_lossy(&exported.stderr)
+    );
+    assert!(stdout.contains("and 1 tombstone(s)"), "stdout: {stdout}");
+    let parsed: Value =
+        serde_json::from_slice(&std::fs::read(&bundle).expect("bundle should read"))
+            .expect("bundle should be JSON");
+    assert_eq!(parsed["bundle_version"], 2);
+    assert_eq!(parsed["bundle_format"], "jessica.trace.bundle.v2");
+    assert_eq!(parsed["turns"].as_array().expect("turns").len(), 1);
+    assert_eq!(
+        parsed["tombstones"].as_array().expect("tombstones").len(),
+        1
+    );
+    let aggregate = parsed["aggregate_digest"]
+        .as_str()
+        .expect("aggregate")
+        .to_owned();
+
+    let verified = run_cli(
+        &workspace.path,
+        &config,
+        &[
+            "trace",
+            "verify-bundle",
+            "--bundle",
+            bundle.to_str().expect("utf-8 path"),
+            "--json",
+        ],
+    );
+    assert!(
+        verified.status.success(),
+        "v2 bundle must verify\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&verified.stdout),
+        String::from_utf8_lossy(&verified.stderr)
+    );
+    let report = parse_json(&verified);
+    assert_eq!(report["report_version"], 2);
+    assert_eq!(report["summary"]["pruned"], 1);
+    assert_eq!(report["bundle"]["computed_digest"], aggregate);
+
+    let anchored = run_cli(
+        &workspace.path,
+        &config,
+        &[
+            "trace",
+            "verify-bundle",
+            "--bundle",
+            bundle.to_str().expect("utf-8 path"),
+            "--expect",
+            &aggregate,
+            "--json",
+        ],
+    );
+    assert!(anchored.status.success());
+
+    let mut tampered = parsed;
+    tampered["tombstones"][0]["reason"] = serde_json::json!("tampered");
+    let tampered_path = workspace.path.join("tampered.json");
+    std::fs::write(
+        &tampered_path,
+        serde_json::to_vec_pretty(&tampered).expect("tampered JSON"),
+    )
+    .expect("tampered bundle should write");
+    let rejected = run_cli(
+        &workspace.path,
+        &config,
+        &[
+            "trace",
+            "verify-bundle",
+            "--bundle",
+            tampered_path.to_str().expect("utf-8 path"),
+            "--json",
+        ],
+    );
+    assert!(!rejected.status.success());
+    let report = parse_json(&rejected);
+    assert!(
+        report["bundle"]["problems"]
+            .as_array()
+            .expect("problems")
+            .iter()
+            .any(|problem| problem["kind"] == "digest_mismatch"),
+        "report: {report}"
+    );
+
+    let single = run_cli(
+        &workspace.path,
+        &config,
+        &[
+            "trace",
+            "export",
+            "--turn",
+            "turn-a",
+            "--out",
+            workspace.path.join("single.json").to_str().expect("path"),
+        ],
+    );
+    assert!(!single.status.success());
+    assert!(
+        String::from_utf8_lossy(&single.stderr).contains("was pruned"),
+        "stderr: {}",
+        String::from_utf8_lossy(&single.stderr)
+    );
+}
+
+#[test]
 fn forget_turn_dry_run_apply_and_idempotence() {
     let workspace = TempDir::new("forget-turn");
     let database = workspace.path.join("events.db");

@@ -24,7 +24,7 @@ use jessica_core::trace::{TraceEvent, TracePayload, TraceTurnMode, TurnId};
 use jessica_core::types::{
     AgentEvent, Message, PermissionDecision, Role, SessionEndReason, SessionId, ToolCall,
 };
-use jessica_memory::{EventStore, EventStoreError, StoredTraceTurn, Timestamp};
+use jessica_memory::{EventStore, EventStoreError, StoredTraceTurn, Timestamp, TraceTombstone};
 use jessica_runtime::{
     CHILD_AGENT_SYSTEM_PROMPT, DELEGATE_TASK_TOOL_NAME, parse_delegate_task_args,
 };
@@ -36,8 +36,11 @@ use crate::config::HarnessConfig;
 use crate::trace_lifecycle::{ForgetSelection, PruneSelection};
 use crate::trace_replay::{self, ReplayOutcome, ReplayStatus, ReplayVerification};
 
-/// Version of the JSON report structure.
+/// Version of the JSON report structure without tombstones.
 const REPORT_VERSION: u32 = 3;
+
+/// Version of the JSON report structure when tombstoned turns are included.
+const PRUNED_REPORT_VERSION: u32 = 4;
 
 /// A parsed `trace` subcommand.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -50,6 +53,8 @@ pub(crate) enum TraceCommand {
         json: bool,
         /// Whether open traces are accepted as verified.
         allow_open: bool,
+        /// Whether pruned (tombstoned) turns are accepted as verified.
+        allow_pruned: bool,
         /// Whether to check execution parity with the replay engine.
         replay: bool,
         /// Optional externally recorded chain digest to require.
@@ -61,6 +66,10 @@ pub(crate) enum TraceCommand {
         selection: TraceSelection,
         /// Whether to render the report as JSON.
         json: bool,
+        /// Whether to include tombstones and the full-state digest.
+        include_pruned: bool,
+        /// Whether a pruned single-turn report may exit successfully.
+        allow_pruned: bool,
     },
     /// Exports selected verified traces as a portable evidence bundle.
     Export {
@@ -134,11 +143,39 @@ pub(crate) async fn run_command(
             selection,
             json,
             allow_open,
+            allow_pruned,
             replay,
             expect,
-        } => run_verify(config, root, selection, json, allow_open, replay, expect).await,
-        TraceCommand::Digest { selection, json } => {
-            crate::trace_digest::run_command(config, root, selection, json).await
+        } => {
+            run_verify(
+                config,
+                root,
+                selection,
+                VerifyOptions {
+                    json,
+                    allow_open,
+                    allow_pruned,
+                    replay,
+                    expect,
+                },
+            )
+            .await
+        }
+        TraceCommand::Digest {
+            selection,
+            json,
+            include_pruned,
+            allow_pruned,
+        } => {
+            crate::trace_digest::run_command(
+                config,
+                root,
+                selection,
+                json,
+                include_pruned,
+                allow_pruned,
+            )
+            .await
         }
         TraceCommand::Export {
             selection,
@@ -187,15 +224,28 @@ pub(crate) fn event_store_path(config: &HarnessConfig, root: &Path) -> Result<Pa
 }
 
 /// Runs one `trace verify` invocation.
+/// Options shared by one `trace verify` invocation.
+struct VerifyOptions {
+    json: bool,
+    allow_open: bool,
+    allow_pruned: bool,
+    replay: bool,
+    expect: Option<String>,
+}
+
 async fn run_verify(
     config: &HarnessConfig,
     root: &Path,
     selection: TraceSelection,
-    json: bool,
-    allow_open: bool,
-    replay: bool,
-    expect: Option<String>,
+    options: VerifyOptions,
 ) -> Result<(), CliError> {
+    let VerifyOptions {
+        json,
+        allow_open,
+        allow_pruned,
+        replay,
+        expect,
+    } = options;
     let database = event_store_path(config, root)?;
     if replay && matches!(selection, TraceSelection::All) {
         if allow_open {
@@ -208,7 +258,7 @@ async fn run_verify(
                 message: "`--expect` requires `--turn`".to_owned(),
             });
         }
-        return run_all_replay(&database, json).await;
+        return run_all_replay(&database, json, allow_pruned).await;
     }
     let allow_open_hint = matches!(selection, TraceSelection::All);
 
@@ -259,6 +309,9 @@ async fn run_verify(
         };
         let outcome = replay_outcome(turn, replay_entries).await;
         failure = apply_replay_outcome(turn, outcome);
+        if allow_pruned && turn.status == TraceStatus::Pruned {
+            failure = None;
+        }
         report = TraceVerifyReport::new(report.turns);
     }
 
@@ -270,6 +323,11 @@ async fn run_verify(
         {
             summary.push_str("; rerun with --allow-open to accept open traces");
         }
+        return Err(CliError::TraceVerificationFailed { summary });
+    }
+    if report.summary.pruned > 0 && !allow_pruned {
+        let mut summary = report.summary.line();
+        summary.push_str("; rerun with --allow-pruned to accept removed evidence");
         return Err(CliError::TraceVerificationFailed { summary });
     }
 
@@ -292,23 +350,44 @@ async fn run_verify(
 /// read-only store session. The report is accumulated after every trace's
 /// entries have been dropped, so batch replay remains bounded by the largest
 /// single trace rather than the size of the entire store.
-async fn run_all_replay(database: &Path, json: bool) -> Result<(), CliError> {
+async fn run_all_replay(database: &Path, json: bool, allow_pruned: bool) -> Result<(), CliError> {
     let listing_database = database.to_path_buf();
-    let turn_ids = tokio::task::spawn_blocking(move || -> Result<Vec<String>, EventStoreError> {
-        let store = EventStore::open_audit(&listing_database)?;
-        Ok(store
-            .trace_turns(usize::MAX)?
-            .into_iter()
-            .map(|summary| summary.turn_id().to_string())
-            .collect())
-    })
+    let listed = tokio::task::spawn_blocking(
+        move || -> Result<Vec<(i64, String, Option<TraceTombstone>)>, EventStoreError> {
+            let store = EventStore::open_audit(&listing_database)?;
+            let mut listed = Vec::new();
+            for summary in store.trace_turns(usize::MAX)? {
+                listed.push((
+                    summary.created_at().as_millis(),
+                    summary.turn_id().to_string(),
+                    None,
+                ));
+            }
+            for tombstone in store.trace_tombstones()? {
+                listed.push((
+                    tombstone.original_created_at.as_millis(),
+                    tombstone.turn_id.to_string(),
+                    Some(tombstone),
+                ));
+            }
+            listed.sort_by(|left, right| right.0.cmp(&left.0).then_with(|| right.1.cmp(&left.1)));
+            Ok(listed)
+        },
+    )
     .await
     .map_err(CliError::TraceTask)??;
 
-    let mut turns = Vec::with_capacity(turn_ids.len());
+    let mut turns = Vec::with_capacity(listed.len());
     let mut unsupported = Vec::new();
     let mut partial = Vec::new();
-    for turn_id in turn_ids {
+    for (_, turn_id, tombstone) in listed {
+        if let Some(tombstone) = tombstone {
+            turns.push(pruned_verification(&tombstone));
+            if !allow_pruned {
+                unsupported.push((turn_id, "evidence was pruned".to_owned()));
+            }
+            continue;
+        }
         let loaded = load_verified_turn(database.to_path_buf(), turn_id.clone()).await?;
         let (mut turn, entries) = match loaded {
             Some(loaded) => loaded,
@@ -408,6 +487,7 @@ async fn replay_outcome(
 fn replay_unsupported_reason(status: TraceStatus) -> &'static str {
     match status {
         TraceStatus::Open => "the trace is not closed; `turn_ended` is missing",
+        TraceStatus::Pruned => "evidence was pruned",
         TraceStatus::Ok | TraceStatus::Invalid => {
             "the trace is not valid; fix the reported findings first"
         }
@@ -516,11 +596,14 @@ fn build_report(database: &Path, selection: &TraceSelection) -> Result<BuiltRepo
         TraceSelection::Turn(turn_id) => {
             let requested = TurnId::new(turn_id.clone());
             let (verification, replay_entries) = match load_trace(&store, &requested)? {
-                None => {
-                    return Err(CliError::UnknownTurn {
-                        turn_id: turn_id.clone(),
-                    });
-                }
+                None => match store.trace_tombstone(&requested)? {
+                    Some(tombstone) => (pruned_verification(&tombstone), Vec::new()),
+                    None => {
+                        return Err(CliError::UnknownTurn {
+                            turn_id: turn_id.clone(),
+                        });
+                    }
+                },
                 Some(LoadedTrace::Complete(trace)) => verify_stored_turn(&store, &trace),
                 Some(LoadedTrace::Structural { message }) => {
                     (structural_failure(turn_id.clone(), message), Vec::new())
@@ -532,11 +615,30 @@ fn build_report(database: &Path, selection: &TraceSelection) -> Result<BuiltRepo
             })
         }
         TraceSelection::All => {
-            let summaries = store.trace_turns(usize::MAX)?;
-            let mut turns = Vec::with_capacity(summaries.len());
-            for summary in summaries {
-                let turn_id = summary.turn_id().to_string();
-                match load_trace(&store, summary.turn_id())? {
+            let mut listed = Vec::new();
+            for summary in store.trace_turns(usize::MAX)? {
+                listed.push((
+                    summary.created_at().as_millis(),
+                    summary.turn_id().to_string(),
+                    None,
+                ));
+            }
+            for tombstone in store.trace_tombstones()? {
+                listed.push((
+                    tombstone.original_created_at.as_millis(),
+                    tombstone.turn_id.to_string(),
+                    Some(tombstone),
+                ));
+            }
+            listed.sort_by(|left, right| right.0.cmp(&left.0).then_with(|| right.1.cmp(&left.1)));
+            let mut turns = Vec::with_capacity(listed.len());
+            for (_, turn_id, tombstone) in listed {
+                if let Some(tombstone) = tombstone {
+                    turns.push(pruned_verification(&tombstone));
+                    continue;
+                }
+                let requested = TurnId::new(turn_id.clone());
+                match load_trace(&store, &requested)? {
                     Some(LoadedTrace::Complete(trace)) => {
                         turns.push(verify_stored_turn(&store, &trace).0);
                     }
@@ -597,6 +699,7 @@ pub(crate) fn structural_failure(turn_id: String, message: String) -> TurnVerifi
         status: TraceStatus::Invalid,
         problems: vec![TraceProblem::new(None, "trace_structure", message)],
         replay: None,
+        tombstone: None,
     }
 }
 
@@ -756,6 +859,56 @@ pub(crate) struct TurnVerification {
     pub(crate) problems: Vec<TraceProblem>,
     /// Execution-parity result, present only when `--replay` was requested.
     pub(crate) replay: Option<ReplayVerification>,
+    /// Tombstone details, present only when the turn was pruned/forgotten.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) tombstone: Option<TombstoneReport>,
+}
+
+/// Stable JSON shape of one immutable tombstone.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(crate) struct TombstoneReport {
+    /// `pruned` or `forgotten`.
+    pub(crate) kind: String,
+    /// Digest of the complete chain before deletion.
+    pub(crate) original_digest: String,
+    /// Number of trace entries before deletion.
+    pub(crate) original_last_seq: u64,
+    /// Turn creation timestamp, in milliseconds since the Unix epoch.
+    pub(crate) original_created_at: i64,
+    /// Removal timestamp, in milliseconds since the Unix epoch.
+    pub(crate) removed_at: i64,
+    /// Caller-supplied removal reason.
+    pub(crate) reason: String,
+    /// Payload JSON bytes released from trace and legacy rows.
+    pub(crate) released_bytes: u64,
+}
+
+impl From<&TraceTombstone> for TombstoneReport {
+    fn from(tombstone: &TraceTombstone) -> Self {
+        Self {
+            kind: tombstone.kind.as_str().to_owned(),
+            original_digest: tombstone.original_digest.clone(),
+            original_last_seq: tombstone.original_last_seq,
+            original_created_at: tombstone.original_created_at.as_millis(),
+            removed_at: tombstone.removed_at.as_millis(),
+            reason: tombstone.reason.clone(),
+            released_bytes: tombstone.released_bytes,
+        }
+    }
+}
+
+/// Builds a verification row for a tombstoned turn.
+pub(crate) fn pruned_verification(tombstone: &TraceTombstone) -> TurnVerification {
+    TurnVerification {
+        turn_id: tombstone.turn_id.to_string(),
+        schema_version: None,
+        entries: Some(tombstone.original_last_seq),
+        digest: Some(tombstone.original_digest.clone()),
+        status: TraceStatus::Pruned,
+        problems: Vec::new(),
+        replay: None,
+        tombstone: Some(TombstoneReport::from(tombstone)),
+    }
 }
 
 /// Status of one turn trace.
@@ -768,6 +921,8 @@ pub(crate) enum TraceStatus {
     Open,
     /// The trace failed a structural, semantic, or mirror check.
     Invalid,
+    /// The trace was explicitly removed and only its tombstone remains.
+    Pruned,
 }
 
 impl TraceStatus {
@@ -777,6 +932,7 @@ impl TraceStatus {
             Self::Ok => "ok",
             Self::Open => "open",
             Self::Invalid => "invalid",
+            Self::Pruned => "pruned",
         }
     }
 }
@@ -810,17 +966,31 @@ pub(crate) struct TraceSummary {
     open: usize,
     /// Number of invalid traces.
     invalid: usize,
+    /// Number of tombstoned traces.
+    #[serde(skip_serializing_if = "is_zero")]
+    pruned: usize,
     /// Total findings across invalid traces.
     problems: usize,
+}
+
+fn is_zero(value: &usize) -> bool {
+    *value == 0
 }
 
 impl TraceSummary {
     /// Renders the one-line summary used by text output and errors.
     pub(crate) fn line(self) -> String {
-        format!(
-            "{} turns: {} ok, {} open, {} invalid, {} problems",
-            self.turns, self.ok, self.open, self.invalid, self.problems
-        )
+        if self.pruned == 0 {
+            format!(
+                "{} turns: {} ok, {} open, {} invalid, {} problems",
+                self.turns, self.ok, self.open, self.invalid, self.problems
+            )
+        } else {
+            format!(
+                "{} turns: {} ok, {} open, {} invalid, {} pruned, {} problems",
+                self.turns, self.ok, self.open, self.invalid, self.pruned, self.problems
+            )
+        }
     }
 }
 
@@ -831,6 +1001,7 @@ pub(crate) fn summarize(turns: &[TurnVerification]) -> TraceSummary {
         ok: 0,
         open: 0,
         invalid: 0,
+        pruned: 0,
         problems: 0,
     };
     for turn in turns {
@@ -841,6 +1012,7 @@ pub(crate) fn summarize(turns: &[TurnVerification]) -> TraceSummary {
                 summary.invalid += 1;
                 summary.problems += turn.problems.len();
             }
+            TraceStatus::Pruned => summary.pruned += 1,
         }
     }
     summary
@@ -852,6 +1024,7 @@ pub(crate) fn all_verified(turns: &[TurnVerification], allow_open: bool) -> bool
         TraceStatus::Ok => true,
         TraceStatus::Open => allow_open,
         TraceStatus::Invalid => false,
+        TraceStatus::Pruned => true,
     })
 }
 
@@ -871,7 +1044,11 @@ impl TraceVerifyReport {
     fn new(turns: Vec<TurnVerification>) -> Self {
         let summary = summarize(&turns);
         Self {
-            report_version: REPORT_VERSION,
+            report_version: if summary.pruned == 0 {
+                REPORT_VERSION
+            } else {
+                PRUNED_REPORT_VERSION
+            },
             turns,
             summary,
         }
@@ -907,6 +1084,12 @@ pub(crate) fn print_verification_text(turns: &[TurnVerification], summary: Trace
         );
         if let Some(digest) = &turn.digest {
             println!("  digest {digest}");
+        }
+        if let Some(tombstone) = &turn.tombstone {
+            println!(
+                "  tombstone kind={} removed_at={} reason={}",
+                tombstone.kind, tombstone.removed_at, tombstone.reason
+            );
         }
         for problem in &turn.problems {
             match problem.seq {
@@ -989,6 +1172,7 @@ pub(crate) fn verify_entries(
         status,
         problems: verifier.problems,
         replay: None,
+        tombstone: None,
     }
 }
 
@@ -4121,6 +4305,7 @@ mod tests {
             status,
             problems: Vec::new(),
             replay: None,
+            tombstone: None,
         };
 
         let ok = TraceVerifyReport::new(vec![turn(TraceStatus::Ok)]);
@@ -4143,6 +4328,7 @@ mod tests {
                 "broken".to_owned(),
             )],
             replay: None,
+            tombstone: None,
         }]);
         assert!(!invalid.all_verified(false));
         assert!(!invalid.all_verified(true));

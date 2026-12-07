@@ -433,6 +433,11 @@ fn plan_forget(database: &Path, selection: &ForgetSelection) -> Result<ForgetPla
                             summary: format!("turn `{turn_id}` failed trace verification"),
                         });
                     }
+                    TraceStatus::Pruned => {
+                        return Err(CliError::TraceForgetFailed {
+                            summary: format!("turn `{turn_id}` is already pruned"),
+                        });
+                    }
                 }
                 plan.selected.push(PlannedTurn {
                     turn_id: turn_id.to_string(),
@@ -519,6 +524,9 @@ fn verify_candidate(store: &EventStore, turn_id: &TurnId) -> Result<Candidate, C
                 }),
                 TraceStatus::Invalid => Ok(Candidate::Skipped {
                     reason: "the trace failed verification".to_owned(),
+                }),
+                TraceStatus::Pruned => Ok(Candidate::Skipped {
+                    reason: "the trace was pruned".to_owned(),
                 }),
             }
         }

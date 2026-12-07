@@ -282,7 +282,10 @@ pub fn lifecycle_digest(
 
     let mut hasher = Sha256::new();
     put_digest_bytes(&mut hasher, LIFECYCLE_DIGEST_DOMAIN);
-    put_digest_u64(&mut hasher, u64::try_from(records.len()).unwrap_or(u64::MAX));
+    put_digest_u64(
+        &mut hasher,
+        u64::try_from(records.len()).unwrap_or(u64::MAX),
+    );
     for record in records.values() {
         match record {
             DigestRecord::Live { turn_id, digest } => {
@@ -341,14 +344,14 @@ impl EventStore {
         let summaries = self.trace_turns(usize::MAX)?;
         let mut turns = Vec::with_capacity(summaries.len());
         for summary in summaries {
-            let trace = self
-                .trace_turn(summary.turn_id())?
-                .ok_or_else(|| EventStoreError::LifecycleRefused {
+            let trace = self.trace_turn(summary.turn_id())?.ok_or_else(|| {
+                EventStoreError::LifecycleRefused {
                     reason: format!(
                         "live turn `{}` disappeared while computing the lifecycle digest",
                         summary.turn_id()
                     ),
-                })?;
+                }
+            })?;
             turns.push((summary.turn_id().clone(), trace.digest().to_owned()));
         }
         let tombstones = self.trace_tombstones()?;

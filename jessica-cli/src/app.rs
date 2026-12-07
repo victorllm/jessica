@@ -661,6 +661,12 @@ pub(crate) enum CliError {
         /// Format identifier declared by the bundle.
         found: String,
     },
+    /// A bundle's version, format, and tombstone fields are inconsistent.
+    #[error("trace bundle is invalid: {message}")]
+    TraceBundleInvalid {
+        /// Description of the inconsistency.
+        message: String,
+    },
     /// A bundle listed the same turn more than once.
     #[error("trace bundle contains turn `{turn_id}` more than once")]
     TraceBundleDuplicateTurn {
