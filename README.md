@@ -832,6 +832,14 @@ children continue, and parent cancellation closes every open child. Siblings
 still share the parent token budget, and the parent `max_tool_calls` budget
 counts each `delegate_task` call once.
 
+The engine validates at build time that `[delegation].timeout` is strictly
+greater than the fixed 5000 ms child tool timeout and strictly less than the
+parent `delegate_task` tool timeout; the CLI validates the same nesting at
+startup. If a parent nevertheless finishes while a child is still open (for
+example because a parent tool timeout dropped the child future), the journal
+records the child as `cancelled` before the parent session end. A dropped child
+is never recorded as `completed`.
+
 Child `bash` and `exec` use the resolved supervisor settings described above,
 including the environment allowlist, deadlines, and output caps. Every child
 tool result passes through the parent turn's result manager, so oversized
