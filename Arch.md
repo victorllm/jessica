@@ -910,7 +910,7 @@ Artifact 存储：
 | `payload_json` | 精确 JSON |
 | `timestamp` | 调用方提供的毫秒时间戳 |
 
-- 表级 trigger 拒绝 `UPDATE` 和 `DELETE`，append-only。
+- 表级 trigger 拒绝 `UPDATE`；`DELETE` 只有在同一事务中存在 `forgotten_sessions` 收据时才允许（Task 14.3/14.4），因此普通删除仍然被拒绝。
 - `sessions` 表保存 bootstrap messages，因为 `AgentEvent` 没有 user-message 变体；恢复必须能拿到最初的 system/user 消息。
 - 文件数据库使用 WAL + `synchronous = FULL`；内存数据库使用 memory journal。
 - 新建事件库文件在 Unix 上设为 0600；`EventRecorder` 新建的证据库父目录设为 0700。已存在文件或目录不改权限。
@@ -945,7 +945,7 @@ Artifact 存储：
 
 ### 9.3 存储与哈希链
 
-`trace_events` 与 legacy 事件在**同一 SQLite 事务**中写入。`trace_heads` 只允许前进和从 open 翻到 closed，不允许回退或重新打开。
+`trace_events` 与 legacy 事件在**同一 SQLite 事务**中写入。`trace_heads` 只允许前进和从 open 翻到 closed，不允许回退或重新打开。`trace_events`/`trace_chain`/`trace_heads` 的 `DELETE` 只有在同一事务中存在对应 `trace_tombstones` 收据时才允许；普通删除仍被 trigger 拒绝。
 
 每条 trace 行对应一条 `trace_chain` 记录：
 
@@ -973,6 +973,8 @@ prev_hash  = 上一条 entry_hash；第一条为全零 genesis
 - `jessica trace digest`：输出已验证的 turn digest；
 - `jessica trace export`：导出可移植 JSON evidence bundle；
 - `jessica trace verify-bundle`：在私有内存库中重建链并验证聚合 digest，不打开配置的事件库；
+- `jessica trace prune`：按结束时间、保留数量或 trace payload 字节预算选择 closed turn，验证后在同一事务写入 tombstone、`forgotten_sessions` 收据并删除 trace + legacy 行；open/invalid turn 不入选，共享 session 的 turn 跳过并报告；
+- `jessica trace forget`：按 turn 或 session 整组删除 trace + legacy 证据；任一 turn open/invalid 或任一 session 仍被存活 turn 引用时整次拒绝；重复请求按已删除处理；
 - `--expect`：要求外部记录的 digest 匹配；bundle 不是签名，整个 bundle 被重写时聚合 digest 也可以被重算。
 
 ### 9.5 确定性 replay
@@ -996,7 +998,7 @@ prev_hash  = 上一条 entry_hash；第一条为全零 genesis
 
 ### 9.7 证据生命周期与删除契约（v0.16.0 设计，尚未实现）
 
-本节只记录 Phase 14 的设计目标，不表示代码已经落地。Task 14.2 的审计快照、干净收尾与证据文件权限已经实现；prune/forget、tombstone schema 与 pruned 审计语义仍为设计。全部实现完成后本节会改为当前行为。
+本节记录 Phase 14 的设计目标与已落地部分。Task 14.2 的审计快照、干净收尾与证据文件权限已经实现；Task 14.3/14.4 的 schema v3、tombstone 守卫、prune/forget 与 legacy 清理已经实现；pruned 的 verify/digest/bundle/replay 审计语义仍为设计（14.5）。全部实现完成后本节会改为当前行为。
 
 - **删除单位**：只能是整 turn。`prune` 是保留期/容量策略，`forget` 是隐私删除；两者都写不可变 tombstone，并留下原 turn digest 以便外部锚点识别“这里曾有证据”。
 - **存储（schema v3）**：新增只增不改的 `trace_tombstones(turn_id, kind, original_digest, original_last_seq, original_created_at, removed_at, reason, released_bytes)` 与 `forgotten_sessions(session_id, kind, removed_at, reason)`。

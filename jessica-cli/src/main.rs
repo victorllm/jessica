@@ -20,6 +20,7 @@ mod skills;
 mod tools;
 mod trace_bundle;
 mod trace_digest;
+mod trace_lifecycle;
 mod trace_replay;
 mod trace_verify;
 
@@ -43,6 +44,7 @@ use crate::policy_command::{PolicyCommand, run_policy_command};
 use crate::shutdown::{ShutdownController, ShutdownSignal, SignalListener};
 use crate::skills::{SkillCommand, SkillsAssembly, default_list_limit, run_skill_command};
 use crate::tools::{ToolsCommand, run_tools_command};
+use crate::trace_lifecycle::{ForgetSelection, PruneSelection, parse_duration_ms};
 use crate::trace_verify::{TraceCommand, TraceSelection, run_command as run_trace_command};
 
 #[tokio::main]
@@ -952,9 +954,11 @@ fn parse_trace_args(
         "digest" => parse_trace_digest_args(args),
         "export" => parse_trace_export_args(args),
         "verify-bundle" => parse_trace_verify_bundle_args(args),
+        "prune" => parse_trace_prune_args(args),
+        "forget" => parse_trace_forget_args(args),
         other => Err(CliError::InvalidTraceCommand {
             message: format!(
-                "unknown subcommand `{other}`; expected verify, digest, export, or verify-bundle"
+                "unknown subcommand `{other}`; expected verify, digest, export, verify-bundle, prune, or forget"
             ),
         }),
     }
@@ -1239,6 +1243,269 @@ fn parse_trace_verify_bundle_args(
     }))
 }
 
+/// Parses the arguments following `trace prune`.
+///
+/// Exactly one of `--older-than`, `--keep`, or `--max-bytes` is required.
+/// Non-dry-run deletion also requires `--yes`.
+fn parse_trace_prune_args(
+    mut args: impl Iterator<Item = String>,
+) -> Result<Option<TraceCommand>, CliError> {
+    let mut older_than = None;
+    let mut keep = None;
+    let mut max_bytes = None;
+    let mut dry_run = false;
+    let mut json = false;
+    let mut yes = false;
+    let mut reason = None;
+
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--help" | "-h" => {
+                print_trace_usage();
+                return Ok(None);
+            }
+            "--older-than" => {
+                let value = args.next().ok_or_else(|| CliError::InvalidTraceCommand {
+                    message: "`--older-than` requires a duration".to_owned(),
+                })?;
+                set_once(&mut older_than, parse_duration_ms(&value)?, "--older-than")?;
+            }
+            _ if arg.starts_with("--older-than=") => {
+                let value = arg
+                    .strip_prefix("--older-than=")
+                    .filter(|value| !value.is_empty())
+                    .ok_or_else(|| CliError::InvalidTraceCommand {
+                        message: "`--older-than` requires a duration".to_owned(),
+                    })?;
+                set_once(&mut older_than, parse_duration_ms(value)?, "--older-than")?;
+            }
+            "--keep" => {
+                let value = args.next().ok_or_else(|| CliError::InvalidTraceCommand {
+                    message: "`--keep` requires a turn count".to_owned(),
+                })?;
+                set_once(&mut keep, parse_usize(&value, "--keep")?, "--keep")?;
+            }
+            _ if arg.starts_with("--keep=") => {
+                let value = arg
+                    .strip_prefix("--keep=")
+                    .filter(|value| !value.is_empty())
+                    .ok_or_else(|| CliError::InvalidTraceCommand {
+                        message: "`--keep` requires a turn count".to_owned(),
+                    })?;
+                set_once(&mut keep, parse_usize(value, "--keep")?, "--keep")?;
+            }
+            "--max-bytes" => {
+                let value = args.next().ok_or_else(|| CliError::InvalidTraceCommand {
+                    message: "`--max-bytes` requires a byte budget".to_owned(),
+                })?;
+                set_once(
+                    &mut max_bytes,
+                    parse_u64(&value, "--max-bytes")?,
+                    "--max-bytes",
+                )?;
+            }
+            _ if arg.starts_with("--max-bytes=") => {
+                let value = arg
+                    .strip_prefix("--max-bytes=")
+                    .filter(|value| !value.is_empty())
+                    .ok_or_else(|| CliError::InvalidTraceCommand {
+                        message: "`--max-bytes` requires a byte budget".to_owned(),
+                    })?;
+                set_once(
+                    &mut max_bytes,
+                    parse_u64(value, "--max-bytes")?,
+                    "--max-bytes",
+                )?;
+            }
+            "--dry-run" => dry_run = true,
+            "--json" => json = true,
+            "--yes" => yes = true,
+            "--reason" => {
+                let value = args.next().ok_or_else(|| CliError::InvalidTraceCommand {
+                    message: "`--reason` requires a value".to_owned(),
+                })?;
+                set_once(&mut reason, value, "--reason")?;
+            }
+            _ if arg.starts_with("--reason=") => {
+                let value = arg
+                    .strip_prefix("--reason=")
+                    .filter(|value| !value.is_empty())
+                    .ok_or_else(|| CliError::InvalidTraceCommand {
+                        message: "`--reason` requires a value".to_owned(),
+                    })?;
+                set_once(&mut reason, value.to_owned(), "--reason")?;
+            }
+            _ => {
+                return Err(CliError::InvalidTraceCommand {
+                    message: format!("unexpected `trace prune` argument `{arg}`"),
+                });
+            }
+        }
+    }
+
+    let selection = match (older_than, keep, max_bytes) {
+        (Some(ms), None, None) => PruneSelection::OlderThan(ms),
+        (None, Some(count), None) => PruneSelection::Keep(count),
+        (None, None, Some(bytes)) => PruneSelection::MaxBytes(bytes),
+        (None, None, None) => {
+            return Err(CliError::InvalidTraceCommand {
+                message: "`trace prune` requires one of --older-than, --keep, or --max-bytes"
+                    .to_owned(),
+            });
+        }
+        _ => {
+            return Err(CliError::InvalidTraceCommand {
+                message: "`trace prune` accepts only one of --older-than, --keep, or --max-bytes"
+                    .to_owned(),
+            });
+        }
+    };
+    let reason = reason.unwrap_or_else(|| "retention".to_owned());
+    validate_lifecycle_reason(&reason)?;
+    Ok(Some(TraceCommand::Prune {
+        selection,
+        dry_run,
+        json,
+        yes,
+        reason,
+    }))
+}
+
+/// Parses the arguments following `trace forget`.
+///
+/// Exactly one of `--turn` or `--session` is required, `--reason` is required,
+/// and non-dry-run deletion also requires `--yes`.
+fn parse_trace_forget_args(
+    mut args: impl Iterator<Item = String>,
+) -> Result<Option<TraceCommand>, CliError> {
+    let mut turn = None;
+    let mut session = None;
+    let mut dry_run = false;
+    let mut json = false;
+    let mut yes = false;
+    let mut reason = None;
+
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--help" | "-h" => {
+                print_trace_usage();
+                return Ok(None);
+            }
+            "--turn" => {
+                let id = args.next().ok_or(CliError::MissingTraceTurn)?;
+                set_once(&mut turn, id, "--turn")?;
+            }
+            _ if arg.starts_with("--turn=") => {
+                let id = arg
+                    .strip_prefix("--turn=")
+                    .filter(|id| !id.is_empty())
+                    .ok_or(CliError::MissingTraceTurn)?;
+                set_once(&mut turn, id.to_owned(), "--turn")?;
+            }
+            "--session" => {
+                let id = args.next().ok_or_else(|| CliError::InvalidTraceCommand {
+                    message: "`--session` requires a session id".to_owned(),
+                })?;
+                set_once(&mut session, id, "--session")?;
+            }
+            _ if arg.starts_with("--session=") => {
+                let id = arg
+                    .strip_prefix("--session=")
+                    .filter(|id| !id.is_empty())
+                    .ok_or_else(|| CliError::InvalidTraceCommand {
+                        message: "`--session` requires a session id".to_owned(),
+                    })?;
+                set_once(&mut session, id.to_owned(), "--session")?;
+            }
+            "--dry-run" => dry_run = true,
+            "--json" => json = true,
+            "--yes" => yes = true,
+            "--reason" => {
+                let value = args.next().ok_or_else(|| CliError::InvalidTraceCommand {
+                    message: "`--reason` requires a value".to_owned(),
+                })?;
+                set_once(&mut reason, value, "--reason")?;
+            }
+            _ if arg.starts_with("--reason=") => {
+                let value = arg
+                    .strip_prefix("--reason=")
+                    .filter(|value| !value.is_empty())
+                    .ok_or_else(|| CliError::InvalidTraceCommand {
+                        message: "`--reason` requires a value".to_owned(),
+                    })?;
+                set_once(&mut reason, value.to_owned(), "--reason")?;
+            }
+            _ => {
+                return Err(CliError::InvalidTraceCommand {
+                    message: format!("unexpected `trace forget` argument `{arg}`"),
+                });
+            }
+        }
+    }
+
+    let selection = match (turn, session) {
+        (Some(turn), None) => ForgetSelection::Turn(turn),
+        (None, Some(session)) => ForgetSelection::Session(session),
+        (None, None) => {
+            return Err(CliError::InvalidTraceCommand {
+                message: "`trace forget` requires either --turn or --session".to_owned(),
+            });
+        }
+        (Some(_), Some(_)) => {
+            return Err(CliError::InvalidTraceCommand {
+                message: "`trace forget` accepts either --turn or --session, not both".to_owned(),
+            });
+        }
+    };
+    let reason = reason.ok_or_else(|| CliError::InvalidTraceCommand {
+        message: "`trace forget` requires --reason".to_owned(),
+    })?;
+    validate_lifecycle_reason(&reason)?;
+    Ok(Some(TraceCommand::Forget {
+        selection,
+        dry_run,
+        json,
+        yes,
+        reason,
+    }))
+}
+
+fn set_once<T>(slot: &mut Option<T>, value: T, name: &str) -> Result<(), CliError> {
+    if slot.is_some() {
+        return Err(CliError::InvalidTraceCommand {
+            message: format!("`{name}` may be given only once"),
+        });
+    }
+    *slot = Some(value);
+    Ok(())
+}
+
+fn parse_usize(value: &str, name: &str) -> Result<usize, CliError> {
+    value.parse().map_err(|_| CliError::InvalidTraceCommand {
+        message: format!("`{name}` requires a non-negative integer"),
+    })
+}
+
+fn parse_u64(value: &str, name: &str) -> Result<u64, CliError> {
+    value.parse().map_err(|_| CliError::InvalidTraceCommand {
+        message: format!("`{name}` requires a non-negative integer"),
+    })
+}
+
+fn validate_lifecycle_reason(reason: &str) -> Result<(), CliError> {
+    if reason.trim().is_empty() {
+        return Err(CliError::InvalidTraceCommand {
+            message: "the lifecycle reason must not be empty".to_owned(),
+        });
+    }
+    if reason.len() > 512 {
+        return Err(CliError::InvalidTraceCommand {
+            message: "the lifecycle reason must not exceed 512 bytes".to_owned(),
+        });
+    }
+    Ok(())
+}
+
 fn set_trace_export_out(slot: &mut Option<PathBuf>, path: PathBuf) -> Result<(), CliError> {
     if slot.is_some() {
         return Err(CliError::DuplicateTraceExportOut);
@@ -1352,15 +1619,21 @@ fn print_trace_usage() {
          \x20      jessica [--config <path>] trace export --turn <turn_id> --out <path>\n\
          \x20      jessica [--config <path>] trace export --all --out <path> [--allow-open]\n\
          \x20      jessica trace verify-bundle --bundle <path> [--json] [--allow-open] [--expect <digest>]\n\
+         \x20      jessica [--config <path>] trace prune (--older-than <duration> | --keep <n> | --max-bytes <n>) [--dry-run] [--yes] [--json] [--reason <text>]\n\
+         \x20      jessica [--config <path>] trace forget (--turn <turn_id> | --session <session_id>) --reason <text> [--dry-run] [--yes] [--json]\n\
          \n\
-         Verifies, digests, or exports recorded turn traces without creating,\n\
-         migrating, or modifying the [events] database. Verification checks\n\
-         structural completeness, version-2 semantics, trace-to-legacy mirror\n\
-         consistency, and the SHA-256 hash chain. It never calls the model or a\n\
-         tool. `verify-bundle` is fully offline and does not read [events].\n\
+         Verifies, digests, exports, prunes, or forgets recorded turn traces.\n\
+         Verification checks structural completeness, version-2 semantics,\n\
+         trace-to-legacy mirror consistency, and the SHA-256 hash chain. It\n\
+         never calls the model or a tool. `verify-bundle` is fully offline.\n\
+         `prune` and `forget` plan against an audit snapshot and delete only\n\
+         closed, verified turns, leaving immutable tombstones. Non-dry-run\n\
+         deletion requires --yes; `forget` only touches trace and legacy event\n\
+         evidence, not memory, skills, artifacts, or ACP indexes.\n\
          \n\
-         --turn <turn_id>  Verify, digest, or export one turn; unknown is an error\n\
+         --turn <turn_id>  Verify, digest, export, or forget one turn\n\
          --all             Select every stored turn\n\
+         --session <id>    Forget every turn that references one session\n\
          --json            Emit the stable JSON report instead of text\n\
          --allow-open      Treat traces without `turn_ended` as verified (with --all;\n\
          \x20                 not with --replay)\n\
@@ -1370,6 +1643,12 @@ fn print_trace_usage() {
          \x20                 aggregate digest (verify-bundle) to match 64 hex chars\n\
          --out <path>      Write the evidence bundle; an existing file is replaced\n\
          --bundle <path>   Read a portable evidence bundle for offline verification\n\
+         --older-than <d>  Prune closed turns ending at least <d> ago (30d/24h/15m/10s)\n\
+         --keep <n>        Keep the newest N closed turns and prune the rest\n\
+         --max-bytes <n>   Prune oldest closed turns until live trace payload fits\n\
+         --dry-run         Print the plan without deleting\n\
+         --yes             Confirm a non-dry-run deletion\n\
+         --reason <text>   Tombstone reason (default for prune: retention)\n\
          \n\
          `trace digest --turn` prints only the lowercase hex digest; --all prints\n\
          one `turn_id<TAB>digest` line per turn in ascending turn-id order.\n\
@@ -1377,10 +1656,10 @@ fn print_trace_usage() {
          mirror verification. Invalid traces and unallowed open traces abort the\n\
          export without writing a bundle.\n\
          \n\
-         Exit code 0 means every selected trace passed; 1 means a trace was\n\
-         invalid, an open trace was not allowed, replay found a mismatch, the\n\
-         trace is not replayable, a digest was unavailable, or the command could\n\
-         not run."
+         Exit code 0 means every selected trace passed or the lifecycle command\n\
+         succeeded; 1 means a trace was invalid, an open trace was not allowed,\n\
+         replay found a mismatch, a digest was unavailable, the lifecycle plan\n\
+         was refused, or the command could not run."
     );
 }
 

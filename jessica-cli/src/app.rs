@@ -607,6 +607,18 @@ pub(crate) enum CliError {
         /// One-line reason for the refusal.
         summary: String,
     },
+    /// A retention pass could not be planned or applied.
+    #[error("trace prune failed: {summary}")]
+    TracePruneFailed {
+        /// One-line reason for the refusal.
+        summary: String,
+    },
+    /// A privacy deletion could not be planned or applied.
+    #[error("trace forget failed: {summary}")]
+    TraceForgetFailed {
+        /// One-line reason for the refusal.
+        summary: String,
+    },
     /// A bundle file could not be inspected or read.
     #[error("failed to read trace bundle `{path}`: {source}")]
     TraceBundleRead {

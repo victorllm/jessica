@@ -33,6 +33,7 @@ use sha2::{Digest, Sha256};
 
 use crate::app::CliError;
 use crate::config::HarnessConfig;
+use crate::trace_lifecycle::{ForgetSelection, PruneSelection};
 use crate::trace_replay::{self, ReplayOutcome, ReplayStatus, ReplayVerification};
 
 /// Version of the JSON report structure.
@@ -81,6 +82,32 @@ pub(crate) enum TraceCommand {
         /// Optional externally recorded aggregate digest to require.
         expect: Option<String>,
     },
+    /// Deletes closed turns according to a retention policy.
+    Prune {
+        /// Selection rule.
+        selection: PruneSelection,
+        /// Whether to plan only.
+        dry_run: bool,
+        /// Whether to render the report as JSON.
+        json: bool,
+        /// Whether the caller confirmed deletion.
+        yes: bool,
+        /// Tombstone reason.
+        reason: String,
+    },
+    /// Deletes trace and legacy evidence for one turn or session.
+    Forget {
+        /// Deletion unit.
+        selection: ForgetSelection,
+        /// Whether to plan only.
+        dry_run: bool,
+        /// Whether to render the report as JSON.
+        json: bool,
+        /// Whether the caller confirmed deletion.
+        yes: bool,
+        /// Tombstone reason.
+        reason: String,
+    },
 }
 
 /// Which turns a verification run covers.
@@ -124,6 +151,26 @@ pub(crate) async fn run_command(
             allow_open,
             expect,
         } => crate::trace_bundle::run_verify_bundle(bundle, json, allow_open, expect).await,
+        TraceCommand::Prune {
+            selection,
+            dry_run,
+            json,
+            yes,
+            reason,
+        } => {
+            crate::trace_lifecycle::run_prune(config, root, selection, dry_run, json, yes, reason)
+                .await
+        }
+        TraceCommand::Forget {
+            selection,
+            dry_run,
+            json,
+            yes,
+            reason,
+        } => {
+            crate::trace_lifecycle::run_forget(config, root, selection, dry_run, json, yes, reason)
+                .await
+        }
     }
 }
 

@@ -43,8 +43,11 @@ END;
 
 CREATE TRIGGER IF NOT EXISTS trace_chain_append_only_delete
 BEFORE DELETE ON trace_chain
+WHEN NOT EXISTS (
+    SELECT 1 FROM trace_tombstones WHERE turn_id = OLD.turn_id
+)
 BEGIN
-    SELECT RAISE(ABORT, 'trace chain is append-only: DELETE is not allowed');
+    SELECT RAISE(ABORT, 'trace chain requires a tombstone to delete');
 END;
 "#;
 

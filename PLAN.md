@@ -3494,6 +3494,19 @@ Task 14.1 设计记录（2026-12-07，仅文档；用户指令“开始 v0.16.0 
 - 崩溃/并发：事务回滚不留半删；删除后 survivor 的 chain/verify 不变；tombstone digest 等于删除前 digest；重复 prune 幂等。
 - 行为测试覆盖边界选择、open/corrupt 跳过、dry-run 无副作用、legacy 行同步清理、shared session 拒绝、SIGKILL/回滚。
 
+完成记录（2026-12-07，实际耗时未精确计时；与 14.4 共享同一次代码实现，合并提交）：
+
+实现：
+
+- `jessica-memory`：`SCHEMA_VERSION` 2→3。新增 `trace_tombstones` 与 `forgotten_sessions` 两张只增不改的收据表；`events`/`sessions`/`trace_events`/`trace_heads`/`trace_chain` 的 `DELETE` trigger 改为“同一事务存在对应收据才放行”，`UPDATE` 继续全部拒绝。新增 `lifecycle` 模块：`prune_turns`、`trace_turn_metrics`、`trace_orphans`、`turns_for_session`、`trace_tombstones`/`trace_tombstone`，以及 `PruneRequest`/`PruneReport`/`SkippedTurn` 等类型。迁移 3 会 drop 旧 delete trigger 并重建新守卫；`repair_schema` 复用同一安装函数。`trace_turn` 抽出 `load_trace_turn(&Connection, ...)` 供删除事务内复验。
+- prune 语义：只选 closed 且通过结构/链/digest 校验的 turn；按 `(end_timestamp, turn_id)` 确定性排序；`--max-bytes` 以 live trace payload 字节数为预算；共享 session 的候选会被迭代移除并报告；open/invalid/missing/digest 变化均不删除。事务内先写所有 tombstone，再写 `forgotten_sessions` 收据，最后删除 trace（chain→events→heads）与 legacy（events→sessions）。
+- `jessica-cli`：新增 `trace prune`（`--older-than`/`--keep`/`--max-bytes` 三选一，`--dry-run`、`--yes`、`--json`、`--reason`）。规划阶段走 `open_audit` 快照并复用 `verify_stored_turn` 的结构/语义/镜像校验；非 dry-run 再以读写方式打开同一库，由存储层复验 digest/closed/共享 session 后删除。
+- 测试：新增 `jessica-memory/tests/lifecycle.rs` 8 个行为测试（prune 选择与 survivor、open/digest 不匹配跳过、共享 session、forget 幂等、共享 session 拒绝、无收据 DELETE 仍被拒绝、孤儿行拒绝、metrics 排序）；更新 schema 版本相关测试。
+
+偏离/说明：`trace prune` 的候选集只来自 closed turn，因此 open turn 不会出现在 `skipped` 报告中，而是直接不入选；`trace forget` 对 open turn 明确拒绝。`--max-bytes` 只计 trace payload 字节，legacy 字节不计入预算；tombstone 的 `released_bytes` 则统计 trace + legacy payload JSON 字节，不含 SQLite 开销。存储层只复验结构、链、closed 与 digest；semantic/mirror 校验由 CLI 在规划阶段完成，直接调用 `EventStore::prune_turns` 的 embedder 必须自行先跑完整 verify。prune/forget 是离线单写者操作；非 dry-run 会以读写方式打开库，首次运行可能把 v2 库迁移到 v3。
+
+验收：`cargo fmt --check` 通过；`cargo clippy --workspace --all-targets -- -D warnings` 通过；`cargo test --workspace --locked` 通过（1306 passed, 0 failed, 2 ignored）。
+
 ### Task 14.4：turn/session 级 forget（依赖 G2）
 
 范围：
@@ -3502,6 +3515,18 @@ Task 14.1 设计记录（2026-12-07，仅文档；用户指令“开始 v0.16.0 
 - 删除同一事务内该 turn 的 trace 行、legacy `events`/`sessions` 行；若 session 仍被任何存活 turn 引用则拒绝并列出冲突；open/corrupt turn 拒绝。
 - 明确范围：不删除 memory/skills/artifacts 内容；文档写清 `trace forget` 的边界，并登记全存储隐私删除为 Deferred。
 - 行为测试：直接查询 SQLite 证明内容物理消失；其他 turn 不受影响；tombstone 保留且 verify 显示 pruned；重复 forget 幂等；中途失败回滚。
+
+完成记录（2026-12-07，实际耗时未精确计时；与 14.3 合并提交）：
+
+实现：
+
+- `jessica-memory`：新增 `forget_turns` 与 `forgotten_session`。`forget_turns` 对任一 missing/open/structural invalid/digest 变化/共享 session 直接返回 `LifecycleRefused`，不做部分删除；已 tombstone 且无行的 turn 进入 `already`，重复请求幂等。成功时写 `kind=forgotten` 的 tombstone 与 `forgotten_sessions` 收据，再删除 trace 与 legacy 行。`forgotten_session` 用于 `--session` 在没有 live trace 行时识别已删除 receipt。
+- `jessica-cli`：新增 `trace forget --turn <id> | --session <id> --reason <text>`，支持 `--dry-run`、`--yes`、`--json`。`--session` 通过 `turns_for_session` 解析到所有引用 turn；规划阶段复用完整 verify，检查共享 session，再在读写事务中由存储层复验并删除。没有 live trace 的 session 若已有 receipt 则报告 `already_sessions`，否则报错。
+- 测试：`jessica-cli/tests/trace_lifecycle_e2e.rs` 7 个端到端场景（prune dry-run/apply/幂等、无 `--yes` 拒绝、open turn 不被删除、forget dry-run/apply/幂等、`--session` 删除、共享 session 拒绝、open turn/缺 reason/缺 `--yes` 拒绝）；memory 的 forget 行为测试覆盖物理删除、幂等与共享拒绝。
+
+偏离/说明：`trace forget` 只覆盖 trace + legacy event evidence，不删除 memory/skills/artifacts/ACP 索引；`--session` 在没有任何 live trace 且没有 receipt 时报错，不承诺清理无 trace 的 legacy 残留（已登记 Deferred）。`--reason` 必填且 ≤512 字节；非 dry-run 必须 `--yes`。重复 `--session` 请求在 receipt 存在时成功并报告 `already_sessions`，但无法还原被删除的 turn id 列表。
+
+验收：与 14.3 同一次全量验收通过（1306 passed, 0 failed, 2 ignored）；`trace_lifecycle_e2e` 7 个场景全部通过。
 
 ### Task 14.5：verify / digest / bundle / replay 的 pruned 语义（依赖 14.3、14.4）
 
@@ -3525,8 +3550,8 @@ Task 14.1 设计记录（2026-12-07，仅文档；用户指令“开始 v0.16.0 
 | --- | --- | --- |
 | 14.1 | 证据生命周期与删除契约（仅文档） | ☑（2026-12-07） |
 | 14.2 | 审计可用性、干净收尾与文件权限 | ☑（2026-12-07） |
-| 14.3 | turn 级 prune 与 tombstone（G2） | ☐ |
-| 14.4 | turn/session 级 forget（G2） | ☐ |
+| 14.3 | turn 级 prune 与 tombstone（G2） | ☑（2026-12-07） |
+| 14.4 | turn/session 级 forget（G2） | ☑（2026-12-07） |
 | 14.5 | verify/digest/bundle/replay 的 pruned 语义 | ☐ |
 | 14.6 | 验收与发布 v0.16.0 | ☐ |
 

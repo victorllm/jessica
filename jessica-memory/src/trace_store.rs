@@ -50,8 +50,11 @@ END;
 
 CREATE TRIGGER IF NOT EXISTS trace_events_append_only_delete
 BEFORE DELETE ON trace_events
+WHEN NOT EXISTS (
+    SELECT 1 FROM trace_tombstones WHERE turn_id = OLD.turn_id
+)
 BEGIN
-    SELECT RAISE(ABORT, 'trace events are append-only: DELETE is not allowed');
+    SELECT RAISE(ABORT, 'trace events require a tombstone to delete');
 END;
 
 CREATE TABLE IF NOT EXISTS trace_heads (
@@ -73,8 +76,11 @@ END;
 
 CREATE TRIGGER IF NOT EXISTS trace_heads_append_only_delete
 BEFORE DELETE ON trace_heads
+WHEN NOT EXISTS (
+    SELECT 1 FROM trace_tombstones WHERE turn_id = OLD.turn_id
+)
 BEGIN
-    SELECT RAISE(ABORT, 'trace heads are append-only: DELETE is not allowed');
+    SELECT RAISE(ABORT, 'trace heads require a tombstone to delete');
 END;
 "#;
 
@@ -500,9 +506,71 @@ impl EventStore {
     /// trace is returned with [`StoredTraceTurn::closed`] set to `false`; a
     /// structurally corrupt trace returns an error instead of partial data.
     pub fn trace_turn(&self, turn_id: &TurnId) -> Result<Option<StoredTraceTurn>, EventStoreError> {
-        let turn = turn_id.as_str();
-        let head: Option<(i64, i64)> = self
+        load_trace_turn(&self.connection, turn_id)
+    }
+
+    /// Lists stored turn heads in descending creation order.
+    ///
+    /// At most `limit` summaries are returned; `limit == 0` returns an empty
+    /// vector. Incomplete traces are included and report `closed = false`.
+    pub fn trace_turns(&self, limit: usize) -> Result<Vec<TraceTurnSummary>, EventStoreError> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        let mut statement = self
             .connection
+            .prepare(
+                "SELECT turn_id, last_seq, closed, created_at FROM trace_heads \
+                 ORDER BY created_at DESC, turn_id DESC LIMIT ?1",
+            )
+            .map_err(|source| EventStoreError::TraceDatabase { source })?;
+        let mut rows = statement
+            .query([limit])
+            .map_err(|source| EventStoreError::TraceDatabase { source })?;
+        let mut turns = Vec::new();
+        while let Some(row) = rows
+            .next()
+            .map_err(|source| EventStoreError::TraceDatabase { source })?
+        {
+            let turn_id: String = row
+                .get(0)
+                .map_err(|source| EventStoreError::TraceDatabase { source })?;
+            let last_seq_value: i64 = row.get(1).map_err(|source| store_error(&turn_id, source))?;
+            let closed_value: i64 = row.get(2).map_err(|source| store_error(&turn_id, source))?;
+            let created_at: i64 = row.get(3).map_err(|source| store_error(&turn_id, source))?;
+            let last_seq = u64::try_from(last_seq_value).map_err(|_| {
+                lifecycle_error(&turn_id, "the stored trace head has a negative sequence")
+            })?;
+            let closed = match closed_value {
+                0 => false,
+                1 => true,
+                _ => {
+                    return Err(lifecycle_error(
+                        &turn_id,
+                        "the stored trace head has an invalid `closed` flag",
+                    ));
+                }
+            };
+            turns.push(TraceTurnSummary {
+                turn_id: TurnId::new(turn_id),
+                last_seq,
+                closed,
+                created_at: Timestamp::from_millis(created_at),
+            });
+        }
+        Ok(turns)
+    }
+}
+
+/// Reads and validates a turn trace from an existing connection or transaction.
+pub(crate) fn load_trace_turn(
+    connection: &Connection,
+    turn_id: &TurnId,
+) -> Result<Option<StoredTraceTurn>, EventStoreError> {
+    {
+        let turn = turn_id.as_str();
+        let head: Option<(i64, i64)> = connection
             .query_row(
                 "SELECT last_seq, closed FROM trace_heads WHERE turn_id = ?1",
                 [turn],
@@ -526,8 +594,7 @@ impl EventStore {
             }
         };
 
-        let mut statement = self
-            .connection
+        let mut statement = connection
             .prepare(
                 "SELECT seq, schema_version, payload_kind, event_type, attempt, session_id, \
                         payload_json, timestamp \
@@ -717,66 +784,13 @@ impl EventStore {
             ));
         }
 
-        let digest = verify_chain(&self.connection, turn, &events)?;
+        let digest = verify_chain(connection, turn, &events)?;
         Ok(Some(StoredTraceTurn {
             turn_id: turn_id.clone(),
             closed,
             digest,
             events,
         }))
-    }
-
-    /// Lists stored turn heads in descending creation order.
-    ///
-    /// At most `limit` summaries are returned; `limit == 0` returns an empty
-    /// vector. Incomplete traces are included and report `closed = false`.
-    pub fn trace_turns(&self, limit: usize) -> Result<Vec<TraceTurnSummary>, EventStoreError> {
-        if limit == 0 {
-            return Ok(Vec::new());
-        }
-        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
-        let mut statement = self
-            .connection
-            .prepare(
-                "SELECT turn_id, last_seq, closed, created_at FROM trace_heads \
-                 ORDER BY created_at DESC, turn_id DESC LIMIT ?1",
-            )
-            .map_err(|source| EventStoreError::TraceDatabase { source })?;
-        let mut rows = statement
-            .query([limit])
-            .map_err(|source| EventStoreError::TraceDatabase { source })?;
-        let mut turns = Vec::new();
-        while let Some(row) = rows
-            .next()
-            .map_err(|source| EventStoreError::TraceDatabase { source })?
-        {
-            let turn_id: String = row
-                .get(0)
-                .map_err(|source| EventStoreError::TraceDatabase { source })?;
-            let last_seq_value: i64 = row.get(1).map_err(|source| store_error(&turn_id, source))?;
-            let closed_value: i64 = row.get(2).map_err(|source| store_error(&turn_id, source))?;
-            let created_at: i64 = row.get(3).map_err(|source| store_error(&turn_id, source))?;
-            let last_seq = u64::try_from(last_seq_value).map_err(|_| {
-                lifecycle_error(&turn_id, "the stored trace head has a negative sequence")
-            })?;
-            let closed = match closed_value {
-                0 => false,
-                1 => true,
-                _ => {
-                    return Err(lifecycle_error(
-                        &turn_id,
-                        "the stored trace head has an invalid `closed` flag",
-                    ));
-                }
-            };
-            turns.push(TraceTurnSummary {
-                turn_id: TurnId::new(turn_id),
-                last_seq,
-                closed,
-                created_at: Timestamp::from_millis(created_at),
-            });
-        }
-        Ok(turns)
     }
 }
 

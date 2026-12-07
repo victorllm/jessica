@@ -48,6 +48,7 @@
 
 mod embedding;
 mod fts_query;
+mod lifecycle;
 mod memory_log;
 mod memory_store;
 mod skill_jobs;
@@ -67,6 +68,10 @@ use thiserror::Error;
 pub use embedding::{
     BruteForceIndex, DeterministicEmbedder, EmbedError, Embedder, VectorError, VectorIndex,
     VectorIndexError, VectorMatch, decode_vector, encode_vector,
+};
+pub use lifecycle::{
+    ForgetReport, ForgetRequest, LifecycleTurn, LifecycleTurnRequest, PruneReport, PruneRequest,
+    SkippedTurn, TombstoneKind, TraceTombstone, TraceTurnMetrics, lifecycle_digest,
 };
 pub use memory_log::{
     MemoryEntryId, MemoryLog, MemoryLogError, MemoryRecord, NewMemoryEntry, WorkspaceScope,
@@ -104,8 +109,11 @@ END;
 
 CREATE TRIGGER IF NOT EXISTS events_append_only_delete
 BEFORE DELETE ON events
+WHEN NOT EXISTS (
+    SELECT 1 FROM forgotten_sessions WHERE session_id = OLD.session_id
+)
 BEGIN
-    SELECT RAISE(ABORT, 'events are append-only: DELETE is not allowed');
+    SELECT RAISE(ABORT, 'events require a forgotten-session receipt to delete');
 END;
 
 CREATE TABLE IF NOT EXISTS sessions (
@@ -122,8 +130,11 @@ END;
 
 CREATE TRIGGER IF NOT EXISTS sessions_append_only_delete
 BEFORE DELETE ON sessions
+WHEN NOT EXISTS (
+    SELECT 1 FROM forgotten_sessions WHERE session_id = OLD.session_id
+)
 BEGIN
-    SELECT RAISE(ABORT, 'sessions are immutable: DELETE is not allowed');
+    SELECT RAISE(ABORT, 'sessions require a forgotten-session receipt to delete');
 END;
 "#;
 
@@ -135,9 +146,11 @@ const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 /// Version 1 adds the versioned trace tables without changing or rewriting the
 /// legacy `events` and `sessions` tables. Version 2 adds the append-only
 /// `trace_chain` table and backfills one SHA-256 link per existing trace entry.
+/// Version 3 adds `trace_tombstones` and `forgotten_sessions`; the delete
+/// triggers now require these receipts, so ordinary deletes remain rejected.
 /// Migrations are applied one version at a time inside a transaction; a schema
 /// change bumps this constant and adds the matching arm in `apply_migration`.
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 3;
 
 /// Milliseconds since the Unix epoch, supplied by the caller.
 ///
@@ -587,6 +600,7 @@ fn apply_migration(
 ) -> Result<(), EventStoreError> {
     match version {
         1 => {
+            lifecycle::install(transaction)?;
             transaction
                 .execute_batch(SCHEMA)
                 .map_err(EventStoreError::Schema)?;
@@ -596,8 +610,28 @@ fn apply_migration(
             trace_chain::install(transaction)?;
             trace_chain::backfill(transaction)
         }
+        3 => install_v3_guards(transaction),
         _ => Err(EventStoreError::MigrationUnavailable { version }),
     }
+}
+
+/// Replaces the four append-only delete triggers with tombstone guards.
+fn install_v3_guards(transaction: &rusqlite::Transaction<'_>) -> Result<(), EventStoreError> {
+    transaction
+        .execute_batch(
+            "DROP TRIGGER IF EXISTS events_append_only_delete;\
+             DROP TRIGGER IF EXISTS sessions_append_only_delete;\
+             DROP TRIGGER IF EXISTS trace_events_append_only_delete;\
+             DROP TRIGGER IF EXISTS trace_heads_append_only_delete;\
+             DROP TRIGGER IF EXISTS trace_chain_append_only_delete;",
+        )
+        .map_err(EventStoreError::Schema)?;
+    lifecycle::install(transaction)?;
+    transaction
+        .execute_batch(SCHEMA)
+        .map_err(EventStoreError::Schema)?;
+    trace_store::install(transaction)?;
+    trace_chain::install(transaction)
 }
 
 /// Reinstalls the current schema's tables and triggers without touching data.
@@ -606,11 +640,7 @@ fn apply_migration(
 /// backfills, recomputes, or repairs chain rows, so a missing or edited chain
 /// link remains a detectable audit failure.
 fn repair_schema(transaction: &rusqlite::Transaction<'_>) -> Result<(), EventStoreError> {
-    transaction
-        .execute_batch(SCHEMA)
-        .map_err(EventStoreError::Schema)?;
-    trace_store::install(transaction)?;
-    trace_chain::install(transaction)
+    install_v3_guards(transaction)
 }
 
 /// Configures WAL journaling and full write durability on a writable connection.
@@ -973,6 +1003,32 @@ pub enum EventStoreError {
         /// Underlying filesystem error.
         #[source]
         source: std::io::Error,
+    },
+    /// A trace lifecycle operation was refused without changing the store.
+    #[error("trace lifecycle operation refused: {reason}")]
+    LifecycleRefused {
+        /// Human-readable conflict or validation failure.
+        reason: String,
+    },
+    /// The trace tables disagree about which turns exist.
+    #[error("trace store contains orphaned turns: {turns}")]
+    TraceOrphans {
+        /// Comma-separated orphan turn ids.
+        turns: String,
+    },
+    /// A stored trace head has an invalid `closed` flag.
+    #[error("stored trace head `{turn_id}` has an invalid closed flag")]
+    TraceHeadClosed {
+        /// Turn with the invalid head.
+        turn_id: String,
+    },
+    /// A stored lifecycle value is out of range.
+    #[error("trace tombstone `{turn_id}` has an invalid {field}")]
+    TraceTombstoneValue {
+        /// Turn whose metadata is invalid.
+        turn_id: String,
+        /// Field that failed validation.
+        field: &'static str,
     },
     /// A read-only open received a path that cannot be represented in a URI.
     #[error("event store path `{path}` is not valid UTF-8 and cannot be opened read-only")]
