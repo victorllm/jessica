@@ -1060,11 +1060,64 @@ remain append-only.
   open/invalid turn, or a missing trace refuses the whole request. Repeating a
   forget is idempotent.
 
-Only trace and legacy event evidence is removed. Memory, skills, artifacts, and
-ACP indexes are separate stores and are not deleted by `trace forget`. Prune
-and forget are offline single-writer operations; do not run them while another
-process is writing the same event store. On Unix, new evidence directories and
-files are owner-only (0700/0600), and exported bundles are 0600.
+`trace forget` removes only trace and legacy event evidence. To delete a
+session across memory, skills, terminal skill jobs, the ACP index, and
+trace/legacy together, use `jessica data forget` below. Prune and forget are
+offline single-writer operations; do not run them while another process is
+writing the same event store. On Unix, new evidence directories and files are
+owner-only (0700/0600), and exported bundles are 0600.
+
+### Cross-store data lifecycle
+
+`jessica data forget --session <id>` is the privacy path for every store that
+records session ownership:
+
+```bash
+jessica --config ~/.jessica/harness.toml data forget --session <id> \
+  --reason privacy --yes
+jessica --config ~/.jessica/harness.toml data forget --session <id> \
+  --reason privacy --dry-run --json
+jessica --config ~/.jessica/harness.toml data forget --artifact <sha256:digest> \
+  --reason privacy --yes
+```
+
+The session path plans first and refuses the whole request while a skill job is
+still pending or processing. It deletes memory entries and skills through their
+existing soft-delete triggers, removes terminal skill jobs, deletes the ACP
+index, records an explicit `skipped` line for artifacts, and deletes trace
+evidence last. If any earlier store fails, the trace evidence is kept, the
+operation is marked `partial`, and a rerun converges with `already_absent`
+receipts. Artifacts have no session/turn ownership in their sidecars, so
+session deletion never guesses; use `--artifact <digest>` to remove one
+content-addressed data file plus sidecar, or let the configured retention do
+it. Artifact deletion re-hashes the content and refuses a mismatched digest.
+
+Every operation is recorded in the event store as a `data_operations` row and
+append-only `data_receipts` rows (store, target, status, row/byte counts, time,
+and a bounded detail). Receipts never contain memory text, prompts, tool
+arguments, or file contents. `--operation <32-lowercase-hex>` reuses an
+operation id; `--json` emits the stable report; `--yes` is required outside
+`--dry-run`. The command requires an existing `[events].path` because receipts
+live there, and it never initializes a provider, wasm tool, or turn loop.
+
+`jessica data prune` applies explicit retention; it never runs implicitly:
+
+```bash
+jessica --config ~/.jessica/harness.toml data prune --memory --older-than 30d --yes
+jessica --config ~/.jessica/harness.toml data prune --skills --older-than 90d --yes
+jessica --config ~/.jessica/harness.toml data prune --acp --older-than 30d --yes
+jessica --config ~/.jessica/harness.toml data prune --artifacts --yes
+```
+
+Memory and skills are soft-deleted, ACP only deletes index files, and
+artifacts reuse `[tools].artifact_retention_days` / `artifact_max_bytes`.
+`--dry-run` reports counts (artifact cleanup is planned but not counted without
+running it), and every store gets a receipt. Trace retention is still
+`trace prune`; `data prune` does not replace it. Stop any ACP process using the
+same `[acp].state_dir` before running data commands; there is no cross-process
+lock. Event-store schema 4 adds the receipt tables; a schema-3 database is
+migrated on the next read-write open, and a read-only audit still requires the
+current schema.
 
 `jessica trace digest` prints the verified digest for one turn or all turns
 without a full verification report:

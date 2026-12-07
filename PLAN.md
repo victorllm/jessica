@@ -3664,7 +3664,7 @@ Phase 14 优先级与拆分说明：
 | 16.2 | 事件库 schema 4 与存储适配：`data_operations`/`data_receipts`、append-only trigger、迁移；memory/skills/skill_jobs 按 session 批量软删除；ACP 索引删除；行为测试 | ☑（2026-12-08） |
 | 16.3 | `jessica data forget --session`/`--artifact`：dry-run/yes/json/operation、preflight、trace 最后、receipt、幂等重跑；拒绝 open turn、shared session、active job、ACP 在线 | ☑（2026-12-08） |
 | 16.4 | `jessica data prune`：memory/skills/ACP 按 age/status 清理；artifacts 复用既有 cleanup；显式 per-store 选择；跳过活动 job/open session；不替代 `trace prune` | ☑（2026-12-08） |
-| 16.5 | 文档、权限与边界验收：README/Arch/CHANGELOG；部分失败注入、幂等、receipt、artifact digest 校验、ACP 离线约束 | ☐ |
+| 16.5 | 文档、权限与边界验收：README/Arch/CHANGELOG；部分失败注入、幂等、receipt、artifact digest 校验、ACP 离线约束 | ☑（2026-12-08） |
 | 16.6 | 全量验收并发布 v0.18.0 | ☐ |
 
 范围约束：
@@ -3683,6 +3683,8 @@ Phase 14 优先级与拆分说明：
 16.3 完成记录（2026-12-08）：新增 `jessica data forget`，支持 `--session <id>` 与 `--artifact <sha256:…>`、`--dry-run`/`--yes`/`--json`/`--operation`。Session 预检覆盖 trace 计划、memory/skills/live-job 计数、ACP 索引存在性；有 active skill job 时整个操作拒绝。执行顺序 memory → skills → skill_jobs → ACP → artifacts（session 级标记 skipped）→ trace（最后）；每 store 写 append-only receipt，失败则 trace 保留并标记 partial，可重跑。Artifact 路径经 canonicalize/界内检查、拒绝 symlink/非普通文件、删除前重算 SHA-256；data+sidecar 都删除。E2E 3 个：跨存储删除与 receipts/幂等重跑、dry-run 与 active-job 拒绝、artifact digest 校验与删除。未改 trace schema、冻结 API，未新增 crate。
 
 16.4 完成记录（2026-12-08）：新增 `jessica data prune`，显式 `--memory`/`--skills`/`--acp`/`--artifacts`，前三者要求 `--older-than`；memory/skills 按 created_at 软删除，ACP 按 updated_at 删除索引，artifacts 复用 `ArtifactStore::cleanup` 的 retention/byte budget。dry-run 给出每条 store 的计数（artifacts 只标记 planned），非 dry-run 写 prune operation 与每 store receipt；artifacts cleanup 的 failed>0 视为 partial。未包含 trace retention（仍由 `trace prune` 负责），未改冻结 API/schema/deps。E2E 新增 old/recent memory/skills/artifact 清理与保留测试；ACP 单测覆盖只删旧索引、幂等与不创建目录。
+
+16.5 完成记录（2026-12-08）：`README.md` 新增「Cross-store data lifecycle」章节，说明 `data forget --session/--artifact`、`data prune`、receipt 语义、trace 最后、partial/幂等重跑、artifact 无 session 归属、ACP 离线约束与 event-store schema 4 迁移；`Arch.md` 第 21 节标记 21.1–21.8 已落地。边界测试已由 `jessica-cli/tests/data_lifecycle_e2e.rs`（4 个：跨存储删除/receipt/幂等、dry-run/active job 拒绝、artifact digest、prune old/recent）与 ACP 单测覆盖；无新增 crate、无冻结 API/trace schema 变更。
 
 ---
 

@@ -1676,9 +1676,9 @@ G3 已于 2026-12-07 批准 `ed25519-dalek` v2（纯 Rust、`verify_strict`）�
 
 ---
 
-## 21. 全存储数据生命周期（v0.18.0 设计稿）
+## 21. 全存储数据生命周期（v0.18.0）
 
-> 本节是 Task 16.1 的设计产出，仅文档。16.2 起实现事件库 schema 4、存储适配与 `data forget`/`data prune`。v0.16.0 的 trace tombstone 与 `trace forget` 继续作为 trace/legacy 证据的唯一删除路径。
+> 21.1–21.8 已于 v0.18.0 落地（事件库 schema 4、memory/skills/job/ACP 适配、`data forget`/`data prune`、receipt 与测试）；21.10 是 v0.19.0 候选。v0.16.0 的 trace tombstone 与 `trace forget` 继续作为 trace/legacy 证据的唯一删除路径。
 
 ### 21.1 目标与非目标
 
