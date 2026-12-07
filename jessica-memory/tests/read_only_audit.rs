@@ -139,6 +139,79 @@ fn a_live_writer_with_pending_wal_frames_is_rejected() {
 }
 
 #[test]
+fn a_pending_wal_is_snapshotted_for_audit_without_modifying_the_source() {
+    let database = TempDatabase::new("audit-snapshot");
+    let session = SessionId::new("audit-snapshot-session");
+    let mut store = EventStore::open(database.path()).expect("store should open");
+    store
+        .append(
+            &session,
+            &model_delta("committed but not checkpointed"),
+            Timestamp::from_millis(3),
+        )
+        .expect("the append should commit");
+
+    let wal = sidecar(database.path(), "-wal");
+    let pending_before = std::fs::metadata(&wal)
+        .expect("a live writer must keep a WAL sidecar")
+        .len();
+    assert!(
+        pending_before > 0,
+        "the fixture must have pending WAL frames"
+    );
+
+    let audit = EventStore::open_audit(database.path())
+        .expect("a pending WAL must be readable through an audit snapshot");
+    let events = audit.events(&session).expect("snapshot events should read");
+    assert_eq!(
+        events.len(),
+        1,
+        "the snapshot must include committed frames"
+    );
+    match events[0].event() {
+        AgentEvent::ModelDelta { text } => {
+            assert_eq!(text, "committed but not checkpointed");
+        }
+        other => panic!("unexpected snapshotted event: {other:?}"),
+    }
+    drop(audit);
+
+    let pending_after = std::fs::metadata(&wal)
+        .expect("the source WAL must remain")
+        .len();
+    assert_eq!(
+        pending_after, pending_before,
+        "an audit snapshot must not checkpoint or rewrite the source WAL"
+    );
+    let error = EventStore::open_read_only(database.path())
+        .expect_err("the immutable audit path must still reject the live WAL");
+    assert!(matches!(error, EventStoreError::PendingWal { .. }));
+
+    drop(store);
+}
+
+#[test]
+fn a_new_event_store_file_is_owner_only_on_unix() {
+    let database = TempDatabase::new("permissions");
+    {
+        let mut store = EventStore::open(database.path()).expect("store should open");
+        store
+            .append(
+                &SessionId::new("permissions-session"),
+                &model_delta("private"),
+                Timestamp::from_millis(4),
+            )
+            .expect("append should succeed");
+    }
+    let mode = std::fs::metadata(database.path())
+        .expect("the event store file should exist")
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(mode, 0o600, "new event stores must be owner-only");
+}
+
+#[test]
 fn a_clean_database_is_audited_without_creating_sidecars() {
     let database = TempDatabase::new("clean");
     let session = SessionId::new("clean-session");

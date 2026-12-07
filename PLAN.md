@@ -3393,6 +3393,207 @@ Phase 13 非目标：
 
 ---
 
+## Phase 14（v0.16.0）：证据生命周期与审计可靠性（2026-12-07 规划；G2 已获用户指令批准）
+
+主题：在不削弱“轨迹即事实”的前提下，为证据增加可审计的保留期、隐私删除与崩溃后可读的审计路径。删除必须是显式的、整 turn 的、留下 tombstone 的；审计、digest、bundle 与 replay 必须能区分 verified/open/pruned，不能把被删除的证据静默当作不存在。
+
+背景与现状：
+
+- Phase 12 Deferred 已把 trace retention/GC、隐私删除、fsync/掉电持久性、签名/TSA 列为 v0.16.0 候选。
+- `jessica-memory` 的 `events`、`sessions`、`trace_events`、`trace_heads`、`trace_chain` 都有触发器禁止 `UPDATE`/`DELETE`；这是当前“证据不可篡改”的基础，也是 retention/forget 必须先设计的原因。
+- `trace verify --all`、`trace digest --all`、`trace export --all` 只枚举 `trace_heads`；未被 head 索引的孤儿 `trace_events` 行不可见（Task 8.3 既有 Deferred）。保留/删除若忽略孤儿行，会留下无法审计的残留内容。
+- one-shot CLI 经 `std::process::exit` 退出，`EventRecorder` 的 writer 任务或最后一个 `Arc` 可能未及时释放，文件库留下非空 `-wal`；紧接着的 `trace verify` 会被 `open_read_only` 以 `PendingWal` 拒绝，E2E 目前靠“先读写重开一次”规避。
+- `EventStore` 已使用 WAL + `synchronous = FULL`，并在干净 drop 时 checkpoint；崩溃后已提交事务可由 WAL 恢复，但当前只读审计路径不能直接读取 pending WAL。
+- 默认事件库位于 workspace 的 `.jessica/events.db`，没有统一的 0600/0700 文件权限策略；bundle 导出也没有。
+- v0.15 引入 child 车道后，turn 证据包含 parent attempt、child session 与 `ChildAgent` 事件；retention/forget 必须按 turn 聚合这些会话，不能只删 parent 行。
+
+目标：
+
+1. 整 turn 级保留：只处理已关闭且结构/语义验证通过的 turn；open、corrupt、验证失败的 turn 永不自动删除。
+2. 删除留下不可变 tombstone（turn id、原 turn digest、原事件数、删除时间、原因、释放字节数）；审计永远不把 pruned 当作 ok，也不静默缩小 `--all` 的集合。
+3. 提供显式 `trace prune`（保留期/数量/字节预算）与 `trace forget`（按 turn/session 的隐私删除）；默认关闭、支持 dry-run，非 dry-run 需要显式确认。
+4. 证据删除同时清理同一 turn 的 legacy `events`/`sessions` 行（单次事务），否则隐私删除只是表面删除；若 session 仍被存活 turn 引用，必须 fail-closed。
+5. 审计在正常退出后立即可用；崩溃留下的 pending WAL 可通过一致的只读快照审计；证据库/导出 bundle 在 Unix 上使用 owner-only 权限。
+6. verify/digest/export/verify-bundle/replay 对 pruned 有稳定、机器可读的语义；bundle 格式 additive 演进，旧 v1 仍可读。
+7. 不修改冻结的 `jessica-core` / `jessica-engine` 公共 API；trace schema 保持 v4（tombstone 是存储层元数据，不是新的 `TracePayload`）。若设计发现必须改，先停下并单开审批 Task。
+
+非目标：
+
+- 不实现签名/TSA；详见文末“拆分说明”。
+- 不实现自动定时 GC 守护进程；v0.16 先交付手动 prune 与显式配置的启动时 prune（是否启用由 14.1 决定，默认关闭）。
+- 不承诺 memory、skills、artifacts、ACP 索引的全量隐私删除；`trace forget` 只覆盖 trace + legacy event evidence，其他存储的删除须另开 Task。
+- 不做跨库归档、对象存储、分布式 GC、加密存储或密钥管理。
+- 不改正常 turn 的事件顺序、replay parity 或 CLI/ACP 的默认行为。
+
+审批门：
+
+- G2（阻塞 14.3 起）：批准在 `jessica-memory` 中引入“tombstone 前置”的整 turn 删除，并相应调整当前文档化的 append-only 不变量（`events`/`sessions` 仅允许在同一事务中存在 `forgotten_sessions` 收据时删除；trace 行仅允许在同一事务中存在 `trace_tombstones` 收据时删除）。不批准时只能执行 14.1（设计）与 14.2（审计可靠性）。
+- G1 不适用：本 Phase 预期不触碰 engine 冻结 API。
+- G3（不在本版本）：若后续引入签名/TSA，新增 crypto crate、算法与密钥生命周期须单独审批。
+
+### Task 14.1（仅文档，先于代码）：证据生命周期与删除契约
+
+范围：
+
+- 定义 prune 与 forget 的区别：prune 是保留期/容量策略，forget 是隐私请求；两者都以 turn 为删除单位，都写 tombstone。
+- 定义 tombstone schema、canonical digest、`trace_tombstones` / `forgotten_sessions` 表与删除触发器的精确前置条件；说明为什么仍能宣称“live 行不可篡改”。tombstone 只保存审计必需的最小字段，避免保存可逆的内容指纹。
+- 定义 turn→attempt session / child session 的映射与共享检测；定义 legacy `events`/`sessions` 的清理顺序与冲突拒绝。
+- 定义 open/corrupt/孤儿行/缺失 legacy mirror 时的 fail-closed 行为；定义孤儿 `trace_events`/`trace_chain` 的发现与处理（不得静默忽略）。
+- 定义 verify/digest/bundle/replay 的 pruned 语义、退出码、JSON 版本与 bundle v1→v2 兼容策略。
+- 定义审计快照路径：pending WAL 时用 SQLite backup/只读快照（不修改原库），以及失败时的稳定错误。
+- 输出到 PLAN/Arch；列出需要用户批准的 G2 具体条款。不得改代码、不得 bump schema、不得新增依赖。
+
+Task 14.1 设计记录（2026-12-07，仅文档；用户指令“开始 v0.16.0 开发，直至全部完成”构成 G2 批准）：
+
+- **D1 存储 schema（`jessica-memory` schema v3）**：新增只增不改的 `trace_tombstones`：
+  `turn_id`（PK）、`kind`（`pruned`/`forgotten`）、`original_digest`（64 hex）、`original_last_seq`、`original_created_at`、`removed_at`、`reason`、`released_bytes`。新增 `forgotten_sessions`：
+  `session_id`（PK）、`kind`、`removed_at`、`reason`。两表都有拒绝 `UPDATE`/`DELETE` 的触发器。`SCHEMA_VERSION` 2→3；迁移只新增表和替换删除触发器，不改既有列与行。
+- **D2 删除守卫**：`trace_events`、`trace_chain`、`trace_heads` 的 `BEFORE DELETE` 触发器改为“同一事务中必须存在相同 `turn_id` 的 tombstone，否则 ABORT”；`events`、`sessions` 的删除触发器改为“同一事务中必须存在相同 `session_id` 的 `forgotten_sessions` 收据，否则 ABORT”。`UPDATE` 仍然全部拒绝。删除 API 先写收据、再删行，二者在同一 `BEGIN IMMEDIATE` 事务中；回滚时收据和删除一起回滚。live 行的不可篡改不变量保留：没有收据的任何删除仍然被数据库拒绝；拥有完整库写权限的攻击者仍可删触发器重写证据，这一既有威胁模型不变。
+- **D3 turn↔session 映射**：turn 的会话集合为 `trace_events` 中该 `turn_id` 的所有非空 `session_id`（包含 parent attempt 与 child session）。session 被“共享”当且仅当它出现在删除集合之外的任一 turn。prune 遇到共享 session 时跳过该 turn 并报告；forget 遇到共享 session 时整次请求 fail-closed 并列出冲突。legacy 清理顺序为 `events`（按 session）→ `sessions`（按 session）；任何一行 legacy 都不得在其他存活 turn 的会话集合中。只含 `TurnStarted`/`TurnEnded` 而没有 session 的 turn 只删 trace 行。
+- **D4 fail-closed 边界**：只处理 closed 且通过结构校验、语义校验、镜像校验的 turn；open、结构/semantic/mirror invalid、缺 head、缺 chain、孤儿行一律不删。新增 `EventStore::trace_orphans()` 覆盖 `trace_events`/`trace_chain`/`trace_heads` 三者互不匹配的 turn；`trace prune`/`trace forget` 在发现任一孤儿时拒绝执行并报告，孤儿修复另开 Task。`trace_turn` 在 prune 事务内再次校验 closed 与调用方给出的期望 digest，防止 verify 与删除之间的 TOCTOU。
+- **D5 prune 选择**：`--older-than <N>(s|m|h|d)` 用 turn 的结束时间（`trace_events.timestamp` 的最大值，空则 `trace_heads.created_at`）与 CLI 传入的 `now` 比较；`--keep <N>` 保留最新 N 个 closed turn，其余 closed turn 为候选；`--max-bytes <N>` 从最老 closed turn 开始删除，直到 live trace payload 字节数（`length(payload_json)` 之和）不超过 N。排序为 `(end_timestamp, turn_id)` 升序，保证确定性。必须显式提供至少一个选择条件；默认不删除。open turn 永不入选且不计入 `--keep` 的 N。prune 的 tombstone `kind=pruned`，`reason` 由 CLI 提供（默认 `retention`）。
+- **D6 forget 单位**：只支持整 turn 删除。`--turn <id>` 删除一个 turn；`--session <id>` 找出所有引用该 session 的 turn（parent attempt 或 child 车道）并整组删除；若组内任一 turn open/invalid，或组内任一 session 与组外存活 turn 共享，则拒绝。`--reason` 必填（非空、≤512 字节），非 dry-run 必须 `--yes`。`forget` 的 tombstone `kind=forgotten`；同一事务写 `forgotten_sessions` 收据并清理 legacy 行。`--session` 没有关联 traced turn 时报错，不承诺清理无 trace 的 legacy 残留（记入 Deferred）。`trace forget` 明确只覆盖 trace + legacy event evidence；memory/skills/artifacts/ACP 索引不在本版本。
+- **D7 审计语义**：`TraceStatus` 增加 `Pruned`（不是 `Invalid`）。`trace verify --turn` 对 tombstone 输出 kind、original digest、last seq、created_at、removed_at、reason、released_bytes；默认 exit 1，`--allow-pruned` 显式接受。`trace verify --all` 同时枚举 live heads 与 tombstones；无 tombstone 时 JSON 形状和 `report_version: 3` 不变，有 tombstone 时新增可选 `pruned` 数组、`summary.pruned` 并把 `report_version` 升为 4；默认任何 pruned 都非 0 退出，`--allow-pruned` 才允许 0。`trace digest --all` 默认仍只覆盖 live turn（旧契约不变）；新增 `--include-pruned` 使用新 domain `jessica.trace.lifecycle.v1`，对 `(live turn_id, digest)` 与 `(tombstone turn_id, kind, original_digest, original_last_seq, original_created_at, removed_at, reason, released_bytes)` 做长度前缀排序 SHA-256，输出独立的 full-state digest。bundle 在有 tombstone 时写 v2（新增 `tombstones` 数组与 `jessica.trace.bundle.v2` 聚合 domain），无 tombstone 仍写 v1；`verify-bundle` 同时接受 v1/v2，v2 必须校验 tombstone 数组与聚合 digest，合法 v2 的结构退出码为 0 并报告 pruned 计数。`--replay` 对 pruned turn 返回 `ReplayStatus::Unsupported`（reason `evidence was pruned`）；`--allow-pruned` 时结构检查通过且跳过 replay，否则退出 1。
+- **D8 审计快照与收尾**：`EventStore::open_audit` 在无 pending WAL 时复用 `open_read_only`（immutable、不创建 sidecar）；有非空 `-wal` 时用 `rusqlite` 现有 crate 的 `backup` feature（不新增第三方 crate）把只读连接看到的已提交状态复制到内存库，原库与 WAL 不改写；只读目录且缺 `-shm` 时返回稳定的 `PendingWal` 错误。CLI 的 trace 审计命令改用 `open_audit`。`TurnSetup::shutdown` 改为等待 journal writer 任务结束，确保最后一个 `EventRecorder` Arc 在 `std::process::exit` 前释放并 checkpoint；保留 sync `TurnJournal::shutdown` 供测试/异常路径。Unix 上新建证据库父目录 0700、新建事件库文件 0600、bundle/export 输出 0600；已存在文件不改权限。
+- **D9 风险与延后**：prune/forget 是离线独占操作，不解决多进程并发写；审计快照在活 writer 下是某一提交时刻的一致视图，不保证包含最后未提交事务；bundle 仍非签名；无 trace 的 legacy session 清理、孤儿修复、memory/skills/artifacts/ACP 全存储删除、自动定时 GC 均记入 Deferred。`jessica-core` 与 `jessica-engine` 冻结公共 API 不变；trace schema 保持 v4。
+
+完成记录（2026-12-07，仅文档）：本 Task 产出上述 D1–D9 设计记录与 Arch.md 第 9.7 节；用户指令“开始 v0.16.0 开发，直至全部完成”视为 G2 批准。未改代码、未 bump schema、未新增依赖；`jessica-core`/`jessica-engine` 冻结 API 与 trace schema v4 保持不变。实际耗时未精确计时。
+
+### Task 14.2：审计可用性、干净收尾与证据文件权限（不依赖 G2）
+
+范围：
+
+- 修复 one-shot CLI 退出路径：确保 writer 任务与最后一个 `EventRecorder` 在 `std::process::exit` 前释放并 checkpoint；不改变 `TurnSetup::shutdown` 的公共语义。
+- `jessica-memory` 新增审计快照打开路径：检测到非空 `-wal` 时，用 SQLite backup 或等价的安全快照把已提交状态复制到内存，再走现有 `trace_turn`/`trace_verify` 校验；原库保持不变，干净库仍不创建 sidecar。
+- Unix 上证据库父目录 0700、bundle/导出文件 0600；文档化 umask 行为。
+- 行为测试：真实 one-shot CLI 写 turn 后立即 `trace verify` 成功（不再手动重开）；SIGKILL 后审计包含全部已提交 turn；活 writer 的快照一致；clean DB 审计不创建 sidecar；权限断言。
+- 不改 `jessica-core`/`jessica-engine` 公共 API；若必须给 engine 增加 close/checkpoint 方法，先停下并单开审批 Task。
+
+完成记录（2026-12-07，实际耗时未精确计时）：
+
+实现：
+
+- `jessica-memory`：workspace `rusqlite` 启用 `backup` feature（原有 crate，不新增第三方依赖）。新增 `EventStore::open_audit`：无 pending WAL 时复用 `open_read_only`；有非空 `-wal` 时用 SQLite online backup 把已提交状态复制到私有内存库，原库与 WAL 不改写。新增 `pending_wal_bytes`、`validate_audit_connection`、`read_only_uri` 与 `AuditSnapshot`/`Permissions` 错误。新建事件库文件在 Unix 上设为 0600；已存在文件不改权限。
+- `jessica-cli`：`trace verify`/`digest`/`export` 的审计打开全部改用 `open_audit`。bundle/export 输出在 Unix 上设为 0600。
+- `jessica-engine`：新增 `TurnJournal::shutdown_and_wait`，发送 `Shutdown` 后有界等待 writer 任务结束，超时则 abort 并 await；`TurnSetup::shutdown` 改为 async，12 个调用点改为 `.await`。这样 writer 持有的 `Arc<dyn EventJournal>` 会在 CLI `std::process::exit` 前释放，最后一个 `EventStore` 能正常 checkpoint WAL。`EventRecorder::open` 新建的叶子父目录在 Unix 上设为 0700。
+- `jessica-cli/tests/context_e2e.rs` 删除“先读写重开 checkpoint”的规避，改为断言 one-shot 退出后 `events.db-wal` 为空，并立即验证/replay trace。
+
+测试：新增/更新 7 个行为测试：pending WAL 审计快照且不修改源 WAL、SIGKILL 后审计快照包含全部已提交事件、新建事件库 0600、新建证据目录 0700、bundle 0600、one-shot 干净退出无 pending WAL、引擎 recorder 目录/文件权限。它们与既有测试一起通过。
+
+偏离/说明：`shutdown_and_wait` 使用 5 秒有界等待，超时 abort；实现过程中 `context_e2e` 暴露了“timeout 成功后再次 await 已完成 JoinHandle”的 panic，已改为只在超时分支 abort+await。`open_audit` 在 pending WAL 且目录可写时可能创建或复用 SQLite 的 `-shm` sidecar；它不修改数据库或 WAL，只读目录无法提供 SHM 状态时返回 `AuditSnapshot` 错误。`EventRecorder` 只收紧新建的叶子父目录，不递归修改既有祖先目录权限。
+
+验收：`cargo fmt --check` 通过；`cargo clippy --workspace --all-targets -- -D warnings` 通过；`cargo test --workspace --locked` 通过（1291 passed, 0 failed, 2 ignored）；`cargo tree -p jessica-engine --edges normal` 仅 core/harness/memory/runtime；`cargo run -p jessica-engine --example governed_turn` 通过（12 durable events）。
+
+### Task 14.3：turn 级 prune 与 tombstone（依赖 G2）
+
+范围：
+
+- `jessica-memory` schema v3：新增 `trace_tombstones`、`forgotten_sessions`（名称以 14.1 为准）与删除前置触发器；`EventStore::prune_turns` 在单个 `BEGIN IMMEDIATE` 事务内校验 digest、写 tombstone、删除 trace 行与 legacy 行。
+- 选择规则：只选 closed 且验证通过的 turn；按 turn 结束时间（trace 最后事件 timestamp）、数量或字节预算确定性排序；open/corrupt/孤儿/共享 session fail-closed 或跳过并报告。
+- CLI `trace prune`：`--older-than`、`--keep`、`--max-bytes`、`--dry-run`、`--json`、非 dry-run 的显式确认；默认不删除。
+- 崩溃/并发：事务回滚不留半删；删除后 survivor 的 chain/verify 不变；tombstone digest 等于删除前 digest；重复 prune 幂等。
+- 行为测试覆盖边界选择、open/corrupt 跳过、dry-run 无副作用、legacy 行同步清理、shared session 拒绝、SIGKILL/回滚。
+
+完成记录（2026-12-07，实际耗时未精确计时；与 14.4 共享同一次代码实现，合并提交）：
+
+实现：
+
+- `jessica-memory`：`SCHEMA_VERSION` 2→3。新增 `trace_tombstones` 与 `forgotten_sessions` 两张只增不改的收据表；`events`/`sessions`/`trace_events`/`trace_heads`/`trace_chain` 的 `DELETE` trigger 改为“同一事务存在对应收据才放行”，`UPDATE` 继续全部拒绝。新增 `lifecycle` 模块：`prune_turns`、`trace_turn_metrics`、`trace_orphans`、`turns_for_session`、`trace_tombstones`/`trace_tombstone`，以及 `PruneRequest`/`PruneReport`/`SkippedTurn` 等类型。迁移 3 会 drop 旧 delete trigger 并重建新守卫；`repair_schema` 复用同一安装函数。`trace_turn` 抽出 `load_trace_turn(&Connection, ...)` 供删除事务内复验。
+- prune 语义：只选 closed 且通过结构/链/digest 校验的 turn；按 `(end_timestamp, turn_id)` 确定性排序；`--max-bytes` 以 live trace payload 字节数为预算；共享 session 的候选会被迭代移除并报告；open/invalid/missing/digest 变化均不删除。事务内先写所有 tombstone，再写 `forgotten_sessions` 收据，最后删除 trace（chain→events→heads）与 legacy（events→sessions）。
+- `jessica-cli`：新增 `trace prune`（`--older-than`/`--keep`/`--max-bytes` 三选一，`--dry-run`、`--yes`、`--json`、`--reason`）。规划阶段走 `open_audit` 快照并复用 `verify_stored_turn` 的结构/语义/镜像校验；非 dry-run 再以读写方式打开同一库，由存储层复验 digest/closed/共享 session 后删除。
+- 测试：新增 `jessica-memory/tests/lifecycle.rs` 8 个行为测试（prune 选择与 survivor、open/digest 不匹配跳过、共享 session、forget 幂等、共享 session 拒绝、无收据 DELETE 仍被拒绝、孤儿行拒绝、metrics 排序）；更新 schema 版本相关测试。
+
+偏离/说明：`trace prune` 的候选集只来自 closed turn，因此 open turn 不会出现在 `skipped` 报告中，而是直接不入选；`trace forget` 对 open turn 明确拒绝。`--max-bytes` 只计 trace payload 字节，legacy 字节不计入预算；tombstone 的 `released_bytes` 则统计 trace + legacy payload JSON 字节，不含 SQLite 开销。存储层只复验结构、链、closed 与 digest；semantic/mirror 校验由 CLI 在规划阶段完成，直接调用 `EventStore::prune_turns` 的 embedder 必须自行先跑完整 verify。prune/forget 是离线单写者操作；非 dry-run 会以读写方式打开库，首次运行可能把 v2 库迁移到 v3。
+
+验收：`cargo fmt --check` 通过；`cargo clippy --workspace --all-targets -- -D warnings` 通过；`cargo test --workspace --locked` 通过（1306 passed, 0 failed, 2 ignored）。
+
+### Task 14.4：turn/session 级 forget（依赖 G2）
+
+范围：
+
+- CLI `trace forget --turn <id>` / `--session <id>` `--reason <text>` `--yes [--json]`；`--session` 解析到包含该 session 的所有 turn（parent attempt 或 child 车道），整 turn 删除，避免留下半个 attempt。
+- 删除同一事务内该 turn 的 trace 行、legacy `events`/`sessions` 行；若 session 仍被任何存活 turn 引用则拒绝并列出冲突；open/corrupt turn 拒绝。
+- 明确范围：不删除 memory/skills/artifacts 内容；文档写清 `trace forget` 的边界，并登记全存储隐私删除为 Deferred。
+- 行为测试：直接查询 SQLite 证明内容物理消失；其他 turn 不受影响；tombstone 保留且 verify 显示 pruned；重复 forget 幂等；中途失败回滚。
+
+完成记录（2026-12-07，实际耗时未精确计时；与 14.3 合并提交）：
+
+实现：
+
+- `jessica-memory`：新增 `forget_turns` 与 `forgotten_session`。`forget_turns` 对任一 missing/open/structural invalid/digest 变化/共享 session 直接返回 `LifecycleRefused`，不做部分删除；已 tombstone 且无行的 turn 进入 `already`，重复请求幂等。成功时写 `kind=forgotten` 的 tombstone 与 `forgotten_sessions` 收据，再删除 trace 与 legacy 行。`forgotten_session` 用于 `--session` 在没有 live trace 行时识别已删除 receipt。
+- `jessica-cli`：新增 `trace forget --turn <id> | --session <id> --reason <text>`，支持 `--dry-run`、`--yes`、`--json`。`--session` 通过 `turns_for_session` 解析到所有引用 turn；规划阶段复用完整 verify，检查共享 session，再在读写事务中由存储层复验并删除。没有 live trace 的 session 若已有 receipt 则报告 `already_sessions`，否则报错。
+- 测试：`jessica-cli/tests/trace_lifecycle_e2e.rs` 7 个端到端场景（prune dry-run/apply/幂等、无 `--yes` 拒绝、open turn 不被删除、forget dry-run/apply/幂等、`--session` 删除、共享 session 拒绝、open turn/缺 reason/缺 `--yes` 拒绝）；memory 的 forget 行为测试覆盖物理删除、幂等与共享拒绝。
+
+偏离/说明：`trace forget` 只覆盖 trace + legacy event evidence，不删除 memory/skills/artifacts/ACP 索引；`--session` 在没有任何 live trace 且没有 receipt 时报错，不承诺清理无 trace 的 legacy 残留（已登记 Deferred）。`--reason` 必填且 ≤512 字节；非 dry-run 必须 `--yes`。重复 `--session` 请求在 receipt 存在时成功并报告 `already_sessions`，但无法还原被删除的 turn id 列表。
+
+验收：与 14.3 同一次全量验收通过（1306 passed, 0 failed, 2 ignored）；`trace_lifecycle_e2e` 7 个场景全部通过。
+
+### Task 14.5：verify / digest / bundle / replay 的 pruned 语义（依赖 14.3、14.4）
+
+范围：
+
+- `trace verify`：新增 `pruned` 状态/tombstone 详情；`--all` 默认对 pruned 非 0 退出，新增 `--allow-pruned` 显式接受；`--turn` 指向 pruned 时报告原 digest 与原因。
+- `trace digest`：默认 live digest 语义不变；新增覆盖 tombstone 的 full-state digest（新 domain/版本），避免 prune 静默改变旧契约。
+- `trace export` / `verify-bundle`：bundle v2 additive 携带 tombstones；v1 仍可读；pruned turn 不得伪装成缺席或 ok；聚合 digest 覆盖 tombstone。
+- `trace verify --replay`：pruned turn 为 `unsupported` 并给出稳定原因；`--all --replay` 的批量汇总与退出码覆盖 pruned。
+- 行为测试：文本/JSON/退出码、v1/v2 bundle、篡改 tombstone 可检测、无 tombstone 时输出形状不变、pruned turn 不会被静默省略。
+
+完成记录（2026-12-07，实际耗时未精确计时）：
+
+实现：
+
+- `jessica-memory`：新增 `lifecycle_digest`（domain `jessica.trace.lifecycle.v1`，按 turn id 排序、长度前缀编码 live digest 与 tombstone 字段）与 `EventStore::trace_lifecycle_digest`；`TraceTombstone`/`tombstone kind` 作为公共存储 API 暴露。
+- `jessica-cli`：`TraceStatus` 增加 `Pruned`；`TurnVerification` 增加可选 `tombstone` 详情；`trace verify --turn` 对 tombstone 输出 kind/original_digest/last_seq/created_at/removed_at/reason/released_bytes，默认 exit 1，`--allow-pruned` 接受；`--all` 合并 live heads 与 tombstones，有 tombstone 时报告 `report_version: 4` 与 `summary.pruned`，无 tombstone 时保持原有形状与版本 3；`--replay` 对 pruned 返回 `unsupported`（reason `evidence was pruned`），`--allow-pruned` 时结构通过并跳过 replay。
+- `trace digest`：默认 `--all` 保持 live-only `jessica.trace.digest.v1` 契约；新增 `--include-pruned`（仅 `--all`）输出 tombstone 数组、`lifecycle_digest` 与 `jessica.trace.lifecycle.v1`，`report_version: 2`；默认 `--all` 发现 tombstone 时在 stderr 明确提示被排除；`--turn` 指向 tombstone 时默认 exit 1，`--allow-pruned` 接受。
+- bundle：`TraceBundle` 增加可选 `tombstones`；有 tombstone 时写 `bundle_version: 2` / `jessica.trace.bundle.v2`，聚合使用 `lifecycle_digest`；无 tombstone 仍写 v1。`verify-bundle` 同时接受 v1/v2，v2 重建 live chain 后与 bundle tombstones 一起计算聚合，pruned 行计入报告与 `summary.pruned`；`--expect` 对 v2 聚合生效。`trace export --turn <pruned>` 明确拒绝并提示 `--all`；`trace export --all` 导出 tombstone。
+- 测试：新增 3 个 CLI e2e 场景（pruned verify/replay/`--allow-pruned`、pruned digest/`--include-pruned`/full-state digest、v2 bundle 导出/离线验证/篡改 tombstone/`--expect`/pruned single export 拒绝）；既有 `trace_bundle_e2e`、`trace_verify_e2e`、lifecycle e2e 全部通过。
+
+偏离/说明：计划中的“新增可选 `pruned` 数组”改为把 pruned 行放进 `turns` 并附 `tombstone` 字段；无 tombstone 时 JSON 形状和 `report_version: 3` 完全不变，有 tombstone 时 `report_version: 4`，因此审计不会静默遗漏。`trace digest --all` 默认仍只输出 live digest（保持旧契约），但会在 stderr 提示被排除的 tombstone 数量；`--include-pruned` 明确输出 full-state digest。v2 bundle 的聚合 digest 复用 lifecycle digest domain，不另建 bundle v2 domain；合法 v2 bundle 的结构验证退出 0，`--allow-pruned` 不是 bundle 验证的前置条件。`--include-pruned` 只在 `--all` 下允许。
+
+验收：`cargo fmt --check` 通过；`cargo clippy --workspace --all-targets -- -D warnings` 通过；`cargo test --workspace --locked` 通过（1309 passed, 0 failed, 2 ignored）。
+
+### Task 14.6：验收与发布 v0.16.0
+
+范围：
+
+- 全量 fmt/clippy/test、engine 依赖边界与示例、engine docs。
+- README/Arch/CHANGELOG：保留期、prune/forget 边界、审计快照、文件权限、pruned 语义、bundle v1/v2。
+- 版本升至 `0.16.0`，用户授权后发布并回读资产；兼容性：trace v1–v4 可读、无 tombstone 的库行为不变、bundle v1 仍可验证。
+
+完成记录（2026-12-07，发布准备完成；远端发布待用户明确授权）：
+
+- 版本：根 `Cargo.toml` 的 `[workspace.package] version` 与 `Cargo.lock` 的 9 个成员升至 `0.16.0`。
+- 文档：`CHANGELOG.md` 新增 v0.16.0（prune/forget、tombstone schema v3、pruned verify/digest/bundle、审计快照、干净收尾、权限与兼容性）；`README.md` 新增保留期/隐私删除、pruned verify/digest、bundle v2 与 schema v3 说明；`Arch.md` 状态快照升至 `0.16.0`，9.4/9.6/9.7 改为当前行为。
+- 验收：`cargo fmt --check` 通过；`cargo clippy --workspace --all-targets -- -D warnings` 通过；`cargo test --workspace --locked` 通过（1309 passed, 0 failed, 2 ignored）；`cargo tree -p jessica-engine --edges normal` 仅 core/harness/memory/runtime；`cargo run -p jessica-engine --example governed_turn` 通过（12 durable events）；`RUSTDOCFLAGS="-D warnings" cargo doc -p jessica-engine --no-deps` 通过。
+- Release 构建：`cargo build --release --locked -p jessica-cli` 成功（57.47s）；`target/release/jessica --version` 输出 `jessica 0.16.0`；二进制约 38 MiB，sha256 `bac8f32ec2ac002048639d578a74ff6a37a68e18c3df6be7e03aca058951b269`。
+- 发布状态：本轮未 push、未创建 tag、未创建 GitHub Release。发布属于对外操作，等待用户明确授权后执行 push/tag/Release workflow 并回读资产。
+
+| Task | 内容 | 状态 |
+| --- | --- | --- |
+| 14.1 | 证据生命周期与删除契约（仅文档） | ☑（2026-12-07） |
+| 14.2 | 审计可用性、干净收尾与文件权限 | ☑（2026-12-07） |
+| 14.3 | turn 级 prune 与 tombstone（G2） | ☑（2026-12-07） |
+| 14.4 | turn/session 级 forget（G2） | ☑（2026-12-07） |
+| 14.5 | verify/digest/bundle/replay 的 pruned 语义 | ☑（2026-12-07） |
+| 14.6 | 验收与发布 v0.16.0 | ☑（2026-12-07，发布准备完成；远端发布待授权） |
+
+Phase 14 优先级与拆分说明：
+
+- 最小可用里程碑 M1 = 14.1 + 14.2：即使 G2 未批准，也能先修复“写完 trace 必须手动重开才能 verify”的审计缺陷，并收紧证据文件权限；可作为 v0.15.1 patch 单独发布（若用户希望尽快发布）。
+- M2 = 14.3 + 14.5：保留期与审计语义；M3 = 14.4 + 14.6：隐私删除与发布。
+- 签名/TSA 从原 v0.16.0 候选拆到 v0.17.0：它需要新增 crypto crate、算法/密钥生命周期与外部时间戳信任模型，属于独立安全立项；v0.16 先把 tombstone 的 canonical digest 与 bundle v2 固定下来，使后续签名不必重做格式。若用户坚持 v0.16 包含签名，则需先批 G3 并追加 14.7，不能在本 Phase 内静默引入依赖。
+- 自动 retention/GC 定时器不在本版本；先证明手动 prune 的语义与崩溃安全，再单开 Task 设计守护进程/启动时自动 prune。
+- memory/skills/artifacts/ACP 索引的全量隐私删除不在本版本；`trace forget` 文档必须明确“仅证据层”。
+
+同期硬化候选（不并入 14.x 主线，由用户决定是否单开 Task 或先发 patch）：
+
+- engine 侧 `delegate_task` 超时嵌套不变量：当前只在 CLI 校验 child `[delegation].timeout` < parent tool timeout；公共 embedder 路径不校验，父工具超时丢弃 child 后 journal 可能拒绝关闭 turn。修复需决定 engine 配置/委派校验或可取消工具执行钩子，可能触及冻结 API 的行为语义，必须先审批。
+- journal child bracket key 不含 attempt：同一 turn 的 acceptance 重试若生成相同 task/tools 且复用 call id，会被判为 started twice；修复需评估 verify/replay 分组与旧 trace 兼容。
+- parent tool timeout 丢弃在途 child 的闭合路径：13.2 只覆盖非正常父终止，父仍以 `Completed` 收尾的路径尚未定义。
+- 单 Agent 内并行工具执行、MCP HTTP/SSE、WASM 插件签名、多 Agent depth > 1：均不在 v0.16 范围。
+
+---
+
 Claude Code 执行纪律（写入 CLAUDE.md 末尾）
 
 1. 一次会话只做一个 Task，完成后主动运行该 Task 的所有验收命令，把结果贴出来。
@@ -3497,6 +3698,10 @@ Deferred（待办，由用户决定是否单开 Task）
 
 · Task 13.1 设计发现（不在 13.1 实现）：`delegate_task` 的超时嵌套目前只在 CLI 校验（child `[delegation].timeout` < parent tool timeout）。engine 作为公共嵌入入口不校验该不变量；若 embedder 让 parent tool timeout 更短，外层 `GovernedTool` 超时会丢掉在途 child future，而父循环继续运行并以 `Completed` 收尾，journal 会因 open child 拒绝关闭 turn（13.2 的闭合路径只覆盖非正常父终止）。若要让 engine 自身守住该不变量，需单开 Task 决定在 engine 配置/委派校验中加入父工具超时，或提供可取消的工具执行钩子；未获批准前不得改冻结 API。
 · Task 13.1 设计发现（既有问题，不阻塞 13.2–13.4）：journal 的 child bracket key 是 `(child_session_id, call_id)`，不含 attempt。同一 turn 的两次 acceptance attempt 若生成相同 task/tools（相同 `child_session_hash`）且使用相同 parent call id，会被判为 “started twice”。13.3 的 sibling 并发不触发（同一消息内 call id 不同），只有跨 attempt 复用才触发。若需修复，须单开 Task 决定 key 是否加入 attempt，并评估 verify/replay 分组与旧 trace 兼容。
+
+· Phase 14 规划拆分（2026-12-07）：签名/TSA 从原 v0.16.0 候选拆到 v0.17.0。原因：需要新增 crypto crate、算法与密钥生命周期、外部时间戳信任模型，属于独立安全立项；v0.16 先固定 tombstone canonical digest 与 bundle v2，使后续签名不必重做格式。恢复条件：用户批准 G3 并单开 Task。
+· Phase 14 规划拆分（2026-12-07）：自动 retention/GC 定时器不在 v0.16.0；先证明手动 `trace prune` 的语义、崩溃安全与审计兼容，再单开 Task 设计守护进程或启动时自动 prune。
+· Phase 14 规划拆分（2026-12-07）：memory/skills/artifacts/ACP 索引的全量隐私删除不在 v0.16.0；`trace forget` 仅覆盖 trace + legacy event evidence，其他存储的硬删除须单开 Task 定义跨存储事务与引用检测。
 
 · Phase 12（2026-11-28 规划，2026-11-29 完成；v0.13.0 已发布）：上下文窗口治理与长任务可验证性。用户已确认版本主题对调：v0.13.0 先补上下文窗口/长任务短板，v0.14.0 再做多 Agent 治理与子轨迹可验证。12.1 已完成（2026-11-28）：`[context]` 配置、每轮预算快照、保守估算、usage 校正与 `tracing` 观测。12.2 已完成（2026-11-29）：最老连续已完成 turn 的摘要式压缩、tool 对完整性、前缀/最近 turn 保留、fail-open、无递归摘要与 disabled 零调用。12.3 已完成（2026-11-29，core v4 已批准）：`ContextCompressed` trace-only 证据与 `trace verify --replay` 确定性重建，压缩收紧为有 trace sink 才运行。12.4 已完成（2026-11-29）：固定前缀字节稳定、Anthropic 显式缓存 opt-in、cache usage 仅 tracing、不改 `TokenUsage`。12.5 已完成（2026-11-29）：30+ turn 脚本化 SSE E2E 覆盖多次压缩/fail-open/大工具结果 artifact/resume/trace verify，CLI 与 ACP 默认关闭回归，README/Arch 限制说明。12.6 已完成（2026-11-29）：v0.13.0 已通过 PR #54 合并、tag `v0.13.0` 与 Release workflow 发布（run 46217916354）；12.7 的 9.3b/9.7b 依赖审批，未实施且不阻塞本版。压缩仍默认 disabled。详见 Phase 12 章；各 Task 仍须逐个确认后实施。
 · Task 12.5 发现（既有行为，不在 12.5 修复）：one-shot CLI 在 `main` 中经 `std::process::exit` 退出，不会 drop `EventStore`，文件库因此留下非空 `-wal` sidecar；紧接着运行 `jessica trace verify` 会被只读审计以 `PendingWal` 拒绝。当前 E2E 先以读写方式重开事件库完成 checkpoint 再审计。若要让“运行后立即审计”无需人工步骤，需单独 Task 选择在 exit 前显式 checkpoint，或调整审计入口的 WAL 契约（后者需重新评估 `immutable=1` 的只读语义）。

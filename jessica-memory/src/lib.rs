@@ -48,6 +48,7 @@
 
 mod embedding;
 mod fts_query;
+mod lifecycle;
 mod memory_log;
 mod memory_store;
 mod skill_jobs;
@@ -67,6 +68,10 @@ use thiserror::Error;
 pub use embedding::{
     BruteForceIndex, DeterministicEmbedder, EmbedError, Embedder, VectorError, VectorIndex,
     VectorIndexError, VectorMatch, decode_vector, encode_vector,
+};
+pub use lifecycle::{
+    ForgetReport, ForgetRequest, LifecycleTurn, LifecycleTurnRequest, PruneReport, PruneRequest,
+    SkippedTurn, TombstoneKind, TraceTombstone, TraceTurnMetrics, lifecycle_digest,
 };
 pub use memory_log::{
     MemoryEntryId, MemoryLog, MemoryLogError, MemoryRecord, NewMemoryEntry, WorkspaceScope,
@@ -104,8 +109,11 @@ END;
 
 CREATE TRIGGER IF NOT EXISTS events_append_only_delete
 BEFORE DELETE ON events
+WHEN NOT EXISTS (
+    SELECT 1 FROM forgotten_sessions WHERE session_id = OLD.session_id
+)
 BEGIN
-    SELECT RAISE(ABORT, 'events are append-only: DELETE is not allowed');
+    SELECT RAISE(ABORT, 'events require a forgotten-session receipt to delete');
 END;
 
 CREATE TABLE IF NOT EXISTS sessions (
@@ -122,8 +130,11 @@ END;
 
 CREATE TRIGGER IF NOT EXISTS sessions_append_only_delete
 BEFORE DELETE ON sessions
+WHEN NOT EXISTS (
+    SELECT 1 FROM forgotten_sessions WHERE session_id = OLD.session_id
+)
 BEGIN
-    SELECT RAISE(ABORT, 'sessions are immutable: DELETE is not allowed');
+    SELECT RAISE(ABORT, 'sessions require a forgotten-session receipt to delete');
 END;
 "#;
 
@@ -135,9 +146,11 @@ const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 /// Version 1 adds the versioned trace tables without changing or rewriting the
 /// legacy `events` and `sessions` tables. Version 2 adds the append-only
 /// `trace_chain` table and backfills one SHA-256 link per existing trace entry.
+/// Version 3 adds `trace_tombstones` and `forgotten_sessions`; the delete
+/// triggers now require these receipts, so ordinary deletes remain rejected.
 /// Migrations are applied one version at a time inside a transaction; a schema
 /// change bumps this constant and adds the matching arm in `apply_migration`.
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 3;
 
 /// Milliseconds since the Unix epoch, supplied by the caller.
 ///
@@ -236,11 +249,16 @@ impl EventStore {
     /// journaling with `synchronous = FULL`.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, EventStoreError> {
         let path = path.as_ref();
+        let existed = path.exists();
         let connection = Connection::open(path).map_err(|source| EventStoreError::Open {
             path: path.to_path_buf(),
             source,
         })?;
-        Self::initialize(connection)
+        let store = Self::initialize(connection)?;
+        if !existed {
+            set_private_file_permissions(path)?;
+        }
+        Ok(store)
     }
 
     /// Opens a private in-memory database, primarily for tests and short-lived
@@ -282,41 +300,66 @@ impl EventStore {
         connection
             .busy_timeout(BUSY_TIMEOUT)
             .map_err(EventStoreError::Schema)?;
-        let version = read_user_version(&connection)?;
-        if version > SCHEMA_VERSION {
-            return Err(EventStoreError::UnsupportedVersion {
-                found: version,
-                supported: SCHEMA_VERSION,
-            });
-        }
-        if version == 0 {
-            return Err(EventStoreError::TraceSchemaMissing {
-                path: path.to_path_buf(),
-                version,
-            });
-        }
-        if version < SCHEMA_VERSION {
-            return Err(EventStoreError::TraceSchemaOutdated {
-                path: path.to_path_buf(),
-                found: version,
-                required: SCHEMA_VERSION,
-            });
-        }
-        let trace_table_count: i64 = connection
-            .query_row(
-                "SELECT COUNT(*) FROM sqlite_master \
-                 WHERE type = 'table' AND name IN ('trace_events', 'trace_heads', 'trace_chain')",
-                [],
-                |row| row.get(0),
-            )
-            .map_err(EventStoreError::Schema)?;
-        if trace_table_count != 3 {
-            return Err(EventStoreError::TraceSchemaMissing {
-                path: path.to_path_buf(),
-                version,
-            });
-        }
+        validate_audit_connection(&connection, path)?;
         Ok(Self { connection })
+    }
+
+    /// Opens an audit view even when a writer left committed WAL frames.
+    ///
+    /// A clean database is opened through [`EventStore::open_read_only`]:
+    /// immutable, lock-free, and without creating sidecars. A non-empty `-wal`
+    /// sidecar cannot be read by `immutable=1`, so this method copies a
+    /// consistent snapshot of the committed state into a private in-memory
+    /// database with SQLite's online backup API. The source database and its
+    /// WAL are never modified; when the directory is writable, SQLite may
+    /// create or reuse the `-shm` sidecar needed to read the WAL. A read-only
+    /// directory that cannot provide the SHM state returns
+    /// [`EventStoreError::AuditSnapshot`].
+    ///
+    /// The returned store is a snapshot: mutations through it affect only the
+    /// in-memory copy.
+    pub fn open_audit(path: impl AsRef<Path>) -> Result<Self, EventStoreError> {
+        let path = path.as_ref();
+        if pending_wal_bytes(path)?.is_none() {
+            return Self::open_read_only(path);
+        }
+        let uri = read_only_uri(path, false)?;
+        let source = Connection::open_with_flags(
+            uri,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
+        )
+        .map_err(|source| EventStoreError::AuditSnapshot {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        source
+            .busy_timeout(BUSY_TIMEOUT)
+            .map_err(|source| EventStoreError::AuditSnapshot {
+                path: path.to_path_buf(),
+                source,
+            })?;
+
+        let mut destination = Connection::open_in_memory().map_err(EventStoreError::InMemory)?;
+        {
+            let backup =
+                rusqlite::backup::Backup::new(&source, &mut destination).map_err(|source| {
+                    EventStoreError::AuditSnapshot {
+                        path: path.to_path_buf(),
+                        source,
+                    }
+                })?;
+            backup
+                .run_to_completion(100, Duration::from_millis(10), None)
+                .map_err(|source| EventStoreError::AuditSnapshot {
+                    path: path.to_path_buf(),
+                    source,
+                })?;
+        }
+        drop(source);
+        validate_audit_connection(&destination, path)?;
+        Ok(Self {
+            connection: destination,
+        })
     }
 
     /// Installs or upgrades the schema, enables WAL, and wraps the connection.
@@ -557,6 +600,7 @@ fn apply_migration(
 ) -> Result<(), EventStoreError> {
     match version {
         1 => {
+            lifecycle::install(transaction)?;
             transaction
                 .execute_batch(SCHEMA)
                 .map_err(EventStoreError::Schema)?;
@@ -566,8 +610,28 @@ fn apply_migration(
             trace_chain::install(transaction)?;
             trace_chain::backfill(transaction)
         }
+        3 => install_v3_guards(transaction),
         _ => Err(EventStoreError::MigrationUnavailable { version }),
     }
+}
+
+/// Replaces the four append-only delete triggers with tombstone guards.
+fn install_v3_guards(transaction: &rusqlite::Transaction<'_>) -> Result<(), EventStoreError> {
+    transaction
+        .execute_batch(
+            "DROP TRIGGER IF EXISTS events_append_only_delete;\
+             DROP TRIGGER IF EXISTS sessions_append_only_delete;\
+             DROP TRIGGER IF EXISTS trace_events_append_only_delete;\
+             DROP TRIGGER IF EXISTS trace_heads_append_only_delete;\
+             DROP TRIGGER IF EXISTS trace_chain_append_only_delete;",
+        )
+        .map_err(EventStoreError::Schema)?;
+    lifecycle::install(transaction)?;
+    transaction
+        .execute_batch(SCHEMA)
+        .map_err(EventStoreError::Schema)?;
+    trace_store::install(transaction)?;
+    trace_chain::install(transaction)
 }
 
 /// Reinstalls the current schema's tables and triggers without touching data.
@@ -576,11 +640,7 @@ fn apply_migration(
 /// backfills, recomputes, or repairs chain rows, so a missing or edited chain
 /// link remains a detectable audit failure.
 fn repair_schema(transaction: &rusqlite::Transaction<'_>) -> Result<(), EventStoreError> {
-    transaction
-        .execute_batch(SCHEMA)
-        .map_err(EventStoreError::Schema)?;
-    trace_store::install(transaction)?;
-    trace_chain::install(transaction)
+    install_v3_guards(transaction)
 }
 
 /// Configures WAL journaling and full write durability on a writable connection.
@@ -613,30 +673,78 @@ fn read_user_version(connection: &Connection) -> Result<i64, EventStoreError> {
         .map_err(EventStoreError::Schema)
 }
 
-/// Rejects a database with uncheckpointed WAL frames before an audit open.
+/// Validates that an audit connection has the current trace schema.
+fn validate_audit_connection(connection: &Connection, path: &Path) -> Result<(), EventStoreError> {
+    let version = read_user_version(connection)?;
+    if version > SCHEMA_VERSION {
+        return Err(EventStoreError::UnsupportedVersion {
+            found: version,
+            supported: SCHEMA_VERSION,
+        });
+    }
+    if version == 0 {
+        return Err(EventStoreError::TraceSchemaMissing {
+            path: path.to_path_buf(),
+            version,
+        });
+    }
+    if version < SCHEMA_VERSION {
+        return Err(EventStoreError::TraceSchemaOutdated {
+            path: path.to_path_buf(),
+            found: version,
+            required: SCHEMA_VERSION,
+        });
+    }
+    let trace_table_count: i64 = connection
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master \
+             WHERE type = 'table' AND name IN ('trace_events', 'trace_heads', 'trace_chain')",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(EventStoreError::Schema)?;
+    if trace_table_count != 3 {
+        return Err(EventStoreError::TraceSchemaMissing {
+            path: path.to_path_buf(),
+            version,
+        });
+    }
+    Ok(())
+}
+
+/// Returns the size of a non-empty `-wal` sidecar, if any.
+fn pending_wal_bytes(path: &Path) -> Result<Option<u64>, EventStoreError> {
+    let wal = sidecar_path(path, "-wal");
+    match std::fs::metadata(&wal) {
+        Ok(metadata) if metadata.len() > 0 => Ok(Some(metadata.len())),
+        Ok(_) => Ok(None),
+        Err(source) if source.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(source) => Err(EventStoreError::WalInspect { path: wal, source }),
+    }
+}
+
+/// Rejects a database with uncheckpointed WAL frames before an immutable audit
+/// open.
 ///
 /// `immutable=1` ignores the WAL entirely, so opening while frames are pending
 /// would return a silently stale snapshot. A missing or zero-length sidecar is
 /// safe: it contains no frames.
 fn reject_pending_wal(path: &Path) -> Result<(), EventStoreError> {
-    let wal = sidecar_path(path, "-wal");
-    match std::fs::metadata(&wal) {
-        Ok(metadata) if metadata.len() > 0 => Err(EventStoreError::PendingWal {
+    match pending_wal_bytes(path)? {
+        Some(bytes) => Err(EventStoreError::PendingWal {
             path: path.to_path_buf(),
-            bytes: metadata.len(),
+            bytes,
         }),
-        Ok(_) => Ok(()),
-        Err(source) if source.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(source) => Err(EventStoreError::WalInspect { path: wal, source }),
+        None => Ok(()),
     }
 }
 
-/// Builds the read-only `immutable` URI used by the audit path.
+/// Builds a read-only URI for an audit connection.
 ///
 /// The path is percent-encoded so URI separators such as `?`, `#`, and `%`
 /// remain part of the file name, and a UTF-8 path is required so the encoding is
 /// lossless.
-fn immutable_uri(path: &Path) -> Result<String, EventStoreError> {
+fn read_only_uri(path: &Path, immutable: bool) -> Result<String, EventStoreError> {
     let raw = path.to_str().ok_or_else(|| EventStoreError::NonUtf8Path {
         path: path.to_path_buf(),
     })?;
@@ -655,8 +763,36 @@ fn immutable_uri(path: &Path) -> Result<String, EventStoreError> {
             uri.push(char::from(HEX[usize::from(byte & 0x0F)]));
         }
     }
-    uri.push_str("?mode=ro&immutable=1");
+    uri.push_str(if immutable {
+        "?mode=ro&immutable=1"
+    } else {
+        "?mode=ro"
+    });
     Ok(uri)
+}
+
+/// Builds the read-only `immutable` URI used by the strict audit path.
+fn immutable_uri(path: &Path) -> Result<String, EventStoreError> {
+    read_only_uri(path, true)
+}
+
+/// Restricts a newly created evidence file to its owner on Unix.
+fn set_private_file_permissions(path: &Path) -> Result<(), EventStoreError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).map_err(
+            |source| EventStoreError::Permissions {
+                path: path.to_path_buf(),
+                source,
+            },
+        )?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+    Ok(())
 }
 
 /// Returns the path of a SQLite sidecar file such as `-wal`.
@@ -849,6 +985,50 @@ pub enum EventStoreError {
         /// Underlying filesystem error.
         #[source]
         source: std::io::Error,
+    },
+    /// A pending-WAL audit snapshot could not be created.
+    #[error("failed to snapshot event store `{path}` with pending WAL: {source}")]
+    AuditSnapshot {
+        /// Database path whose snapshot failed.
+        path: PathBuf,
+        /// Underlying SQLite error.
+        #[source]
+        source: rusqlite::Error,
+    },
+    /// A newly created evidence file could not be restricted to its owner.
+    #[error("failed to set owner-only permissions on `{path}`: {source}")]
+    Permissions {
+        /// Path whose permissions could not be changed.
+        path: PathBuf,
+        /// Underlying filesystem error.
+        #[source]
+        source: std::io::Error,
+    },
+    /// A trace lifecycle operation was refused without changing the store.
+    #[error("trace lifecycle operation refused: {reason}")]
+    LifecycleRefused {
+        /// Human-readable conflict or validation failure.
+        reason: String,
+    },
+    /// The trace tables disagree about which turns exist.
+    #[error("trace store contains orphaned turns: {turns}")]
+    TraceOrphans {
+        /// Comma-separated orphan turn ids.
+        turns: String,
+    },
+    /// A stored trace head has an invalid `closed` flag.
+    #[error("stored trace head `{turn_id}` has an invalid closed flag")]
+    TraceHeadClosed {
+        /// Turn with the invalid head.
+        turn_id: String,
+    },
+    /// A stored lifecycle value is out of range.
+    #[error("trace tombstone `{turn_id}` has an invalid {field}")]
+    TraceTombstoneValue {
+        /// Turn whose metadata is invalid.
+        turn_id: String,
+        /// Field that failed validation.
+        field: &'static str,
     },
     /// A read-only open received a path that cannot be represented in a URI.
     #[error("event store path `{path}` is not valid UTF-8 and cannot be opened read-only")]

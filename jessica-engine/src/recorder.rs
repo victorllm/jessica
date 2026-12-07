@@ -90,12 +90,23 @@ impl EventRecorder {
             .parent()
             .filter(|parent| !parent.as_os_str().is_empty())
         {
+            let existed = tokio::fs::metadata(parent).await.is_ok();
             tokio::fs::create_dir_all(parent).await.map_err(|source| {
                 RecorderError::CreateParent {
                     path: parent.to_path_buf(),
                     source,
                 }
             })?;
+            #[cfg(unix)]
+            if !existed {
+                use std::os::unix::fs::PermissionsExt;
+                tokio::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))
+                    .await
+                    .map_err(|source| RecorderError::Permissions {
+                        path: parent.to_path_buf(),
+                        source,
+                    })?;
+            }
         }
         let store = tokio::task::spawn_blocking(move || EventStore::open(path))
             .await
@@ -446,6 +457,15 @@ pub enum RecorderError {
         #[source]
         source: std::io::Error,
     },
+    /// The event store directory could not be restricted to its owner.
+    #[error("failed to set owner-only permissions on `{path}`: {source}")]
+    Permissions {
+        /// Directory whose permissions could not be changed.
+        path: PathBuf,
+        /// Underlying I/O error.
+        #[source]
+        source: std::io::Error,
+    },
     /// The underlying event store failed.
     #[error("event store error: {0}")]
     Store(#[from] EventStoreError),
@@ -542,6 +562,28 @@ mod tests {
         drop(recorder);
 
         assert!(database.is_file());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let parent_mode = std::fs::metadata(database.parent().expect("parent exists"))
+                .expect("parent directory must exist")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(
+                parent_mode, 0o700,
+                "a newly created evidence directory must be owner-only"
+            );
+            let file_mode = std::fs::metadata(&database)
+                .expect("event store must exist")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(
+                file_mode, 0o600,
+                "a newly created event store must be owner-only"
+            );
+        }
     }
 
     #[tokio::test]

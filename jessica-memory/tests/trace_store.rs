@@ -1285,7 +1285,7 @@ fn a_legacy_database_is_upgraded_without_rewriting_its_events() {
     let version: i64 = connection
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .expect("version should read");
-    assert_eq!(version, 2);
+    assert_eq!(version, 3);
     let table_count: i64 = connection
         .query_row(
             "SELECT COUNT(*) FROM sqlite_master \
@@ -1310,15 +1310,15 @@ fn a_database_from_a_newer_schema_is_rejected() {
     let database = TempDatabase::new("future");
     let connection = Connection::open(database.path()).expect("raw connection should open");
     connection
-        .execute_batch("PRAGMA user_version = 3;")
+        .execute_batch("PRAGMA user_version = 4;")
         .expect("future version should set");
     drop(connection);
 
     let error = EventStore::open(database.path()).expect_err("a future schema must be rejected");
     match error {
         EventStoreError::UnsupportedVersion { found, supported } => {
-            assert_eq!(found, 3);
-            assert_eq!(supported, 2);
+            assert_eq!(found, 4);
+            assert_eq!(supported, 3);
         }
         other => panic!("expected UnsupportedVersion, found {other:?}"),
     }
@@ -1949,7 +1949,7 @@ fn a_read_only_open_rejects_a_newer_schema_without_touching_it() {
     let database = TempDatabase::new("future-open");
     let connection = Connection::open(database.path()).expect("raw connection should open");
     connection
-        .execute_batch("PRAGMA user_version = 3")
+        .execute_batch("PRAGMA user_version = 4")
         .expect("a future version should be recorded");
     drop(connection);
 
@@ -1959,8 +1959,8 @@ fn a_read_only_open_rejects_a_newer_schema_without_touching_it() {
         matches!(
             error,
             EventStoreError::UnsupportedVersion {
-                found: 3,
-                supported: 2
+                found: 4,
+                supported: 3
             }
         ),
         "unexpected error: {error:?}"

@@ -607,6 +607,18 @@ pub(crate) enum CliError {
         /// One-line reason for the refusal.
         summary: String,
     },
+    /// A retention pass could not be planned or applied.
+    #[error("trace prune failed: {summary}")]
+    TracePruneFailed {
+        /// One-line reason for the refusal.
+        summary: String,
+    },
+    /// A privacy deletion could not be planned or applied.
+    #[error("trace forget failed: {summary}")]
+    TraceForgetFailed {
+        /// One-line reason for the refusal.
+        summary: String,
+    },
     /// A bundle file could not be inspected or read.
     #[error("failed to read trace bundle `{path}`: {source}")]
     TraceBundleRead {
@@ -648,6 +660,12 @@ pub(crate) enum CliError {
     TraceBundleFormat {
         /// Format identifier declared by the bundle.
         found: String,
+    },
+    /// A bundle's version, format, and tombstone fields are inconsistent.
+    #[error("trace bundle is invalid: {message}")]
+    TraceBundleInvalid {
+        /// Description of the inconsistency.
+        message: String,
     },
     /// A bundle listed the same turn more than once.
     #[error("trace bundle contains turn `{turn_id}` more than once")]

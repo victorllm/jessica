@@ -18,8 +18,8 @@ use std::path::{Path, PathBuf};
 use jessica_core::trace::TurnId;
 use jessica_core::types::SessionId;
 use jessica_memory::{
-    EventStore, StoredTraceTurn, Timestamp, TraceEvidenceEntry, trace_bundle_digest,
-    verify_exported_trace,
+    EventStore, StoredTraceTurn, Timestamp, TombstoneKind, TraceEvidenceEntry, TraceTombstone,
+    lifecycle_digest, trace_bundle_digest, verify_exported_trace,
 };
 use serde::{Deserialize, Serialize};
 
@@ -28,15 +28,21 @@ use crate::config::HarnessConfig;
 use crate::trace_verify::{
     LegacyIndex, TraceProblem, TraceSelection, TraceStatus, TraceSummary, TurnVerification,
     all_verified, entries_for_trace, event_store_path, exported_legacy_rows,
-    is_structural_trace_error, print_verification_text, structural_failure, summarize,
-    verify_entries, verify_stored_turn,
+    is_structural_trace_error, print_verification_text, pruned_verification, structural_failure,
+    summarize, verify_entries, verify_stored_turn,
 };
 
-/// Version of the bundle document structure.
+/// Version of the bundle document structure without tombstones.
 const BUNDLE_VERSION: u32 = 1;
 
-/// Identifier of the bundle encoding.
+/// Version of the bundle document structure with tombstones.
+const BUNDLE_VERSION_V2: u32 = 2;
+
+/// Identifier of the bundle encoding without tombstones.
 const BUNDLE_FORMAT: &str = "jessica.trace.bundle.v1";
+
+/// Identifier of the bundle encoding with tombstones.
+const BUNDLE_FORMAT_V2: &str = "jessica.trace.bundle.v2";
 
 /// Version of the bundle verification report.
 const REPORT_VERSION: u32 = 1;
@@ -55,6 +61,61 @@ struct TraceBundle {
     aggregate_digest: String,
     /// Turns in ascending turn-id order.
     turns: Vec<BundleTurn>,
+    /// Immutable tombstones exported with a v2 bundle, sorted by turn id.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    tombstones: Vec<BundleTombstone>,
+}
+
+/// One tombstone inside a v2 bundle.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct BundleTombstone {
+    /// Turn whose evidence was removed.
+    turn_id: String,
+    /// `pruned` or `forgotten`.
+    kind: String,
+    /// Digest of the complete chain before deletion.
+    original_digest: String,
+    /// Number of trace entries before deletion.
+    original_last_seq: u64,
+    /// Original turn creation timestamp in milliseconds.
+    original_created_at: i64,
+    /// Removal timestamp in milliseconds.
+    removed_at: i64,
+    /// Removal reason.
+    reason: String,
+    /// Payload JSON bytes released.
+    released_bytes: u64,
+}
+
+impl From<&TraceTombstone> for BundleTombstone {
+    fn from(tombstone: &TraceTombstone) -> Self {
+        Self {
+            turn_id: tombstone.turn_id.to_string(),
+            kind: tombstone.kind.as_str().to_owned(),
+            original_digest: tombstone.original_digest.clone(),
+            original_last_seq: tombstone.original_last_seq,
+            original_created_at: tombstone.original_created_at.as_millis(),
+            removed_at: tombstone.removed_at.as_millis(),
+            reason: tombstone.reason.clone(),
+            released_bytes: tombstone.released_bytes,
+        }
+    }
+}
+
+impl BundleTombstone {
+    /// Reconstructs the memory tombstone used by the lifecycle digest.
+    fn to_tombstone(&self) -> TraceTombstone {
+        TraceTombstone {
+            turn_id: TurnId::new(self.turn_id.clone()),
+            kind: TombstoneKind::from_db_label(&self.kind).unwrap_or(TombstoneKind::Pruned),
+            original_digest: self.original_digest.clone(),
+            original_last_seq: self.original_last_seq,
+            original_created_at: Timestamp::from_millis(self.original_created_at),
+            removed_at: Timestamp::from_millis(self.removed_at),
+            reason: self.reason.clone(),
+            released_bytes: self.released_bytes,
+        }
+    }
 }
 
 /// One turn inside a bundle.
@@ -148,11 +209,15 @@ pub(crate) async fn run_export(
 ) -> Result<(), CliError> {
     let database = event_store_path(config, root)?;
     let display = out.display().to_string();
-    let (count, aggregate) =
+    let (count, tombstones, aggregate) =
         tokio::task::spawn_blocking(move || write_bundle(&database, &selection, &out, allow_open))
             .await
             .map_err(CliError::TraceTask)??;
-    println!("exported {count} turn(s) to {display}");
+    if tombstones == 0 {
+        println!("exported {count} turn(s) to {display}");
+    } else {
+        println!("exported {count} turn(s) and {tombstones} tombstone(s) to {display}");
+    }
     println!("aggregate {aggregate}");
     Ok(())
 }
@@ -163,8 +228,8 @@ fn write_bundle(
     selection: &TraceSelection,
     out: &Path,
     allow_open: bool,
-) -> Result<(usize, String), CliError> {
-    let store = EventStore::open_read_only(database)?;
+) -> Result<(usize, usize, String), CliError> {
+    let store = EventStore::open_audit(database)?;
     let traces = load_export_traces(&store, selection)?;
 
     let mut turns = Vec::with_capacity(traces.len());
@@ -205,20 +270,66 @@ fn write_bundle(
     }
 
     let references: Vec<&StoredTraceTurn> = traces.iter().collect();
-    let aggregate_digest = trace_bundle_digest(&references)?;
+    let tombstones = store.trace_tombstones()?;
+    let bundle_tombstones: Vec<BundleTombstone> =
+        tombstones.iter().map(BundleTombstone::from).collect();
+    let (bundle_version, bundle_format, aggregate_digest) = if tombstones.is_empty() {
+        (
+            BUNDLE_VERSION,
+            BUNDLE_FORMAT,
+            trace_bundle_digest(&references)?,
+        )
+    } else {
+        let live: Vec<(TurnId, String)> = traces
+            .iter()
+            .map(|trace| (trace.turn_id().clone(), trace.digest().to_owned()))
+            .collect();
+        (
+            BUNDLE_VERSION_V2,
+            BUNDLE_FORMAT_V2,
+            lifecycle_digest(&live, &tombstones)?,
+        )
+    };
     let bundle = TraceBundle {
-        bundle_version: BUNDLE_VERSION,
-        bundle_format: BUNDLE_FORMAT.to_owned(),
+        bundle_version,
+        bundle_format: bundle_format.to_owned(),
         aggregate_digest: aggregate_digest.clone(),
         turns,
+        tombstones: bundle_tombstones,
     };
     let mut encoded = serde_json::to_vec_pretty(&bundle).map_err(CliError::TraceReport)?;
     encoded.push(b'\n');
-    std::fs::write(out, encoded).map_err(|source| CliError::TraceBundleWrite {
+    write_private_output(out, &encoded).map_err(|source| CliError::TraceBundleWrite {
         path: out.to_path_buf(),
         source,
     })?;
-    Ok((bundle.turns.len(), aggregate_digest))
+    Ok((
+        bundle.turns.len(),
+        bundle.tombstones.len(),
+        aggregate_digest,
+    ))
+}
+
+/// Writes an exported evidence file with owner-only permissions on Unix.
+fn write_private_output(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(path)?;
+        file.write_all(bytes)?;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(path, bytes)
+    }
 }
 
 /// Loads every selected trace, rejecting structural corruption.
@@ -231,9 +342,16 @@ fn load_export_traces(
             let requested = TurnId::new(turn_id.clone());
             match store.trace_turn(&requested) {
                 Ok(Some(trace)) => Ok(vec![trace]),
-                Ok(None) => Err(CliError::UnknownTurn {
-                    turn_id: turn_id.clone(),
-                }),
+                Ok(None) => match store.trace_tombstone(&requested)? {
+                    Some(_) => Err(CliError::TraceExportFailed {
+                        summary: format!(
+                            "turn `{turn_id}` was pruned; export its tombstone with `trace export --all`"
+                        ),
+                    }),
+                    None => Err(CliError::UnknownTurn {
+                        turn_id: turn_id.clone(),
+                    }),
+                },
                 Err(error) if is_structural_trace_error(&error) => {
                     Err(CliError::TraceExportFailed {
                         summary: format!("turn `{turn_id}` cannot be exported: {error}"),
@@ -288,6 +406,10 @@ fn rejection_reason(verification: &TurnVerification, allow_open: bool) -> Option
             "turn `{}` is invalid ({first_problem})",
             verification.turn_id
         )),
+        TraceStatus::Pruned => Some(format!(
+            "turn `{}` was pruned; export its tombstone with `trace export --all`",
+            verification.turn_id
+        )),
     }
 }
 
@@ -331,8 +453,11 @@ fn build_bundle_report(path: &Path, expect: Option<&str>) -> Result<BundleVerify
     bundle
         .turns
         .sort_by(|left, right| left.turn_id.cmp(&right.turn_id));
+    bundle
+        .tombstones
+        .sort_by(|left, right| left.turn_id.cmp(&right.turn_id));
 
-    let mut turns = Vec::with_capacity(bundle.turns.len());
+    let mut turns = Vec::with_capacity(bundle.turns.len() + bundle.tombstones.len());
     let mut recomputed = Vec::with_capacity(bundle.turns.len());
     for turn in &bundle.turns {
         let entries: Vec<TraceEvidenceEntry> = turn
@@ -358,9 +483,27 @@ fn build_bundle_report(path: &Path, expect: Option<&str>) -> Result<BundleVerify
         }
     }
 
+    let tombstone_values: Vec<TraceTombstone> = bundle
+        .tombstones
+        .iter()
+        .map(BundleTombstone::to_tombstone)
+        .collect();
+    for tombstone in &tombstone_values {
+        turns.push(pruned_verification(tombstone));
+    }
+    turns.sort_by(|left, right| left.turn_id.cmp(&right.turn_id));
+
     let computed_digest = if recomputed.len() == bundle.turns.len() {
-        let references: Vec<&StoredTraceTurn> = recomputed.iter().collect();
-        Some(trace_bundle_digest(&references)?)
+        if bundle.bundle_version == BUNDLE_VERSION_V2 {
+            let live: Vec<(TurnId, String)> = recomputed
+                .iter()
+                .map(|trace| (trace.turn_id().clone(), trace.digest().to_owned()))
+                .collect();
+            Some(lifecycle_digest(&live, &tombstone_values)?)
+        } else {
+            let references: Vec<&StoredTraceTurn> = recomputed.iter().collect();
+            Some(trace_bundle_digest(&references)?)
+        }
     } else {
         None
     };
@@ -401,7 +544,11 @@ fn build_bundle_report(path: &Path, expect: Option<&str>) -> Result<BundleVerify
 
     let summary = summarize(&turns);
     Ok(BundleVerifyReport {
-        report_version: REPORT_VERSION,
+        report_version: if bundle.bundle_version == BUNDLE_VERSION_V2 {
+            2
+        } else {
+            REPORT_VERSION
+        },
         bundle_format: bundle.bundle_format.clone(),
         bundle: BundleSummary {
             declared_digest: bundle.aggregate_digest,
@@ -479,18 +626,34 @@ fn bundle_too_large(path: &Path, bytes: u64) -> CliError {
     }
 }
 
-/// Validates the bundle header, digests, and turn uniqueness.
+/// Validates the bundle header, digests, tombstones, and uniqueness.
 fn validate_bundle(bundle: &TraceBundle) -> Result<(), CliError> {
-    if bundle.bundle_version != BUNDLE_VERSION {
-        return Err(CliError::TraceBundleVersion {
-            found: bundle.bundle_version,
-            supported: BUNDLE_VERSION,
-        });
-    }
-    if bundle.bundle_format != BUNDLE_FORMAT {
-        return Err(CliError::TraceBundleFormat {
-            found: bundle.bundle_format.clone(),
-        });
+    match bundle.bundle_version {
+        BUNDLE_VERSION => {
+            if bundle.bundle_format != BUNDLE_FORMAT {
+                return Err(CliError::TraceBundleFormat {
+                    found: bundle.bundle_format.clone(),
+                });
+            }
+            if !bundle.tombstones.is_empty() {
+                return Err(CliError::TraceBundleInvalid {
+                    message: "a v1 bundle must not contain tombstones".to_owned(),
+                });
+            }
+        }
+        BUNDLE_VERSION_V2 => {
+            if bundle.bundle_format != BUNDLE_FORMAT_V2 {
+                return Err(CliError::TraceBundleFormat {
+                    found: bundle.bundle_format.clone(),
+                });
+            }
+        }
+        found => {
+            return Err(CliError::TraceBundleVersion {
+                found,
+                supported: BUNDLE_VERSION_V2,
+            });
+        }
     }
     if !is_canonical_sha256(&bundle.aggregate_digest) {
         return Err(CliError::TraceBundleDigest {
@@ -509,6 +672,40 @@ fn validate_bundle(bundle: &TraceBundle) -> Result<(), CliError> {
         if !seen.insert(turn.turn_id.as_str()) {
             return Err(CliError::TraceBundleDuplicateTurn {
                 turn_id: turn.turn_id.clone(),
+            });
+        }
+    }
+    for tombstone in &bundle.tombstones {
+        if tombstone.turn_id.is_empty() {
+            return Err(CliError::TraceBundleInvalid {
+                message: "a tombstone has an empty turn id".to_owned(),
+            });
+        }
+        if !seen.insert(tombstone.turn_id.as_str()) {
+            return Err(CliError::TraceBundleDuplicateTurn {
+                turn_id: tombstone.turn_id.clone(),
+            });
+        }
+        if !is_canonical_sha256(&tombstone.original_digest) {
+            return Err(CliError::TraceBundleDigest {
+                field: "tombstone original_digest",
+                value: tombstone.original_digest.clone(),
+            });
+        }
+        if TombstoneKind::from_db_label(&tombstone.kind).is_none() {
+            return Err(CliError::TraceBundleInvalid {
+                message: format!(
+                    "tombstone `{}` has an invalid kind `{}`",
+                    tombstone.turn_id, tombstone.kind
+                ),
+            });
+        }
+        if tombstone.original_last_seq == 0 {
+            return Err(CliError::TraceBundleInvalid {
+                message: format!(
+                    "tombstone `{}` has a zero original_last_seq",
+                    tombstone.turn_id
+                ),
             });
         }
     }

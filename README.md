@@ -144,10 +144,10 @@ To register Jessica with a local Paseo installation, run:
 
 This creates a `~/.local/bin/jessica-paseo` launcher and merges a `jessica`
 provider into `~/.paseo/config.json`, keeping a timestamped backup. The
-launcher answers Paseo's `--version` probe by running `jessica --version`, runs
-`jessica acp` with `~/.jessica/harness.toml`, and reads provider credentials from
-`~/.jessica/paseo.env`. That file is created as a commented template with mode
-600; fill in one provider:
+generated launcher answers Paseo's `--version` probe by running
+`jessica --version`, runs `jessica acp` with `~/.jessica/harness.toml`, and
+reads provider credentials from `~/.jessica/paseo.env`. That file is created
+as a commented template with mode 600; fill in one provider:
 
 ```bash
 # ~/.jessica/paseo.env
@@ -156,18 +156,48 @@ OPENAI_API_KEY=...
 OPENAI_MODEL=...
 ```
 
-Credentials stay in this file instead of `~/.paseo/config.json`. An existing
-custom `jessica-paseo` launcher is kept unchanged; the provider entry is
+Credentials stay in this file instead of `~/.paseo/config.json`. A launcher
+already installed at `<bin-dir>/jessica-paseo` takes precedence; a generated
+one is regenerated. Otherwise an existing custom launcher is kept unchanged
+when found at `~/jessica-paseo` or on `PATH`, and the provider entry is
 updated to use it. If the launcher does not already pass `--config`, the
 installer adds `--config <home>/harness.toml` to the Paseo provider command so
-that ACP sessions are persisted and can be resumed. `--paseo-env-file` is
-ignored for a kept launcher. A kept custom launcher must still answer Paseo's
-`--version` probe itself; the generated launcher delegates to
-`jessica --version`. After editing `paseo.env`, run `paseo reload` and verify
-with `paseo provider diagnostic jessica`.
+that ACP sessions are persisted and can be resumed. A kept custom launcher
+owns its own credentials; `--paseo-env-file` is not read by it, and values
+imported with `--paseo-env-from` or set with `--paseo-env-set` are written to
+the credential file but are not consumed by that launcher. A kept custom
+launcher must still answer Paseo's `--version`
+probe itself; the installer warns when its version differs from the installed
+binary. The generated launcher delegates to `jessica --version`.
+
+To import existing credentials instead of editing the template, pass
+`--paseo-env-from` and map non-Jessica names with `--paseo-env-map`:
+
+```bash
+./install.sh --paseo \
+  --paseo-env-from ~/.hermes/.env \
+  --paseo-env-map DEEPSEEK_API_KEY=ANTHROPIC_API_KEY \
+  --paseo-env-set JESSICA_PROVIDER=anthropic \
+  --paseo-env-set ANTHROPIC_BASE_URL=https://api.deepseek.com/anthropic \
+  --paseo-env-set 'ANTHROPIC_MODEL=deepseek-flash[1m]'
+```
+
+Recognized credential variables are `JESSICA_PROVIDER`, `OPENAI_API_KEY`,
+`OPENAI_BASE_URL`, `OPENAI_MODEL`, `ANTHROPIC_API_KEY`, `ANTHROPIC_BASE_URL`,
+and `ANTHROPIC_MODEL`. The credential file is created with mode 600; imported
+values are written atomically, and values are never printed.
+
+After updating the Paseo config, `install.sh` runs `paseo reload` and
+`paseo provider diagnostic jessica` when `paseo` is available. Use
+`--no-paseo-reload` and `--no-paseo-verify` to skip those steps, or
+`--paseo-strict` to turn failed checks into an installation error. If the
+credential file has no active provider/key, the installer warns that prompts
+will fail until it is filled.
 
 Options include `--from-release`, `--bin-dir <dir>`, `--home <dir>`,
-`--paseo-home <dir>`, `--paseo-env-file <path>`, `--no-config`, and
+`--paseo-home <dir>`, `--paseo-env-file <path>`, `--paseo-env-from <file>`,
+`--paseo-env-map <SRC=DEST>`, `--paseo-env-set <KEY=VALUE>`,
+`--no-paseo-reload`, `--no-paseo-verify`, `--paseo-strict`, `--no-config`, and
 `--force-config`; run `./install.sh --help` for the full list.
 `JESSICA_RELEASE_BASE_URL` overrides the release download base URL, for mirrors
 or local testing.
@@ -887,6 +917,11 @@ jessica --config ~/.jessica/harness.toml trace verify --all --json
 jessica --config ~/.jessica/harness.toml trace verify --all --allow-open
 jessica --config ~/.jessica/harness.toml trace verify --all --replay
 jessica --config ~/.jessica/harness.toml trace verify --turn <turn_id> --expect <digest>
+jessica --config ~/.jessica/harness.toml trace verify --turn <turn_id> --allow-pruned
+jessica --config ~/.jessica/harness.toml trace prune --keep 100 --dry-run
+jessica --config ~/.jessica/harness.toml trace prune --older-than 30d --yes
+jessica --config ~/.jessica/harness.toml trace forget --turn <turn_id> --reason privacy --yes
+jessica --config ~/.jessica/harness.toml trace forget --session <session_id> --reason privacy --yes
 ```
 
 It checks structural completeness, v2 round/permission/child-session semantics,
@@ -899,7 +934,9 @@ verified. Trace schema version 4 is the current producer version; versions 1
 through 4 remain readable, while a version newer than the build is rejected.
 `--turn` and `--all` are mutually exclusive; `--allow-open` accepts traces
 without a `turn_ended` marker but never accepts an invalid trace and is
-rejected with `--replay`.
+rejected with `--replay`. `--allow-pruned` accepts a tombstoned turn as
+structurally verified, reports its original digest and metadata, and skips its
+replay; without it, a pruned turn exits `1`.
 
 Schema version 3 adds `child_agent` entries. Each entry nests one event emitted
 inside a delegated child session under the parent turn's trace chain; the
@@ -963,9 +1000,11 @@ parent-replayed trace with unsupported child lanes stays `ok` with
 (case-insensitive); a matching digest leaves the report unchanged, while a
 mismatch adds a `digest_mismatch` problem. Exit code `0` means every selected
 trace passed; `1` means an invalid trace, an unallowed open trace, an unknown
-turn, a replay mismatch, an unreplayable or partially replayable trace, or a
-storage/configuration error. `--json` emits a stable report with `report_version: 3`, per-turn
-statuses, per-turn `digest`, optional replay results, and machine-readable
+turn, a pruned turn without `--allow-pruned`, a replay mismatch, an unreplayable
+or partially replayable trace, or a storage/configuration error. `--json` emits
+a stable report with `report_version: 3`, or `4` when tombstoned turns are
+included; per-turn statuses (`ok`/`open`/`invalid`/`pruned`), per-turn `digest`,
+optional `tombstone` details, optional replay results, and machine-readable
 problem kinds.
 
 Child evidence and compression summaries are as sensitive as parent evidence:
@@ -973,15 +1012,51 @@ the child bootstrap contains the delegated task, the trajectory records child
 model output, tool arguments, and tool results, and compression evidence stores
 the exact model-written summary of earlier conversation. These entries live in
 the same append-only trace database as the parent and appear in exported
-bundles, under the same access controls and retention. Trace retention and
-privacy deletion are not implemented yet, so treat the event database and every
-exported bundle as carrying the full child conversation and every stored
-summary.
+bundles. `trace prune` and `trace forget` can remove them, but only as part of a
+whole turn: a pruned/forgotten turn leaves an immutable tombstone with its
+original digest. Treat any surviving event database or exported bundle as
+carrying the full conversation of every turn that has not been explicitly
+removed.
 
-Auditing requires event-store schema version 2, which adds the hash chain and
-backfills it for existing traces during migration. A version-1 database must be
-opened once by a current read-write build before it can be audited; read-only
-audit never migrates and reports the required schema version instead.
+Auditing requires event-store schema version 3, which adds the tombstone
+receipts and delete guards. A version-1 or version-2 database must be opened
+once by a current read-write build before it can be audited; read-only audit
+never migrates and reports the required schema version instead. When a
+read-write run leaves committed WAL frames, `trace verify`, `digest`, and
+`export` audit a consistent in-memory snapshot without modifying the source
+database or WAL.
+
+### Trace retention and privacy deletion
+
+`trace prune` and `trace forget` delete evidence only as a whole turn. Both
+plan against the same audit snapshot used by `trace verify`, require a closed
+turn that still passes structural, semantic, and legacy-mirror verification,
+and then revalidate the closed state and digest in one read-write transaction.
+Every deletion writes an immutable tombstone containing the original turn
+digest, entry count, creation/removal timestamps, reason, and released payload
+bytes. The database rejects an ordinary `DELETE` unless the matching tombstone
+or `forgotten_sessions` receipt exists in the same transaction, so live rows
+remain append-only.
+
+- `trace prune` is retention. Choose exactly one of `--older-than <30d|24h|15m|10s>`,
+  `--keep <n>` (keep the newest N closed turns), or `--max-bytes <n>` (prune the
+  oldest closed turns until live trace payload fits). `--dry-run` prints the
+  plan, `--yes` is required to delete, `--json` emits the report, and
+  `--reason` defaults to `retention`. Open, corrupt, or digest-changed turns
+  are never candidates; a turn whose sessions are still referenced by a
+  surviving turn is skipped and reported. `--max-bytes` counts trace payload
+  only.
+- `trace forget` is privacy deletion. Choose `--turn <id>` or `--session <id>`;
+  `--session` resolves to every turn that references it. `--reason` is
+  required, `--dry-run` plans, and `--yes` deletes. A shared session, an
+  open/invalid turn, or a missing trace refuses the whole request. Repeating a
+  forget is idempotent.
+
+Only trace and legacy event evidence is removed. Memory, skills, artifacts, and
+ACP indexes are separate stores and are not deleted by `trace forget`. Prune
+and forget are offline single-writer operations; do not run them while another
+process is writing the same event store. On Unix, new evidence directories and
+files are owner-only (0700/0600), and exported bundles are 0600.
 
 `jessica trace digest` prints the verified digest for one turn or all turns
 without a full verification report:
@@ -989,13 +1064,22 @@ without a full verification report:
 ```bash
 jessica --config ~/.jessica/harness.toml trace digest --turn <turn_id>
 jessica --config ~/.jessica/harness.toml trace digest --all
+jessica --config ~/.jessica/harness.toml trace digest --all --include-pruned
 jessica --config ~/.jessica/harness.toml trace digest --all --json
+jessica --config ~/.jessica/harness.toml trace digest --turn <turn_id> --allow-pruned
 ```
 
-A single-turn run prints only the digest, so it can be captured directly. An
-`--all` run prints one `turn_id<TAB>digest` line per turn in ascending turn-id
-order. `--json` emits `report_version: 1`, `digest_format:
-"jessica.trace.digest.v1"`, and per-turn `digest`, `closed`, and `entries`.
+A single live turn prints only the digest, so it can be captured directly. An
+`--all` run prints one `turn_id<TAB>digest` line per live turn in ascending
+turn-id order. After `trace prune`/`forget`, `--all` keeps the live-only
+`jessica.trace.digest.v1` contract and warns on stderr when tombstones are
+excluded; `--all --include-pruned` adds `turn_id<TAB>pruned<TAB>digest` rows and
+a final `lifecycle<TAB>digest` computed with `jessica.trace.lifecycle.v1` over
+live turn digests and tombstone metadata. A single pruned turn is reported as a
+tombstone and requires `--allow-pruned` to exit successfully. `--json` emits
+`report_version: 1` for a live-only report and `report_version: 2` when
+tombstones are included or reported; the lifecycle fields are present only for
+the full-state form.
 
 ## Portable evidence bundles
 
@@ -1020,7 +1104,7 @@ broken hash chain); no partial file is written. Open traces without a
 `--allow-open` is not accepted with `--turn`. The same store exports
 byte-identically every time, with turns in ascending turn-id order.
 
-The bundle is `bundle_version: 1`, `bundle_format:
+A bundle with no tombstones is `bundle_version: 1`, `bundle_format:
 "jessica.trace.bundle.v1"`. Each turn carries its id, `closed` flag, declared
 turn digest, trace entries (`seq`, `timestamp`, exact `payload_json`), and the
 legacy mirror rows (`session_id`, `timestamp`, `payload_json`) that the mirror
@@ -1028,25 +1112,35 @@ check consumes. Entries are exported verbatim, so nested child-agent evidence is
 covered by the per-turn hash chain, `trace digest`, `trace export`, and
 `verify-bundle` without a separate bundle format: editing, inserting, or
 deleting a child event changes the chain and is detected like any other trace
-edit. `aggregate_digest` is the SHA-256 of the
+edit. The v1 `aggregate_digest` is the SHA-256 of the
 `jessica.trace.bundle.v1` domain, the big-endian turn count, and each turn's id
 and raw 32-byte digest in ascending turn-id order, with every field length
 prefixed.
+
+After `trace prune`/`forget`, `trace export --all` writes `bundle_version: 2`,
+`bundle_format: "jessica.trace.bundle.v2"`, adding a sorted `tombstones` array
+with each removed turn's original digest and metadata. The v2 aggregate is
+`jessica.trace.lifecycle.v1` over the live turn digests and the tombstone
+records. A v1 bundle remains readable; `trace export --turn` on a pruned turn
+is refused and points at `--all`.
 
 `verify-bundle` never reads `[events]`, opens a database, migrates a schema, or
 creates sidecars. It reconstructs every chain in a private in-memory store,
 re-runs the same structural, semantic, hash-chain, and trace-to-legacy mirror
 checks, compares each declared turn digest with the recomputed value, and
 compares the declared aggregate with the aggregate recomputed from the
-verified chains. `--expect` additionally requires the recomputed aggregate to
-equal an externally recorded 64-character hexadecimal digest
-(case-insensitive). `--json` emits a stable report with `report_version: 1`,
-the declared/computed/expected aggregate, bundle-level problems, and per-turn
-statuses. Exit code `0` means the bundle has no problems and every turn is
-acceptable; open turns require `--allow-open`. Exit code `1` means a bundle
-problem, an invalid or unallowed open turn, a malformed or oversized bundle,
-or a digest mismatch. Bundles larger than 64 MiB are rejected before parsing.
-Replay is not run from a bundle, so `--replay` is rejected.
+verified chains and tombstones. `--expect` additionally requires the recomputed
+aggregate to equal an externally recorded 64-character hexadecimal digest
+(case-insensitive). `--json` emits a stable report with `report_version: 1`
+for v1 and `report_version: 2` for v2, the declared/computed/expected
+aggregate, bundle-level problems, and per-turn statuses; v2 reports include
+pruned rows and `summary.pruned`. Exit code `0` means the bundle has no problems
+and every turn is acceptable; open turns require `--allow-open`. A valid v2
+bundle exits `0` even when it contains tombstones, because the tombstones are
+part of the anchored aggregate. Exit code `1` means a bundle problem, an
+invalid or unallowed open turn, a malformed or oversized bundle, or a digest
+mismatch. Bundles larger than 64 MiB are rejected before parsing. Replay is not
+run from a bundle, so `--replay` is rejected.
 
 A bundle is evidence, not a signature. An attacker able to rewrite the whole
 bundle can recompute every chain and the aggregate; compare the aggregate with

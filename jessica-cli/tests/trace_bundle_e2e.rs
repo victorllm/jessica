@@ -77,6 +77,16 @@ fn export_and_offline_verify_round_trip_without_an_event_store() {
         stdout.contains("exported 2 turn(s) to"),
         "export must report the turn count:\n{stdout}"
     );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&bundle)
+            .expect("the exported bundle must exist")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "exported bundles must be owner-only");
+    }
     let aggregate = aggregate_from_export(&exported);
     assert!(is_lower_hex_64(&aggregate));
 

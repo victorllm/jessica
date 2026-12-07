@@ -264,9 +264,9 @@ fn the_schema_has_the_required_columns_and_rejects_mutation() {
 
     let delete_error = connection
         .execute("DELETE FROM events", [])
-        .expect_err("DELETE must be rejected");
+        .expect_err("DELETE must be rejected without a receipt");
     assert!(
-        delete_error.to_string().contains("append-only"),
+        delete_error.to_string().contains("receipt"),
         "unexpected DELETE error: {delete_error}"
     );
 
@@ -383,9 +383,9 @@ fn session_metadata_is_immutable_and_survives_reopen() {
     );
     let delete_error = connection
         .execute("DELETE FROM sessions", [])
-        .expect_err("DELETE must be rejected");
+        .expect_err("DELETE must be rejected without a receipt");
     assert!(
-        delete_error.to_string().contains("immutable"),
+        delete_error.to_string().contains("receipt"),
         "unexpected DELETE error: {delete_error}"
     );
 }
