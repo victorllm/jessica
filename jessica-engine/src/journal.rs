@@ -900,9 +900,7 @@ impl TurnJournal {
                     legacy: Some((session_id.clone(), event.clone())),
                 }))
             }
-            AgentEvent::SessionEnded {
-                session_id, reason, ..
-            } => {
+            AgentEvent::SessionEnded { session_id, .. } => {
                 let attempt = attempt_for_session(&state, session_id).ok_or_else(|| {
                     format!("session `{session_id}` ended without an attributed attempt")
                 })?;
@@ -925,35 +923,24 @@ impl TurnJournal {
                     .map(|(key, bracket)| (bracket.started_ordinal, key.clone()))
                     .collect();
                 open.sort_by_key(|(ordinal, _)| *ordinal);
-                let normal = matches!(
-                    reason,
-                    SessionEndReason::Completed | SessionEndReason::AcceptanceFailed
-                );
-                if normal && let Some((_, key)) = open.first() {
-                    return Err(format!(
-                        "session `{session_id}` ended while child `{}` from call `{}` was still open",
-                        key.1, key.2
-                    ));
-                }
                 let mut before = Vec::new();
-                if !normal {
-                    // A cancelled or failed parent drops its in-flight
-                    // children before they can emit their own terminal event.
-                    // Close each open bracket exactly once, in start order,
-                    // with the reason the child already recorded or with
-                    // cancellation. Never invent normal completion.
-                    for (_, key) in open {
-                        if let Some(bracket) = state.children.get_mut(&key) {
-                            let synthesized = bracket.synthesized_end(&key.1, &key.2);
-                            bracket.parent_ended = true;
-                            bracket.synthesized = true;
-                            before.push(TraceEvent::new(
-                                turn_id.clone(),
-                                Some(attempt),
-                                Some(session_id.clone()),
-                                TracePayload::Agent { event: synthesized },
-                            ));
-                        }
+                // A parent tool timeout can drop an in-flight child while the
+                // parent continues and completes; a cancelled or failed parent
+                // drops its children before they can emit a terminal. In every
+                // case close each open bracket exactly once, in start order,
+                // with the reason the child already recorded or with
+                // cancellation. Never invent normal completion.
+                for (_, key) in open {
+                    if let Some(bracket) = state.children.get_mut(&key) {
+                        let synthesized = bracket.synthesized_end(&key.1, &key.2);
+                        bracket.parent_ended = true;
+                        bracket.synthesized = true;
+                        before.push(TraceEvent::new(
+                            turn_id.clone(),
+                            Some(attempt),
+                            Some(session_id.clone()),
+                            TracePayload::Agent { event: synthesized },
+                        ));
                     }
                 }
                 state.current = None;
@@ -2956,8 +2943,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_completed_parent_session_cannot_end_while_its_child_is_open() {
-        let (_recorder, journal, parent, child) = journal_with_parent_session().await;
+    async fn a_completed_parent_synthesizes_a_cancelled_child_terminal() {
+        let (recorder, journal, parent, child) = journal_with_parent_session().await;
         let sink = journal.sink().expect("sink");
         let child_sink = journal.child_sink().expect("child sink");
         open_child_bracket(&sink, &child).await;
@@ -2973,19 +2960,45 @@ mod tests {
             .await
             .expect("child start");
 
-        let error = sink
-            .emit(AgentEvent::SessionEnded {
-                session_id: parent,
-                reason: SessionEndReason::Completed,
-            })
+        sink.emit(AgentEvent::SessionEnded {
+            session_id: parent,
+            reason: SessionEndReason::Completed,
+        })
+        .await
+        .expect("a completed parent must close its dropped child");
+        journal
+            .finish_turn(SessionEndReason::Completed)
             .await
-            .expect_err("a completed parent must wait for its child");
-
-        assert!(
-            error.to_string().contains("was still open"),
-            "unexpected error: {error}"
-        );
+            .expect("the synthesized child terminal must allow the turn to close");
         journal.shutdown();
+
+        let records = recorder.records();
+        let (child_index, _, child_event) = parent_child_end(&records, "parent-call");
+        assert!(
+            matches!(
+                child_event,
+                AgentEvent::ChildSessionEnded {
+                    reason: SessionEndReason::Cancelled,
+                    ..
+                }
+            ),
+            "a dropped child must be recorded as cancelled, got {child_event:?}"
+        );
+        let parent_index = records
+            .iter()
+            .position(|(trace, _)| {
+                matches!(
+                    trace.payload,
+                    TracePayload::Agent {
+                        event: AgentEvent::SessionEnded { .. }
+                    }
+                )
+            })
+            .expect("the parent session end must be recorded");
+        assert!(
+            child_index < parent_index,
+            "the synthesized child terminal must precede the parent session end"
+        );
     }
 
     /// Finds the parent-side child terminal recorded for `call_id`.

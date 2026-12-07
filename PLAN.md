@@ -3607,12 +3607,14 @@ Phase 14 优先级与拆分说明：
 | --- | --- | --- |
 | 16.1.1 | engine 校验 child `delegation.timeout` 严格小于 parent tool timeout；embedder 配置不满足时在 build 阶段 fail-closed | ☑（2026-12-07） |
 | 16.1.2 | journal child bracket key 加入 attempt，修复跨 attempt 复用相同 child session/call id 的 false `started twice`；保持旧 trace 可读 | ☑（2026-12-07） |
-| 16.1.3 | parent tool timeout 丢弃 child future 时定义唯一闭合路径：合成 `Cancelled` 或真实终止，绝不伪造 `Completed`；`Completed` 父收尾也按同一路径闭合 | ☐ |
+| 16.1.3 | parent tool timeout 丢弃 child future 时定义唯一闭合路径：合成 `Cancelled` 或真实终止，绝不伪造 `Completed`；`Completed` 父收尾也按同一路径闭合 | ☑（2026-12-07） |
 | 16.1.4 | 全量验收并发布 v0.16.1 | ☐ |
 
 16.1.1 完成记录：`jessica-runtime` 新增 `DelegationLimits::validate_for_parent_tool_timeout` 与 `DelegationError::TimeoutNotBelowParent`；`EngineBuilder::build` 在 delegation 配置存在时调用该校验，提前拒绝 child timeout ≥ parent `ToolExecutionConfig::timeout`。新增 runtime/engine 行为测试。未改 `jessica-core`、engine 公共 API 签名、trace schema 或事件库 schema。
 
 16.1.2 完成记录：`jessica-engine` 的 `JournalState.children` key 从 `(child_session, call_id)` 改为 `(parent_attempt, child_session, call_id)`；`ChildSessionStarted`/`ChildSessionEnded`/`prepare_child_event`/`SessionEnded` 共用该 key。`jessica-cli` 的 trace verifier `children` map 同步加入 attempt，`on_child_started`/`on_child_ended`/linkage/session-end/turn-end 检查均按 attempt 分组；`trace_replay` 原本已按 `(attempt, call_id, child session)` 分组，无需改动。新增 engine journal 测试（同一 child session/call 在两个 attempt 中各自 start/end 并关闭 turn）与 verifier 测试（两个 attempt 的同名 child bracket 均判为 ok）。旧 trace 的读取语义不变，trace schema 保持 v4。
+
+16.1.3 完成记录：journal 的 parent `SessionEnded` 处理不再对 `Completed`/`AcceptanceFailed` 下的 open child 直接报错，而是对所有父终止原因按 start 序合成唯一 child terminal：优先使用 child 已记录的 `session_ended` reason，否则 `Cancelled`；绝不把未终止 child 写成 `Completed`。`finish_turn` 的 open-child 检查保留为最后防线。更新 journal 测试为「Completed 父收尾必须合成 Cancelled child，且 child end 先于 parent session end」；原 cancelled/failed 父路径与 `finish_turn` 拒绝测试保持通过。
 
 ## Phase 15（v0.17.0）：证据外部锚定与签名（2026-12-07 规划，G3 待批准）
 
