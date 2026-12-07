@@ -3599,6 +3599,43 @@ Phase 14 优先级与拆分说明：
 
 ---
 
+## v0.16.1：Delegation 生命周期硬化（2026-12-07 规划）
+
+主题：修复 v0.15/v0.16 遗留的三个 delegation 生命周期缺口，使子 Agent 在异常父路径和 acceptance 重试下仍能恰好闭合，且不改变 trace schema 或冻结 API 签名。
+
+| Task | 内容 | 状态 |
+| --- | --- | --- |
+| 16.1.1 | engine 校验 child `delegation.timeout` 严格小于 parent tool timeout；embedder 配置不满足时在 build 阶段 fail-closed | ☑（2026-12-07） |
+| 16.1.2 | journal child bracket key 加入 attempt，修复跨 attempt 复用相同 child session/call id 的 false `started twice`；保持旧 trace 可读 | ☐ |
+| 16.1.3 | parent tool timeout 丢弃 child future 时定义唯一闭合路径：合成 `Cancelled` 或真实终止，绝不伪造 `Completed`；`Completed` 父收尾也按同一路径闭合 | ☐ |
+| 16.1.4 | 全量验收并发布 v0.16.1 | ☐ |
+
+16.1.1 完成记录：`jessica-runtime` 新增 `DelegationLimits::validate_for_parent_tool_timeout` 与 `DelegationError::TimeoutNotBelowParent`；`EngineBuilder::build` 在 delegation 配置存在时调用该校验，提前拒绝 child timeout ≥ parent `ToolExecutionConfig::timeout`。新增 runtime/engine 行为测试。未改 `jessica-core`、engine 公共 API 签名、trace schema 或事件库 schema。
+
+## Phase 15（v0.17.0）：证据外部锚定与签名（2026-12-07 规划，G3 待批准）
+
+主题：让轨迹证据具备外部可验证的非抵赖性。v0.16.0 已交付保留期、隐私删除、tombstone 与 bundle v2；本版本为 turn digest 与 bundle 聚合 digest 增加 detached signature、密钥生命周期、trust store 与 bundle v3。签名只覆盖 digest 与上下文，不覆盖 prompt、工具参数、子轨迹或摘要正文。
+
+| Task | 内容 | 状态 |
+| --- | --- | --- |
+| 15.1 | 设计 + G3：签名 canonical payload、算法、key id、密钥轮换、公钥发现、bundle v3、CLI 语义与 TSA 边界；仅文档 | ☐ |
+| 15.2 | 密钥管理与签名核心：keygen、私钥 0600、公钥/key id、Ed25519 sign/verify、私钥不进入 trace/bundle/日志 | ☐ |
+| 15.3 | turn/digest CLI：`trace sign`、`trace verify --signature`、`trace digest --sign`、`--require-signature`、`--public-key`/`--trust-dir` | ☐ |
+| 15.4 | bundle v3：嵌入签名、`trace export --sign`、`verify-bundle --require-signature`；v1/v2 仍可读，未签名证据标记 `unsigned` | ☐ |
+| 15.5 | TSA 设计记录：RFC 3161、ASN.1、信任锚与网络失败语义；G4 未批准前不实现 | ☐ |
+| 15.6 | 全量验收并发布 v0.17.0 | ☐ |
+
+审批门：
+
+- **G3（阻塞 15.2 起）**：新增 crypto 依赖。候选为 `ed25519-dalek` + RNG（推荐，API 清晰、纯 Rust）或 `ring`（已在 rustls 传递依赖树中，但需新增直接依赖与 PKCS#8 适配）。未批准前只能完成 15.1 设计。
+- **G4（不在默认范围）**：RFC 3161 TSA 需要 ASN.1/DER、TSA URL 与信任锚；本版本只做设计记录，实现顺延到 v0.18.0。
+
+非目标：完整 PKI/HSM/密钥托管/在线吊销、内容加密、字段级脱敏、自动 GC、全存储隐私删除、多 Agent depth > 1、单 Agent 并行工具、MCP HTTP/SSE、WASM 插件签名。
+
+备选：若 G3 不批准，v0.17.0 改为「全存储数据生命周期」——memory/skills/artifacts/ACP 的 forget 与硬删除收据、跨存储 `data forget` 编排、opt-in 自动 retention/GC；签名/TSA 顺延到 v0.18.0。
+
+---
+
 Claude Code 执行纪律（写入 CLAUDE.md 末尾）
 
 1. 一次会话只做一个 Task，完成后主动运行该 Task 的所有验收命令，把结果贴出来。

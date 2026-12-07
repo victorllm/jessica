@@ -382,8 +382,9 @@ pub(crate) fn best_effort_child_session_hash(args: &Value) -> String {
 /// Resource limits for one delegated child run.
 ///
 /// The runtime validates every limit that can be checked without the parent
-/// budget. The CLI owns the remaining nesting check because only it knows
-/// `Budget::tool_timeout`.
+/// budget. The nesting check needs the parent tool timeout and is exposed as
+/// [`DelegationLimits::validate_for_parent_tool_timeout`]; both the engine
+/// builder and the CLI call it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DelegationLimits {
     /// Maximum number of model rounds the child may run.
@@ -423,8 +424,9 @@ impl DelegationLimits {
     ///
     /// The child tool timeout is compared against [`CHILD_TOOL_TIMEOUT`], not
     /// against the parent's tool timeout: `timeout` must be strictly greater
-    /// than 5000 ms. The CLI additionally checks that `timeout` is strictly
-    /// below the parent tool timeout when delegation is enabled.
+    /// than 5000 ms. Callers that know the parent tool timeout additionally
+    /// call [`Self::validate_for_parent_tool_timeout`] to require strict
+    /// nesting.
     ///
     /// # Errors
     ///
@@ -453,6 +455,29 @@ impl DelegationLimits {
         if self.timeout <= CHILD_TOOL_TIMEOUT {
             return Err(DelegationError::TimeoutTooShort {
                 timeout: self.timeout,
+            });
+        }
+        Ok(())
+    }
+
+    /// Validates the nesting between the child timeout and the parent tool
+    /// timeout.
+    ///
+    /// The parent's `GovernedTool` timeout must be strictly greater than the
+    /// whole child run. Otherwise the parent drops the child future before the
+    /// child can emit its own terminal event, leaving an open journal bracket.
+    /// Hosts that embed [`Engine`](https://docs.rs/jessica-engine) call this
+    /// through the engine builder; the CLI performs the same check in its
+    /// configuration validation.
+    pub fn validate_for_parent_tool_timeout(
+        &self,
+        parent_tool_timeout: Duration,
+    ) -> Result<(), DelegationError> {
+        self.validate()?;
+        if self.timeout >= parent_tool_timeout {
+            return Err(DelegationError::TimeoutNotBelowParent {
+                timeout: self.timeout,
+                parent_tool_timeout,
             });
         }
         Ok(())
@@ -533,6 +558,16 @@ pub enum DelegationError {
     TimeoutTooShort {
         /// Configured child-run timeout.
         timeout: Duration,
+    },
+    /// The child run timeout was not strictly below the parent tool timeout.
+    #[error(
+        "delegation timeout {timeout:?} must be less than the parent tool timeout {parent_tool_timeout:?}"
+    )]
+    TimeoutNotBelowParent {
+        /// Configured child-run timeout.
+        timeout: Duration,
+        /// Effective timeout of the parent's `delegate_task` tool.
+        parent_tool_timeout: Duration,
     },
     /// The child tool factory could not construct the requested tools.
     #[error("child tool factory failed: {message}")]
@@ -1731,6 +1766,34 @@ mod tests {
         assert_eq!(CHILD_TOOL_TIMEOUT, Duration::from_millis(5_000));
         assert_eq!(MIN_RESULT_BYTES, 128);
         assert_eq!(limits.validate(), Ok(()));
+    }
+
+    #[test]
+    fn parent_tool_timeout_must_strictly_exceed_the_child_timeout() {
+        let limits = DelegationLimits::default();
+
+        assert_eq!(
+            limits.validate_for_parent_tool_timeout(Duration::from_millis(8_001)),
+            Ok(())
+        );
+        assert_eq!(
+            limits.validate_for_parent_tool_timeout(Duration::from_millis(10_000)),
+            Ok(())
+        );
+        assert_eq!(
+            limits.validate_for_parent_tool_timeout(Duration::from_millis(8_000)),
+            Err(DelegationError::TimeoutNotBelowParent {
+                timeout: Duration::from_millis(8_000),
+                parent_tool_timeout: Duration::from_millis(8_000),
+            })
+        );
+        assert_eq!(
+            limits.validate_for_parent_tool_timeout(Duration::from_millis(7_000)),
+            Err(DelegationError::TimeoutNotBelowParent {
+                timeout: Duration::from_millis(8_000),
+                parent_tool_timeout: Duration::from_millis(7_000),
+            })
+        );
     }
 
     #[test]
