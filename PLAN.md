@@ -3665,7 +3665,7 @@ Phase 14 优先级与拆分说明：
 | 16.3 | `jessica data forget --session`/`--artifact`：dry-run/yes/json/operation、preflight、trace 最后、receipt、幂等重跑；拒绝 open turn、shared session、active job、ACP 在线 | ☑（2026-12-08） |
 | 16.4 | `jessica data prune`：memory/skills/ACP 按 age/status 清理；artifacts 复用既有 cleanup；显式 per-store 选择；跳过活动 job/open session；不替代 `trace prune` | ☑（2026-12-08） |
 | 16.5 | 文档、权限与边界验收：README/Arch/CHANGELOG；部分失败注入、幂等、receipt、artifact digest 校验、ACP 离线约束 | ☑（2026-12-08） |
-| 16.6 | 全量验收并发布 v0.18.0 | ☐ |
+| 16.6 | 全量验收并发布 v0.18.0 | ☑（2026-12-08，发布准备完成；远端发布待授权） |
 
 范围约束：
 
@@ -3685,6 +3685,8 @@ Phase 14 优先级与拆分说明：
 16.4 完成记录（2026-12-08）：新增 `jessica data prune`，显式 `--memory`/`--skills`/`--acp`/`--artifacts`，前三者要求 `--older-than`；memory/skills 按 created_at 软删除，ACP 按 updated_at 删除索引，artifacts 复用 `ArtifactStore::cleanup` 的 retention/byte budget。dry-run 给出每条 store 的计数（artifacts 只标记 planned），非 dry-run 写 prune operation 与每 store receipt；artifacts cleanup 的 failed>0 视为 partial。未包含 trace retention（仍由 `trace prune` 负责），未改冻结 API/schema/deps。E2E 新增 old/recent memory/skills/artifact 清理与保留测试；ACP 单测覆盖只删旧索引、幂等与不创建目录。
 
 16.5 完成记录（2026-12-08）：`README.md` 新增「Cross-store data lifecycle」章节，说明 `data forget --session/--artifact`、`data prune`、receipt 语义、trace 最后、partial/幂等重跑、artifact 无 session 归属、ACP 离线约束与 event-store schema 4 迁移；`Arch.md` 第 21 节标记 21.1–21.8 已落地。边界测试已由 `jessica-cli/tests/data_lifecycle_e2e.rs`（4 个：跨存储删除/receipt/幂等、dry-run/active job 拒绝、artifact digest、prune old/recent）与 ACP 单测覆盖；无新增 crate、无冻结 API/trace schema 变更。
+
+16.6 完成记录（2026-12-08，发布准备完成；远端 tag/Release 待授权）：版本升至 `0.18.0`（根 `Cargo.toml` 与 `Cargo.lock`）；`CHANGELOG.md` 新增 v0.18.0；`Arch.md` 状态快照升至 0.18.0，第 21 节标记已落地。验收：`cargo fmt --check` 通过；`cargo clippy --workspace --all-targets -- -D warnings` 通过；`cargo test --workspace --locked` 通过（1336 passed, 0 failed, 2 ignored）；engine 依赖树仅 core/harness/memory/runtime；`governed_turn` 示例通过（12 durable events）；`RUSTDOCFLAGS="-D warnings" cargo doc -p jessica-engine --no-deps` 通过。Release 构建：`cargo build --release --locked -p jessica-cli` 成功（1m00s），`target/release/jessica --version` 输出 `jessica 0.18.0`，本地二进制 sha256 `cc2fc4ea9487377c1e18d5fc4303b692a9464f3ccb3e701575a97b2365812e2a`。远端 tag/Release 尚未创建，等待用户明确授权。
 
 ---
 
