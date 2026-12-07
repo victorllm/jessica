@@ -3665,7 +3665,7 @@ Phase 14 优先级与拆分说明：
 | 16.3 | `jessica data forget --session`/`--artifact`：dry-run/yes/json/operation、preflight、trace 最后、receipt、幂等重跑；拒绝 open turn、shared session、active job、ACP 在线 | ☑（2026-12-08） |
 | 16.4 | `jessica data prune`：memory/skills/ACP 按 age/status 清理；artifacts 复用既有 cleanup；显式 per-store 选择；跳过活动 job/open session；不替代 `trace prune` | ☑（2026-12-08） |
 | 16.5 | 文档、权限与边界验收：README/Arch/CHANGELOG；部分失败注入、幂等、receipt、artifact digest 校验、ACP 离线约束 | ☑（2026-12-08） |
-| 16.6 | 全量验收并发布 v0.18.0 | ☑（2026-12-08，发布准备完成；远端发布待授权） |
+| 16.6 | 全量验收并发布 v0.18.0 | ☑（2026-12-08，已发布） |
 
 范围约束：
 
@@ -3686,7 +3686,7 @@ Phase 14 优先级与拆分说明：
 
 16.5 完成记录（2026-12-08）：`README.md` 新增「Cross-store data lifecycle」章节，说明 `data forget --session/--artifact`、`data prune`、receipt 语义、trace 最后、partial/幂等重跑、artifact 无 session 归属、ACP 离线约束与 event-store schema 4 迁移；`Arch.md` 第 21 节标记 21.1–21.8 已落地。边界测试已由 `jessica-cli/tests/data_lifecycle_e2e.rs`（4 个：跨存储删除/receipt/幂等、dry-run/active job 拒绝、artifact digest、prune old/recent）与 ACP 单测覆盖；无新增 crate、无冻结 API/trace schema 变更。
 
-16.6 完成记录（2026-12-08，发布准备完成；远端 tag/Release 待授权）：版本升至 `0.18.0`（根 `Cargo.toml` 与 `Cargo.lock`）；`CHANGELOG.md` 新增 v0.18.0；`Arch.md` 状态快照升至 0.18.0，第 21 节标记已落地。验收：`cargo fmt --check` 通过；`cargo clippy --workspace --all-targets -- -D warnings` 通过；`cargo test --workspace --locked` 通过（1336 passed, 0 failed, 2 ignored）；engine 依赖树仅 core/harness/memory/runtime；`governed_turn` 示例通过（12 durable events）；`RUSTDOCFLAGS="-D warnings" cargo doc -p jessica-engine --no-deps` 通过。Release 构建：`cargo build --release --locked -p jessica-cli` 成功（1m00s），`target/release/jessica --version` 输出 `jessica 0.18.0`，本地二进制 sha256 `cc2fc4ea9487377c1e18d5fc4303b692a9464f3ccb3e701575a97b2365812e2a`。远端 tag/Release 尚未创建，等待用户明确授权。
+16.6 完成记录（2026-12-08，已发布）：版本升至 `0.18.0`（根 `Cargo.toml` 与 `Cargo.lock`）；`CHANGELOG.md` 新增 v0.18.0；`Arch.md` 状态快照升至 0.18.0，第 21 节标记已落地。验收：`cargo fmt --check` 通过；`cargo clippy --workspace --all-targets -- -D warnings` 通过；`cargo test --workspace --locked` 通过（1336 passed, 0 failed, 2 ignored）；engine 依赖树仅 core/harness/memory/runtime；`governed_turn` 示例通过（12 durable events）；`RUSTDOCFLAGS="-D warnings" cargo doc -p jessica-engine --no-deps` 通过。Release 构建：`cargo build --release --locked -p jessica-cli` 成功（1m00s），`target/release/jessica --version` 输出 `jessica 0.18.0`，本地二进制 sha256 `cc2fc4ea9487377c1e18d5fc4303b692a9464f3ccb3e701575a97b2365812e2a`。远端发布（2026-12-08）：PR #69 合并到 main，merge commit `65bb277a014ade9dc83f407167677f22153807c9`；PR CI `47880089077` success（3m47s），main CI `47880930593` success。`git fetch`/tag push 因 GitHub 443/GnuTLS 不稳定失败，改用 GitHub API 创建 annotated tag `v0.18.0`（tag object `7417f0fe1d0309a5947b04f676055933dfc9bbd4`，指向 `65bb277`）；Release workflow `47882110188` success，Release 于 17:47:07 发布。资产：`jessica-linux-x86_64.tar.gz` 12,440,328 bytes，sha256 `ffd7278f49f247e7c398099549d2545024eb902844d24e54893b87f76543282d`；`.sha256` 94 bytes。Release notes 已替换为 CHANGELOG v0.18.0 段落。
 
 ---
 
