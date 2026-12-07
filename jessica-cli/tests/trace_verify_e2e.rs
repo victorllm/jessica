@@ -1693,3 +1693,228 @@ fn sha256_hex(bytes: &[u8]) -> String {
         .map(|byte| format!("{byte:02x}"))
         .collect()
 }
+
+#[test]
+fn detached_turn_and_lifecycle_signatures_verify_against_an_explicit_trust_source() {
+    let temp = TempDir::new("signatures");
+    let database = temp.path.join("events.sqlite");
+    let mut store = EventStore::open(&database).expect("event store should open");
+    seed_valid_turn(&mut store, "turn-signed", "session-signed", 5_000);
+    drop(store);
+    let config = write_config(&temp, &database);
+
+    let key = temp.path.join("agent.key");
+    let key_s = key.to_str().expect("key path");
+    let public = temp.path.join("agent.key.pub");
+    let public_s = public.to_str().expect("public path");
+    let other_key = temp.path.join("other.key");
+    let other_key_s = other_key.to_str().expect("other key path");
+    let other_public = temp.path.join("other.key.pub");
+    let other_public_s = other_public.to_str().expect("other public path");
+
+    assert!(
+        run_trace(&config, "keygen", &["--out", key_s])
+            .status
+            .success()
+    );
+    assert!(
+        run_trace(&config, "keygen", &["--out", other_key_s])
+            .status
+            .success()
+    );
+
+    let signature = temp.path.join("turn.sig.json");
+    let signature_s = signature.to_str().expect("signature path");
+    let signed = run_trace(
+        &config,
+        "sign",
+        &[
+            "--turn",
+            "turn-signed",
+            "--key",
+            key_s,
+            "--out",
+            signature_s,
+        ],
+    );
+    assert!(
+        signed.status.success(),
+        "trace sign failed:\n{}",
+        String::from_utf8_lossy(&signed.stderr)
+    );
+    assert!(signature.exists());
+
+    let verified = run_trace(
+        &config,
+        "verify",
+        &[
+            "--turn",
+            "turn-signed",
+            "--signature",
+            signature_s,
+            "--public-key",
+            public_s,
+            "--json",
+        ],
+    );
+    assert!(
+        verified.status.success(),
+        "signed verify failed:\n{}",
+        String::from_utf8_lossy(&verified.stderr)
+    );
+    let report = json_report(&verified);
+    assert_eq!(report["signatures"][0]["status"], "valid");
+    let public_json: Value =
+        serde_json::from_slice(&std::fs::read(&public).expect("read public key"))
+            .expect("public key json");
+    assert_eq!(
+        report["signatures"][0]["key_id"], public_json["key_id"],
+        "the report must name the key that verified"
+    );
+
+    let untrusted = run_trace(
+        &config,
+        "verify",
+        &[
+            "--turn",
+            "turn-signed",
+            "--signature",
+            signature_s,
+            "--public-key",
+            other_public_s,
+            "--json",
+        ],
+    );
+    assert!(!untrusted.status.success());
+    let report = json_report(&untrusted);
+    assert_eq!(report["signatures"][0]["status"], "untrusted");
+
+    let no_trust = run_trace(
+        &config,
+        "verify",
+        &[
+            "--turn",
+            "turn-signed",
+            "--signature",
+            signature_s,
+            "--json",
+        ],
+    );
+    assert!(!no_trust.status.success());
+    let report = json_report(&no_trust);
+    assert_eq!(report["signatures"][0]["status"], "untrusted");
+
+    let required = run_trace(
+        &config,
+        "verify",
+        &[
+            "--turn",
+            "turn-signed",
+            "--public-key",
+            public_s,
+            "--require-signature",
+            "--json",
+        ],
+    );
+    assert!(!required.status.success());
+    let report = json_report(&required);
+    assert_eq!(report["signatures"][0]["status"], "missing");
+
+    let digest_signature = temp.path.join("digest.sig.json");
+    let digest_signature_s = digest_signature.to_str().expect("digest signature path");
+    let digested = run_trace(
+        &config,
+        "digest",
+        &[
+            "--turn",
+            "turn-signed",
+            "--sign",
+            "--key",
+            key_s,
+            "--signature-out",
+            digest_signature_s,
+            "--json",
+        ],
+    );
+    assert!(
+        digested.status.success(),
+        "signed digest failed:\n{}",
+        String::from_utf8_lossy(&digested.stderr)
+    );
+    let verified = run_trace(
+        &config,
+        "verify",
+        &[
+            "--turn",
+            "turn-signed",
+            "--signature",
+            digest_signature_s,
+            "--public-key",
+            public_s,
+            "--json",
+        ],
+    );
+    assert!(verified.status.success());
+    assert_eq!(json_report(&verified)["signatures"][0]["status"], "valid");
+
+    let lifecycle_signature = temp.path.join("lifecycle.sig.json");
+    let lifecycle_signature_s = lifecycle_signature
+        .to_str()
+        .expect("lifecycle signature path");
+    let signed = run_trace(
+        &config,
+        "sign",
+        &["--all", "--key", key_s, "--out", lifecycle_signature_s],
+    );
+    assert!(
+        signed.status.success(),
+        "trace sign --all failed:\n{}",
+        String::from_utf8_lossy(&signed.stderr)
+    );
+    let verified = run_trace(
+        &config,
+        "verify",
+        &[
+            "--all",
+            "--signature",
+            lifecycle_signature_s,
+            "--public-key",
+            public_s,
+            "--json",
+        ],
+    );
+    assert!(
+        verified.status.success(),
+        "lifecycle verify failed:\n{}",
+        String::from_utf8_lossy(&verified.stderr)
+    );
+    assert_eq!(json_report(&verified)["signatures"][0]["status"], "valid");
+
+    let mut tampered: Value =
+        serde_json::from_slice(&std::fs::read(&signature).expect("read signature"))
+            .expect("signature json");
+    tampered["signature"] = Value::String("00".repeat(64));
+    std::fs::write(
+        &signature,
+        serde_json::to_vec(&tampered).expect("tampered json"),
+    )
+    .expect("write tampered signature");
+    let tampered_output = run_trace(
+        &config,
+        "verify",
+        &[
+            "--turn",
+            "turn-signed",
+            "--signature",
+            signature_s,
+            "--public-key",
+            public_s,
+            "--json",
+        ],
+    );
+    assert!(!tampered_output.status.success());
+    assert_eq!(
+        json_report(&tampered_output)["signatures"][0]["status"],
+        "invalid"
+    );
+}

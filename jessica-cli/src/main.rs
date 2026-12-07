@@ -46,7 +46,9 @@ use crate::shutdown::{ShutdownController, ShutdownSignal, SignalListener};
 use crate::skills::{SkillCommand, SkillsAssembly, default_list_limit, run_skill_command};
 use crate::tools::{ToolsCommand, run_tools_command};
 use crate::trace_lifecycle::{ForgetSelection, PruneSelection, parse_duration_ms};
-use crate::trace_verify::{TraceCommand, TraceSelection, run_command as run_trace_command};
+use crate::trace_verify::{
+    TraceCommand, TraceSelection, TrustOptions, run_command as run_trace_command,
+};
 
 #[tokio::main]
 async fn main() {
@@ -953,6 +955,7 @@ fn parse_trace_args(
     match subcommand.as_str() {
         "verify" => parse_trace_verify_args(args),
         "digest" => parse_trace_digest_args(args),
+        "sign" => parse_trace_sign_args(args),
         "export" => parse_trace_export_args(args),
         "verify-bundle" => parse_trace_verify_bundle_args(args),
         "prune" => parse_trace_prune_args(args),
@@ -961,7 +964,7 @@ fn parse_trace_args(
         "key" => parse_trace_key_args(args),
         other => Err(CliError::InvalidTraceCommand {
             message: format!(
-                "unknown subcommand `{other}`; expected verify, digest, export, verify-bundle, prune, forget, keygen, or key"
+                "unknown subcommand `{other}`; expected verify, digest, sign, export, verify-bundle, prune, forget, keygen, or key"
             ),
         }),
     }
@@ -982,6 +985,10 @@ fn parse_trace_verify_args(
     let mut allow_open = false;
     let mut allow_pruned = false;
     let mut replay = false;
+    let mut signatures = Vec::new();
+    let mut public_key = None;
+    let mut trust_dir = None;
+    let mut require_signature = false;
     let mut expect = None;
 
     while let Some(arg) = args.next() {
@@ -1020,6 +1027,52 @@ fn parse_trace_verify_args(
             "--allow-open" => allow_open = true,
             "--allow-pruned" => allow_pruned = true,
             "--replay" => replay = true,
+            "--require-signature" => require_signature = true,
+            "--signature" => {
+                let path = args.next().ok_or_else(|| CliError::InvalidTraceCommand {
+                    message: "`--signature` requires a path".to_owned(),
+                })?;
+                signatures.push(PathBuf::from(path));
+            }
+            _ if arg.starts_with("--signature=") => {
+                let path = arg.strip_prefix("--signature=").unwrap_or_default();
+                if path.is_empty() {
+                    return Err(CliError::InvalidTraceCommand {
+                        message: "`--signature` requires a path".to_owned(),
+                    });
+                }
+                signatures.push(PathBuf::from(path));
+            }
+            "--public-key" => {
+                let path = args.next().ok_or_else(|| CliError::InvalidTraceCommand {
+                    message: "`--public-key` requires a path".to_owned(),
+                })?;
+                set_once(&mut public_key, PathBuf::from(path), "--public-key")?;
+            }
+            _ if arg.starts_with("--public-key=") => {
+                let path = arg
+                    .strip_prefix("--public-key=")
+                    .filter(|path| !path.is_empty())
+                    .ok_or_else(|| CliError::InvalidTraceCommand {
+                        message: "`--public-key` requires a path".to_owned(),
+                    })?;
+                set_once(&mut public_key, PathBuf::from(path), "--public-key")?;
+            }
+            "--trust-dir" => {
+                let path = args.next().ok_or_else(|| CliError::InvalidTraceCommand {
+                    message: "`--trust-dir` requires a path".to_owned(),
+                })?;
+                set_once(&mut trust_dir, PathBuf::from(path), "--trust-dir")?;
+            }
+            _ if arg.starts_with("--trust-dir=") => {
+                let path = arg
+                    .strip_prefix("--trust-dir=")
+                    .filter(|path| !path.is_empty())
+                    .ok_or_else(|| CliError::InvalidTraceCommand {
+                        message: "`--trust-dir` requires a path".to_owned(),
+                    })?;
+                set_once(&mut trust_dir, PathBuf::from(path), "--trust-dir")?;
+            }
             _ => {
                 return Err(CliError::InvalidTraceCommand {
                     message: format!("unexpected `trace verify` argument `{arg}`"),
@@ -1052,6 +1105,17 @@ fn parse_trace_verify_args(
             message: "`--expect` requires `--turn`".to_owned(),
         });
     }
+    if public_key.is_some() && trust_dir.is_some() {
+        return Err(CliError::InvalidTraceCommand {
+            message: "`--public-key` cannot be combined with `--trust-dir`".to_owned(),
+        });
+    }
+    let trust = match (public_key, trust_dir) {
+        (Some(path), None) => TrustOptions::PublicKey(path),
+        (None, Some(path)) => TrustOptions::Directory(path),
+        (None, None) => TrustOptions::None,
+        (Some(_), Some(_)) => unreachable!("the conflict was rejected above"),
+    };
     Ok(Some(TraceCommand::Verify {
         selection,
         json,
@@ -1059,6 +1123,9 @@ fn parse_trace_verify_args(
         allow_pruned,
         replay,
         expect,
+        signatures,
+        trust,
+        require_signature,
     }))
 }
 
@@ -1073,6 +1140,10 @@ fn parse_trace_digest_args(
     let mut json = false;
     let mut include_pruned = false;
     let mut allow_pruned = false;
+    let mut sign = false;
+    let mut key = None;
+    let mut signature_out = None;
+    let mut force = false;
 
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -1095,6 +1166,38 @@ fn parse_trace_digest_args(
             "--json" => json = true,
             "--include-pruned" => include_pruned = true,
             "--allow-pruned" => allow_pruned = true,
+            "--sign" => sign = true,
+            "--key" => {
+                let path = args.next().ok_or_else(|| CliError::InvalidTraceCommand {
+                    message: "`trace digest --key` requires a path".to_owned(),
+                })?;
+                set_once(&mut key, PathBuf::from(path), "--key")?;
+            }
+            _ if arg.starts_with("--key=") => {
+                let path = arg
+                    .strip_prefix("--key=")
+                    .filter(|path| !path.is_empty())
+                    .ok_or_else(|| CliError::InvalidTraceCommand {
+                        message: "`trace digest --key` requires a path".to_owned(),
+                    })?;
+                set_once(&mut key, PathBuf::from(path), "--key")?;
+            }
+            "--signature-out" => {
+                let path = args.next().ok_or_else(|| CliError::InvalidTraceCommand {
+                    message: "`trace digest --signature-out` requires a path".to_owned(),
+                })?;
+                set_once(&mut signature_out, PathBuf::from(path), "--signature-out")?;
+            }
+            _ if arg.starts_with("--signature-out=") => {
+                let path = arg
+                    .strip_prefix("--signature-out=")
+                    .filter(|path| !path.is_empty())
+                    .ok_or_else(|| CliError::InvalidTraceCommand {
+                        message: "`trace digest --signature-out` requires a path".to_owned(),
+                    })?;
+                set_once(&mut signature_out, PathBuf::from(path), "--signature-out")?;
+            }
+            "--force" => force = true,
             _ => {
                 return Err(CliError::InvalidTraceCommand {
                     message: format!("unexpected `trace digest` argument `{arg}`"),
@@ -1111,6 +1214,27 @@ fn parse_trace_digest_args(
             message: "`--include-pruned` requires `--all`".to_owned(),
         });
     }
+    if !sign && (key.is_some() || signature_out.is_some() || force) {
+        return Err(CliError::InvalidTraceCommand {
+            message: "`--key`, `--signature-out`, and `--force` require `--sign`".to_owned(),
+        });
+    }
+    if sign && all && !include_pruned {
+        return Err(CliError::InvalidTraceCommand {
+            message: "`trace digest --sign --all` requires --include-pruned".to_owned(),
+        });
+    }
+    let sign = if sign {
+        let key = key.ok_or_else(|| CliError::InvalidTraceCommand {
+            message: "`trace digest --sign` requires --key <path>".to_owned(),
+        })?;
+        let out = signature_out.ok_or_else(|| CliError::InvalidTraceCommand {
+            message: "`trace digest --sign` requires --signature-out <path>".to_owned(),
+        })?;
+        Some(crate::trace_digest::DigestSignOptions { key, out, force })
+    } else {
+        None
+    };
     let selection = match (turn, all) {
         (Some(turn), false) => TraceSelection::Turn(turn),
         (None, true) => TraceSelection::All,
@@ -1121,6 +1245,99 @@ fn parse_trace_digest_args(
         json,
         include_pruned,
         allow_pruned,
+        sign,
+    }))
+}
+
+/// Parses the arguments following `trace sign`.
+fn parse_trace_sign_args(
+    mut args: impl Iterator<Item = String>,
+) -> Result<Option<TraceCommand>, CliError> {
+    let mut turn = None;
+    let mut all = false;
+    let mut include_pruned = false;
+    let mut key = None;
+    let mut out = None;
+    let mut force = false;
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--help" | "-h" => {
+                print_trace_usage();
+                return Ok(None);
+            }
+            "--turn" => {
+                let id = args.next().ok_or(CliError::MissingTraceTurn)?;
+                set_trace_turn(&mut turn, id)?;
+            }
+            _ if arg.starts_with("--turn=") => {
+                let id = arg
+                    .strip_prefix("--turn=")
+                    .filter(|id| !id.is_empty())
+                    .ok_or(CliError::MissingTraceTurn)?;
+                set_trace_turn(&mut turn, id.to_owned())?;
+            }
+            "--all" => all = true,
+            "--include-pruned" => include_pruned = true,
+            "--key" => {
+                let path = args.next().ok_or_else(|| CliError::InvalidTraceCommand {
+                    message: "`trace sign --key` requires a path".to_owned(),
+                })?;
+                set_once(&mut key, PathBuf::from(path), "--key")?;
+            }
+            _ if arg.starts_with("--key=") => {
+                let path = arg
+                    .strip_prefix("--key=")
+                    .filter(|path| !path.is_empty())
+                    .ok_or_else(|| CliError::InvalidTraceCommand {
+                        message: "`trace sign --key` requires a path".to_owned(),
+                    })?;
+                set_once(&mut key, PathBuf::from(path), "--key")?;
+            }
+            "--out" => {
+                let path = args.next().ok_or_else(|| CliError::InvalidTraceCommand {
+                    message: "`trace sign --out` requires a path".to_owned(),
+                })?;
+                set_once(&mut out, PathBuf::from(path), "--out")?;
+            }
+            _ if arg.starts_with("--out=") => {
+                let path = arg
+                    .strip_prefix("--out=")
+                    .filter(|path| !path.is_empty())
+                    .ok_or_else(|| CliError::InvalidTraceCommand {
+                        message: "`trace sign --out` requires a path".to_owned(),
+                    })?;
+                set_once(&mut out, PathBuf::from(path), "--out")?;
+            }
+            "--force" => force = true,
+            _ => {
+                return Err(CliError::InvalidTraceCommand {
+                    message: format!("unexpected `trace sign` argument `{arg}`"),
+                });
+            }
+        }
+    }
+    if all && turn.is_some() {
+        return Err(CliError::TraceSelectionConflict);
+    }
+    if include_pruned && !all {
+        return Err(CliError::InvalidTraceCommand {
+            message: "`--include-pruned` requires `--all`".to_owned(),
+        });
+    }
+    let selection = match (turn, all) {
+        (Some(turn), false) => TraceSelection::Turn(turn),
+        (None, true) => TraceSelection::All,
+        _ => return Err(CliError::MissingTraceSelection),
+    };
+    let key = key.ok_or_else(|| CliError::InvalidTraceCommand {
+        message: "`trace sign` requires --key <path>".to_owned(),
+    })?;
+    Ok(Some(TraceCommand::Sign {
+        selection,
+        include_pruned,
+        key,
+        out,
+        force,
     }))
 }
 
@@ -1756,6 +1973,10 @@ fn print_trace_usage() {
          \x20      jessica [--config <path>] trace verify --all [--json] [--allow-open] [--replay]\n\
          \x20      jessica [--config <path>] trace digest --turn <turn_id> [--json]\n\
          \x20      jessica [--config <path>] trace digest --all [--json]\n\
+         \x20      jessica [--config <path>] trace digest --turn <turn_id> --sign --key <private-key> --signature-out <path> [--json] [--force]\n\
+         \x20      jessica [--config <path>] trace digest --all --include-pruned --sign --key <private-key> --signature-out <path> [--json] [--force]\n\
+         \x20      jessica [--config <path>] trace sign --turn <turn_id> --key <private-key> [--out <path>] [--force]\n\
+         \x20      jessica [--config <path>] trace sign --all --key <private-key> [--out <path>] [--force]\n\
          \x20      jessica [--config <path>] trace export --turn <turn_id> --out <path>\n\
          \x20      jessica [--config <path>] trace export --all --out <path> [--allow-open]\n\
          \x20      jessica trace verify-bundle --bundle <path> [--json] [--allow-open] [--expect <digest>]\n\
@@ -1788,7 +2009,12 @@ fn print_trace_usage() {
          \x20                 aggregate digest (verify-bundle) to match 64 hex chars\n\
          --out <path>      Write the evidence bundle; an existing file is replaced\n\
          --bundle <path>   Read a portable evidence bundle for offline verification\n\
-         --key <path>      Private Ed25519 key for key export-public\n\
+         --signature <path>        Detached signature file; repeatable for verification\n\
+         --public-key <path>       Trust exactly one public key file\n\
+         --trust-dir <path>        Trust every public key in a directory\n\
+         --require-signature       Require at least one valid trusted signature\n\
+         --key <path>      Private Ed25519 key for signing or key export-public\n\
+         --signature-out <path>    Detached signature output for trace digest --sign\n\
          --force           Overwrite an existing key file (keygen/export-public)\n\
          --older-than <d>  Prune closed turns ending at least <d> ago (30d/24h/15m/10s)\n\
          --keep <n>        Keep the newest N closed turns and prune the rest\n\
@@ -2101,6 +2327,10 @@ mod tests {
                 allow_pruned: false,
                 replay: false,
                 expect: None,
+
+                signatures: Vec::new(),
+                trust: TrustOptions::None,
+                require_signature: false,
             },
         };
         assert_eq!(watched_config_path(&trace, &config), None);
@@ -2155,6 +2385,10 @@ mod tests {
                 allow_pruned: false,
                 replay: false,
                 expect: None,
+
+                signatures: Vec::new(),
+                trust: TrustOptions::None,
+                require_signature: false,
             })
         );
 
@@ -2168,6 +2402,10 @@ mod tests {
                 allow_pruned: false,
                 replay: false,
                 expect: None,
+
+                signatures: Vec::new(),
+                trust: TrustOptions::None,
+                require_signature: false,
             })
         );
 
@@ -2181,6 +2419,10 @@ mod tests {
                 allow_pruned: false,
                 replay: false,
                 expect: None,
+
+                signatures: Vec::new(),
+                trust: TrustOptions::None,
+                require_signature: false,
             })
         );
 
@@ -2196,6 +2438,10 @@ mod tests {
                 allow_pruned: false,
                 replay: true,
                 expect: None,
+
+                signatures: Vec::new(),
+                trust: TrustOptions::None,
+                require_signature: false,
             })
         );
 
@@ -2209,6 +2455,10 @@ mod tests {
                 allow_pruned: false,
                 replay: true,
                 expect: None,
+
+                signatures: Vec::new(),
+                trust: TrustOptions::None,
+                require_signature: false,
             })
         );
     }
@@ -2223,6 +2473,8 @@ mod tests {
                 json: true,
                 include_pruned: false,
                 allow_pruned: false,
+
+                sign: None,
             })
         );
 
@@ -2234,6 +2486,8 @@ mod tests {
                 json: false,
                 include_pruned: false,
                 allow_pruned: false,
+
+                sign: None,
             })
         );
 
@@ -2245,6 +2499,8 @@ mod tests {
                 json: false,
                 include_pruned: false,
                 allow_pruned: false,
+
+                sign: None,
             })
         );
     }
@@ -2269,6 +2525,10 @@ mod tests {
                 allow_pruned: false,
                 replay: false,
                 expect: Some(lowercase.clone()),
+
+                signatures: Vec::new(),
+                trust: TrustOptions::None,
+                require_signature: false,
             })
         );
 
@@ -2286,6 +2546,10 @@ mod tests {
                 allow_pruned: false,
                 replay: false,
                 expect: Some(lowercase),
+
+                signatures: Vec::new(),
+                trust: TrustOptions::None,
+                require_signature: false,
             })
         );
     }

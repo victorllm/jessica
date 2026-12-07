@@ -17,7 +17,7 @@
 //! whole database can recompute the chain. Comparing the output with an
 //! externally kept value, or passing it to `trace verify --expect`, anchors it.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use jessica_core::trace::TurnId;
 use jessica_memory::{EventStore, StoredTraceTurn, TraceTombstone};
@@ -34,10 +34,10 @@ const REPORT_VERSION: u32 = 1;
 const LIFECYCLE_REPORT_VERSION: u32 = 2;
 
 /// Identifier of the per-turn digest encoding.
-const DIGEST_FORMAT: &str = "jessica.trace.digest.v1";
+pub(crate) const DIGEST_FORMAT: &str = "jessica.trace.digest.v1";
 
 /// Identifier of the full-state lifecycle digest encoding.
-const LIFECYCLE_DIGEST_FORMAT: &str = "jessica.trace.lifecycle.v1";
+pub(crate) const LIFECYCLE_DIGEST_FORMAT: &str = "jessica.trace.lifecycle.v1";
 
 /// Stable JSON shape of one digest run.
 #[derive(Debug, Serialize)]
@@ -93,6 +93,17 @@ struct PrunedDigest {
     released_bytes: u64,
 }
 
+/// Options for signing a digest while reporting it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DigestSignOptions {
+    /// Private key file.
+    pub(crate) key: PathBuf,
+    /// Detached signature output path.
+    pub(crate) out: PathBuf,
+    /// Whether an existing signature file may be overwritten.
+    pub(crate) force: bool,
+}
+
 struct BuiltDigest {
     report: DigestReport,
     pruned_total: usize,
@@ -106,13 +117,29 @@ pub(crate) async fn run_command(
     json: bool,
     include_pruned: bool,
     allow_pruned: bool,
+    sign: Option<DigestSignOptions>,
 ) -> Result<(), CliError> {
     let database = event_store_path(config, root)?;
     let render_selection = selection.clone();
-    let built =
-        tokio::task::spawn_blocking(move || build_report(&database, &selection, include_pruned))
-            .await
-            .map_err(CliError::TraceTask)??;
+    let build_selection = selection.clone();
+    let built = tokio::task::spawn_blocking(move || {
+        build_report(&database, &build_selection, include_pruned)
+    })
+    .await
+    .map_err(CliError::TraceTask)??;
+
+    if let Some(sign) = &sign {
+        let verification =
+            crate::trace_verify::verify_selection_report(config, root, &selection).await?;
+        if !verification.is_signable(&selection) {
+            return Err(CliError::TraceVerificationFailed {
+                summary: "only fully verified traces can be signed".to_owned(),
+            });
+        }
+        let payload = payload_for_signing(&built.report, &selection, include_pruned)?;
+        crate::trace_sign::sign_payload_to_file(&payload, &sign.key, &sign.out, sign.force)?;
+        eprintln!("signature: {}", sign.out.display());
+    }
 
     if json {
         let rendered =
@@ -140,6 +167,78 @@ pub(crate) async fn run_command(
         );
     }
     Ok(())
+}
+
+/// Builds the verified payload that `trace sign` should sign.
+///
+/// `--all` always signs the full-state lifecycle digest, so `--include-pruned`
+/// is not required for signing; the full state is the safer subject.
+pub(crate) async fn build_signable(
+    config: &HarnessConfig,
+    root: &Path,
+    selection: &TraceSelection,
+    _include_pruned: bool,
+) -> Result<crate::trace_sign::SignaturePayload, CliError> {
+    let verification =
+        crate::trace_verify::verify_selection_report(config, root, selection).await?;
+    if !verification.is_signable(selection) {
+        return Err(CliError::TraceVerificationFailed {
+            summary: "only fully verified traces can be signed".to_owned(),
+        });
+    }
+    let database = event_store_path(config, root)?;
+    let selection = selection.clone();
+    tokio::task::spawn_blocking(move || {
+        let built = build_report(&database, &selection, true)?;
+        payload_for_signing(&built.report, &selection, true)
+    })
+    .await
+    .map_err(CliError::TraceTask)?
+}
+
+/// Converts a verified digest report into its signature payload.
+fn payload_for_signing(
+    report: &DigestReport,
+    selection: &TraceSelection,
+    include_pruned: bool,
+) -> Result<crate::trace_sign::SignaturePayload, CliError> {
+    match selection {
+        TraceSelection::Turn(turn_id) => {
+            let turn = report
+                .turns
+                .first()
+                .ok_or_else(|| CliError::TraceDigestFailed {
+                    turn_id: turn_id.clone(),
+                    message: "pruned evidence cannot be signed".to_owned(),
+                })?;
+            Ok(crate::trace_sign::SignaturePayload::turn(
+                turn.turn_id.clone(),
+                DIGEST_FORMAT,
+                turn.digest.clone(),
+                turn.entries,
+            ))
+        }
+        TraceSelection::All => {
+            if !include_pruned {
+                return Err(CliError::InvalidTraceCommand {
+                    message: "`trace digest --sign --all` requires --include-pruned".to_owned(),
+                });
+            }
+            let digest =
+                report
+                    .lifecycle_digest
+                    .clone()
+                    .ok_or_else(|| CliError::InvalidTraceCommand {
+                        message: "the lifecycle digest is unavailable".to_owned(),
+                    })?;
+            Ok(crate::trace_sign::SignaturePayload::lifecycle(
+                LIFECYCLE_DIGEST_FORMAT,
+                digest,
+                u64::try_from(report.turns.len()).unwrap_or(u64::MAX),
+                u64::try_from(report.pruned.len()).unwrap_or(u64::MAX),
+            ))
+        }
+    }
 }
 
 /// Opens the store read-only and validates every selected chain.

@@ -5,8 +5,6 @@
 //! the trust store. It never writes a private key into a trace, bundle, log,
 //! or error message.
 
-#![allow(dead_code)] // 15.2 lands the core; 15.3 wires sign/verify CLI paths.
-
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -88,19 +86,14 @@ impl KeyPair {
         })
     }
 
-    /// Returns the lowercase hex public key.
-    pub(crate) fn public_key_hex(&self) -> String {
-        hex_encode(&self.signing.verifying_key().to_bytes())
-    }
-
     /// Returns the stable `sha256:…` key id.
     pub(crate) fn key_id(&self) -> &str {
         &self.key_id
     }
 
-    /// Returns the creation timestamp written to the key file.
-    pub(crate) fn created_at(&self) -> &str {
-        &self.created_at
+    /// Returns the lowercase hex public key.
+    pub(crate) fn public_key_hex(&self) -> String {
+        hex_encode(&self.signing.verifying_key().to_bytes())
     }
 
     /// Signs the exact bytes of a canonical message.
@@ -206,11 +199,6 @@ pub(crate) struct PublicKey {
 }
 
 impl PublicKey {
-    /// Returns the stable `sha256:…` key id.
-    pub(crate) fn key_id(&self) -> &str {
-        &self.key_id
-    }
-
     /// Loads one public key file.
     pub(crate) fn load(path: &Path) -> Result<Self, SignatureError> {
         check_not_symlink(path)?;
@@ -361,30 +349,6 @@ impl SignaturePayload {
             aggregate_digest: None,
             turns: None,
             tombstones: None,
-        }
-    }
-
-    /// Builds a bundle aggregate-digest payload.
-    pub(crate) fn bundle(
-        bundle_format: impl Into<String>,
-        bundle_version: u32,
-        aggregate_digest: impl Into<String>,
-        turns: u64,
-        tombstones: u64,
-    ) -> Self {
-        Self {
-            kind: "bundle".to_owned(),
-            turn_id: None,
-            digest_format: None,
-            digest: None,
-            entries: None,
-            live_turns: None,
-            pruned_turns: None,
-            bundle_format: Some(bundle_format.into()),
-            bundle_version: Some(bundle_version),
-            aggregate_digest: Some(aggregate_digest.into()),
-            turns: Some(turns),
-            tombstones: Some(tombstones),
         }
     }
 
@@ -792,6 +756,46 @@ pub(crate) fn now_rfc3339() -> String {
     let millis = u64::try_from(millis).unwrap_or(u64::MAX);
     crate::acp::format_rfc3339_millis(millis)
         .unwrap_or_else(|| "1970-01-01T00:00:00.000Z".to_owned())
+}
+
+/// Signs a payload with a private key and writes a detached signature file.
+pub(crate) fn sign_payload_to_file(
+    payload: &SignaturePayload,
+    key: &Path,
+    out: &Path,
+    force: bool,
+) -> Result<SignatureEnvelope, SignatureError> {
+    let key = KeyPair::load(key)?;
+    let envelope = SignatureEnvelope::sign(payload.clone(), &key, now_rfc3339())?;
+    envelope.save(out, force)?;
+    Ok(envelope)
+}
+
+/// Runs `trace sign` for a turn or the full lifecycle state.
+pub(crate) async fn run_sign(
+    config: &crate::config::HarnessConfig,
+    root: &Path,
+    selection: crate::trace_verify::TraceSelection,
+    include_pruned: bool,
+    key: &Path,
+    out: Option<PathBuf>,
+    force: bool,
+) -> Result<(), crate::app::CliError> {
+    let payload =
+        crate::trace_digest::build_signable(config, root, &selection, include_pruned).await?;
+    let keypair = KeyPair::load(key)?;
+    let out = out.unwrap_or_else(|| match &selection {
+        crate::trace_verify::TraceSelection::Turn(turn_id) => {
+            PathBuf::from(format!("{turn_id}.sig.json"))
+        }
+        crate::trace_verify::TraceSelection::All => PathBuf::from("lifecycle.sig.json"),
+    });
+    let envelope = SignatureEnvelope::sign(payload, &keypair, now_rfc3339())?;
+    envelope.save(&out, force)?;
+    println!("signed {}", envelope.payload().kind());
+    println!("key id:    {}", envelope.key_id());
+    println!("signature: {}", out.display());
+    Ok(())
 }
 
 /// Generates a key pair and writes it to `out` plus `<out>.pub`.
