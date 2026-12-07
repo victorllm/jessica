@@ -3,6 +3,35 @@
 Notable changes to Jessica. Older release notes are published on GitHub
 Releases.
 
+## v0.16.1 — 2026-12-07
+
+Theme: delegation lifecycle hardening.
+
+### Fixed
+
+- `EngineBuilder::build` now rejects a delegation timeout that is greater than
+  or equal to the parent `delegate_task` tool timeout. Embedders can no longer
+  configure the parent to drop an in-flight child before the child can emit its
+  own terminal event. The CLI keeps its startup validation.
+- Journal and verifier child brackets are keyed by
+  `(parent attempt, child session, call id)` instead of only the child session
+  and call id. An acceptance retry may reuse the same `child_session_hash` and
+  parent call id without a false `started twice` error; replay already used the
+  attempt-scoped grouping.
+- A parent that finishes with an open child (including `Completed` and
+  `AcceptanceFailed`, for example after a parent tool timeout) now synthesizes
+  the child's parent-side terminal before the parent session end. The journal
+  uses the child's recorded terminal when present and `Cancelled` otherwise;
+  it never records a dropped child as `Completed`. The `finish_turn`
+  open-child check remains as a last defense.
+
+### Compatibility
+
+- No `jessica-core` or `jessica-engine` public API signature changes. Trace
+  schema 4 and event-store schema 3 are unchanged, and existing traces remain
+  readable. Replay of a cancelled or otherwise unsupported child lane remains
+  `unsupported`, so an affected parent turn may report `partial`.
+
 ## v0.16.0 — 2026-12-07
 
 Theme: auditable trace lifecycle and reliable audit access.

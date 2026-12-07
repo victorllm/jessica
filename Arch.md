@@ -1,6 +1,6 @@
 # Jessica 架构（当前实现）
 
-> 状态快照：2026-12-07，对应 workspace 版本 `0.16.0`。
+> 状态快照：2026-12-07，对应 workspace 版本 `0.16.1`。
 >
 > 除第 13 节末尾明确标注为“设计（尚未实现）”的子节外，本文只描述**已经落地并可验收**的架构，不描述未来计划。`README.md` 面向使用与行为说明，`PLAN.md` 面向任务与进度，本文面向代码结构与运行时数据流。若三者冲突，以代码与验收测试为准。
 
@@ -76,7 +76,7 @@ Jessica 是一个确定性 Rust Agent 运行时，核心目标不是让模型“
 
 ## 3. Workspace 与依赖方向
 
-Workspace 使用 `resolver = "2"`，版本单一来源为根 `Cargo.toml` 的 `[workspace.package] version = "0.16.0"`。
+Workspace 使用 `resolver = "2"`，版本单一来源为根 `Cargo.toml` 的 `[workspace.package] version = "0.16.1"`。
 
 | Crate | 角色 | 允许的内部依赖 | 关键实现依赖 |
 | --- | --- | --- | --- |
@@ -1184,7 +1184,7 @@ Workspace scope 是 canonical workspace path 的 SHA-256 前 16 位十六进制�
 
 事件顺序：批内先按 assistant 消息中的调用顺序记录全部 parent `ToolCallStarted`，再按调用顺序 FIFO 派发 child（`ChildSessionStarted` 按序）；整批 settle 后按调用顺序记录 parent 侧 `ChildSessionEnded`、`ToolCallFinished` 与 transcript tool result。child 自身只保证车道内发射顺序；跨 child 的 seq 交错与物理完成顺序不是证据，verify/replay 按 `(parent attempt, call_id, child_session_id)` 分组。并发批内权限决策的先后不纳入顺序契约。相同 task/tools 的 sibling 允许相同 `child_session_hash`，以 `(call_id, child_session_id)` 区分。
 
-闭合：parent attempt 以 `Cancelled`/`Error`/`BudgetExceeded` 结束时，journal 在 parent `SessionEnded` 之前按 start 序为每个 open child 合成 parent 侧 `ChildSessionEnded`（已记录 terminal 的真实原因，否则 `Cancelled`；计数取已接受 child 事件并镜像 tool-call-limit 的 +1）。合成事件只写 trace、不广播；其后迟到的同一 bracket 事件被丢弃。`Completed`/`AcceptanceFailed` 下 open child 仍是完整性错误；`finish_turn` 的检查保留为最后防线。
+闭合：parent attempt 以任意原因结束时，journal 在 parent `SessionEnded` 之前按 start 序为每个 open child 合成 parent 侧 `ChildSessionEnded`（已记录 terminal 的真实原因，否则 `Cancelled`；计数取已接受 child 事件并镜像 tool-call-limit 的 +1）。v0.16.1 起 `Completed`/`AcceptanceFailed` 也走同一路径，因为 parent tool timeout 可能在父继续完成后才丢弃 child；绝不伪造 `Completed`。合成事件只写 trace、不广播；其后迟到的同一 bracket 事件被丢弃。child bracket key 含 parent attempt，因此 acceptance 重试可复用相同 child session/call id。engine 在 build 时要求 child delegation timeout 严格小于 parent tool timeout，CLI 同步校验；`finish_turn` 的 open-child 检查保留为最后防线。
 
 并发与预算：`DelegationLimits.max_concurrent_children`（默认 1）经 G1 批准新增，CLI `[delegation].max_concurrent_children` 同步；`validate()` 要求 ≥ 1。父 token 预算仍由共享 `TokenCountingProvider` 原子计费；并发只扩大 trip 时在途轮次的过冲上界，不做硬预扣。单 child 超时/失败不取消 sibling；父取消丢弃整批 future，由上述闭合路径收尾。parent `max_tool_calls` 按每个 `delegate_task` 计 1，整批额度不足时回退顺序路径。
 

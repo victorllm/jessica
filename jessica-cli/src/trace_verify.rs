@@ -1198,8 +1198,13 @@ struct Verifier {
     compressed_calls: BTreeSet<(Attribution, u64)>,
     /// Checkpoint conversation for a resumed turn.
     turn_start: Option<(SessionId, Vec<Message>)>,
-    /// Child-session lifecycle keyed by `(child_session_id, call_id)`.
-    children: BTreeMap<(SessionId, String), ChildRecord>,
+    /// Child-session lifecycle keyed by
+    /// `(parent_attempt, child_session_id, call_id)`.
+    ///
+    /// The attempt is part of the key so an acceptance retry may reuse the
+    /// same child session hash and parent call id without merging the two
+    /// child trajectories.
+    children: BTreeMap<(u32, SessionId, String), ChildRecord>,
     /// Parents whose open children were already checked at session end.
     children_checked_sessions: BTreeSet<Attribution>,
     /// Parent `delegate_task` calls keyed by `((attempt, session), call_id)`.
@@ -1861,16 +1866,31 @@ impl Verifier {
             ));
             return;
         }
-        let pair = (child_session_id.clone(), call_id.to_owned());
+        let pair = (attempt, child_session_id.clone(), call_id.to_owned());
         let Some(record) = self.children.get_mut(&pair) else {
-            self.problems.push(TraceProblem::new(
-                Some(entry.seq),
-                "child_event_without_start",
-                format!(
-                    "child session `{child_session_id}` for call `{call_id}` emitted an event \
-                     without a parent `child_session_started`"
-                ),
-            ));
+            if let Some(((other_attempt, _, _), _)) = self
+                .children
+                .iter()
+                .find(|((_, child, call), _)| child == &child_session_id && call == call_id)
+            {
+                self.problems.push(TraceProblem::new(
+                    Some(entry.seq),
+                    "child_event_attribution",
+                    format!(
+                        "child session `{child_session_id}` emitted an event under attempt \
+                         {attempt} instead of its parent attempt {other_attempt}"
+                    ),
+                ));
+            } else {
+                self.problems.push(TraceProblem::new(
+                    Some(entry.seq),
+                    "child_event_without_start",
+                    format!(
+                        "child session `{child_session_id}` for call `{call_id}` emitted an event \
+                         without a parent `child_session_started`"
+                    ),
+                ));
+            }
             return;
         };
         if !record.open {
@@ -2234,13 +2254,14 @@ impl Verifier {
         let Some(parent) = self.require_attribution(seq, entry, "child_session_started") else {
             return;
         };
-        let pair = (child_session_id.clone(), call_id.to_owned());
+        let pair = (parent.0, child_session_id.clone(), call_id.to_owned());
         if self.children.contains_key(&pair) {
             self.problems.push(TraceProblem::new(
                 Some(seq),
                 "child_duplicate_start",
                 format!(
-                    "child session `{child_session_id}` for call `{call_id}` started more than once"
+                    "child session `{child_session_id}` for call `{call_id}` started more than once in attempt {}",
+                    parent.0
                 ),
             ));
             return;
@@ -2275,21 +2296,34 @@ impl Verifier {
         reason: SessionEndReason,
         counts: ChildEndCounts,
     ) {
-        if self
-            .require_attribution(seq, entry, "child_session_ended")
-            .is_none()
-        {
+        let Some(parent) = self.require_attribution(seq, entry, "child_session_ended") else {
             return;
-        }
-        let pair = (child_session_id.clone(), call_id.to_owned());
+        };
+        let pair = (parent.0, child_session_id.clone(), call_id.to_owned());
+        let other_attempt = self
+            .children
+            .iter()
+            .find(|((_, child, call), _)| child == child_session_id && call == call_id)
+            .map(|((attempt, _, _), _)| *attempt);
         let findings = match self.children.get_mut(&pair) {
-            None => vec![TraceProblem::new(
-                Some(seq),
-                "child_end_without_start",
-                format!(
-                    "child session `{child_session_id}` for call `{call_id}` ended without a start"
-                ),
-            )],
+            None => match other_attempt {
+                Some(other) => vec![TraceProblem::new(
+                    Some(seq),
+                    "child_event_attribution",
+                    format!(
+                        "child session `{child_session_id}` for call `{call_id}` ended under \
+                         attempt {} instead of its parent attempt {other}",
+                        parent.0
+                    ),
+                )],
+                None => vec![TraceProblem::new(
+                    Some(seq),
+                    "child_end_without_start",
+                    format!(
+                        "child session `{child_session_id}` for call `{call_id}` ended without a start"
+                    ),
+                )],
+            },
             Some(record) if !record.open => vec![TraceProblem::new(
                 Some(seq),
                 "child_end_without_start",
@@ -2330,7 +2364,7 @@ impl Verifier {
     fn check_child_linkage(&mut self) {
         let mut findings = Vec::new();
         let mut linked_calls: BTreeSet<(Attribution, String)> = BTreeSet::new();
-        for ((child_session_id, call_id), record) in &self.children {
+        for ((_attempt, child_session_id, call_id), record) in &self.children {
             if !record.trajectory.has_entries {
                 continue;
             }
@@ -2390,7 +2424,7 @@ impl Verifier {
             .children
             .iter()
             .filter(|(_, record)| record.open && &record.parent == key)
-            .map(|((child_session_id, call_id), _)| {
+            .map(|((_attempt, child_session_id, call_id), _)| {
                 format!(
                     "child session `{child_session_id}` for call `{call_id}` is still open when its parent session ended with `{reason:?}`"
                 )
@@ -2419,7 +2453,7 @@ impl Verifier {
             .filter(|(_, record)| {
                 record.open && !self.children_checked_sessions.contains(&record.parent)
             })
-            .map(|((child_session_id, call_id), _)| {
+            .map(|((_attempt, child_session_id, call_id), _)| {
                 format!(
                     "child session `{child_session_id}` for call `{call_id}` is still open after a `{reason:?}` turn"
                 )
@@ -3668,6 +3702,63 @@ mod tests {
             true,
         );
         assert_eq!(abnormal.status, TraceStatus::Ok, "{:?}", abnormal.problems);
+    }
+
+    #[test]
+    fn child_brackets_are_scoped_to_the_parent_attempt() {
+        let verified = verify(
+            vec![
+                started(1, TraceTurnMode::Fresh),
+                session_started(2),
+                child_started(3, "child", "call-1"),
+                child_ended(4, "child", "call-1", SessionEndReason::Completed, 0, 0),
+                session_ended(5, SessionEndReason::Completed),
+                agent(
+                    6,
+                    Some(2),
+                    Some("outer-2"),
+                    AgentEvent::SessionStarted {
+                        session_id: SessionId::new("outer-2"),
+                        messages: Vec::new(),
+                    },
+                ),
+                agent(
+                    7,
+                    Some(2),
+                    Some("outer-2"),
+                    AgentEvent::ChildSessionStarted {
+                        child_session_id: SessionId::new("child"),
+                        call_id: "call-1".to_owned(),
+                    },
+                ),
+                agent(
+                    8,
+                    Some(2),
+                    Some("outer-2"),
+                    AgentEvent::ChildSessionEnded {
+                        child_session_id: SessionId::new("child"),
+                        call_id: "call-1".to_owned(),
+                        reason: SessionEndReason::Completed,
+                        rounds: 0,
+                        tool_calls: 0,
+                        tool_errors: 0,
+                    },
+                ),
+                agent(
+                    9,
+                    Some(2),
+                    Some("outer-2"),
+                    AgentEvent::SessionEnded {
+                        session_id: SessionId::new("outer-2"),
+                        reason: SessionEndReason::Completed,
+                    },
+                ),
+                ended(10, SessionEndReason::Completed),
+            ],
+            true,
+        );
+
+        assert_eq!(verified.status, TraceStatus::Ok, "{:?}", verified.problems);
     }
 
     #[test]

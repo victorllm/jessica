@@ -3599,6 +3599,49 @@ Phase 14 优先级与拆分说明：
 
 ---
 
+## v0.16.1：Delegation 生命周期硬化（2026-12-07 规划）
+
+主题：修复 v0.15/v0.16 遗留的三个 delegation 生命周期缺口，使子 Agent 在异常父路径和 acceptance 重试下仍能恰好闭合，且不改变 trace schema 或冻结 API 签名。
+
+| Task | 内容 | 状态 |
+| --- | --- | --- |
+| 16.1.1 | engine 校验 child `delegation.timeout` 严格小于 parent tool timeout；embedder 配置不满足时在 build 阶段 fail-closed | ☑（2026-12-07） |
+| 16.1.2 | journal child bracket key 加入 attempt，修复跨 attempt 复用相同 child session/call id 的 false `started twice`；保持旧 trace 可读 | ☑（2026-12-07） |
+| 16.1.3 | parent tool timeout 丢弃 child future 时定义唯一闭合路径：合成 `Cancelled` 或真实终止，绝不伪造 `Completed`；`Completed` 父收尾也按同一路径闭合 | ☑（2026-12-07） |
+| 16.1.4 | 全量验收并发布 v0.16.1 | ☑（2026-12-07，发布准备完成；远端发布待授权） |
+
+16.1.1 完成记录：`jessica-runtime` 新增 `DelegationLimits::validate_for_parent_tool_timeout` 与 `DelegationError::TimeoutNotBelowParent`；`EngineBuilder::build` 在 delegation 配置存在时调用该校验，提前拒绝 child timeout ≥ parent `ToolExecutionConfig::timeout`。新增 runtime/engine 行为测试。未改 `jessica-core`、engine 公共 API 签名、trace schema 或事件库 schema。
+
+16.1.2 完成记录：`jessica-engine` 的 `JournalState.children` key 从 `(child_session, call_id)` 改为 `(parent_attempt, child_session, call_id)`；`ChildSessionStarted`/`ChildSessionEnded`/`prepare_child_event`/`SessionEnded` 共用该 key。`jessica-cli` 的 trace verifier `children` map 同步加入 attempt，`on_child_started`/`on_child_ended`/linkage/session-end/turn-end 检查均按 attempt 分组；`trace_replay` 原本已按 `(attempt, call_id, child session)` 分组，无需改动。新增 engine journal 测试（同一 child session/call 在两个 attempt 中各自 start/end 并关闭 turn）与 verifier 测试（两个 attempt 的同名 child bracket 均判为 ok）。当 child event/end 指向已知 session/call 但 attempt 不匹配时，verifier 仍报告 `child_event_attribution`，不降级为 `without_start`。旧 trace 的读取语义不变，trace schema 保持 v4。
+
+16.1.3 完成记录：journal 的 parent `SessionEnded` 处理不再对 `Completed`/`AcceptanceFailed` 下的 open child 直接报错，而是对所有父终止原因按 start 序合成唯一 child terminal：优先使用 child 已记录的 `session_ended` reason，否则 `Cancelled`；绝不把未终止 child 写成 `Completed`。`finish_turn` 的 open-child 检查保留为最后防线。更新 journal 测试为「Completed 父收尾必须合成 Cancelled child，且 child end 先于 parent session end」；原 cancelled/failed 父路径与 `finish_turn` 拒绝测试保持通过。
+
+16.1.4 完成记录（2026-12-07，发布准备完成；远端 tag/Release 待用户明确授权）：版本升至 `0.16.1`（根 `Cargo.toml` 与 `Cargo.lock` 的 9 个成员）；`CHANGELOG.md` 新增 v0.16.1；`README.md` 补充 delegation timeout 嵌套与 dropped child 闭合语义；`Arch.md` 状态快照升至 0.16.1，并更新 13.1 的闭合/attempt key/timeout 描述。验收：`cargo fmt --check` 通过；`cargo clippy --workspace --all-targets -- -D warnings` 通过；`cargo test --workspace --locked` 通过（1313 passed, 0 failed, 2 ignored）；`cargo tree -p jessica-engine --edges normal` 仅 core/harness/memory/runtime；`cargo run -p jessica-engine --example governed_turn` 通过（12 durable events）；`RUSTDOCFLAGS="-D warnings" cargo doc -p jessica-engine --no-deps` 通过。全量测试首次暴露 verifier attempt-scoped 诊断回归与一个使用非法 delegation nesting 的既有测试，已分别修复；最终 1313 passed。Release 构建：`cargo build --release --locked -p jessica-cli` 成功（1m05s），`target/release/jessica --version` 输出 `jessica 0.16.1`，本地二进制 sha256 `ad0bdbbb4960aa18a69d52e12f97bc1dad04252c2d0af0dbc72a406079a1be44`。远端 tag/Release 尚未创建，等待用户明确授权。
+
+## Phase 15（v0.17.0）：证据外部锚定与签名（2026-12-07 规划，G3 待批准）
+
+主题：让轨迹证据具备外部可验证的非抵赖性。v0.16.0 已交付保留期、隐私删除、tombstone 与 bundle v2；本版本为 turn digest 与 bundle 聚合 digest 增加 detached signature、密钥生命周期、trust store 与 bundle v3。签名只覆盖 digest 与上下文，不覆盖 prompt、工具参数、子轨迹或摘要正文。
+
+| Task | 内容 | 状态 |
+| --- | --- | --- |
+| 15.1 | 设计 + G3：签名 canonical payload、算法、key id、密钥轮换、公钥发现、bundle v3、CLI 语义与 TSA 边界；仅文档 | ☐ |
+| 15.2 | 密钥管理与签名核心：keygen、私钥 0600、公钥/key id、Ed25519 sign/verify、私钥不进入 trace/bundle/日志 | ☐ |
+| 15.3 | turn/digest CLI：`trace sign`、`trace verify --signature`、`trace digest --sign`、`--require-signature`、`--public-key`/`--trust-dir` | ☐ |
+| 15.4 | bundle v3：嵌入签名、`trace export --sign`、`verify-bundle --require-signature`；v1/v2 仍可读，未签名证据标记 `unsigned` | ☐ |
+| 15.5 | TSA 设计记录：RFC 3161、ASN.1、信任锚与网络失败语义；G4 未批准前不实现 | ☐ |
+| 15.6 | 全量验收并发布 v0.17.0 | ☐ |
+
+审批门：
+
+- **G3（阻塞 15.2 起）**：新增 crypto 依赖。候选为 `ed25519-dalek` + RNG（推荐，API 清晰、纯 Rust）或 `ring`（已在 rustls 传递依赖树中，但需新增直接依赖与 PKCS#8 适配）。未批准前只能完成 15.1 设计。
+- **G4（不在默认范围）**：RFC 3161 TSA 需要 ASN.1/DER、TSA URL 与信任锚；本版本只做设计记录，实现顺延到 v0.18.0。
+
+非目标：完整 PKI/HSM/密钥托管/在线吊销、内容加密、字段级脱敏、自动 GC、全存储隐私删除、多 Agent depth > 1、单 Agent 并行工具、MCP HTTP/SSE、WASM 插件签名。
+
+备选：若 G3 不批准，v0.17.0 改为「全存储数据生命周期」——memory/skills/artifacts/ACP 的 forget 与硬删除收据、跨存储 `data forget` 编排、opt-in 自动 retention/GC；签名/TSA 顺延到 v0.18.0。
+
+---
+
 Claude Code 执行纪律（写入 CLAUDE.md 末尾）
 
 1. 一次会话只做一个 Task，完成后主动运行该 Task 的所有验收命令，把结果贴出来。

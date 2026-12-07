@@ -2115,6 +2115,11 @@ impl EngineBuilder {
         let tool_provider = self.tool_provider.ok_or(EngineError::MissingToolProvider)?;
         let config = self.config.ok_or(EngineError::MissingConfig)?;
         config.context().validate()?;
+        if let Some(delegation) = config.delegation() {
+            delegation
+                .validate_for_parent_tool_timeout(config.tools().timeout)
+                .map_err(EngineError::Delegation)?;
+        }
         if config.trace_policy() == TracePolicy::Required
             && self.trace_store.is_none()
             && self.event_journal.is_none()
@@ -2280,6 +2285,38 @@ mod tests {
             missing_child_factory,
             EngineError::MissingChildToolFactory
         ));
+    }
+
+    #[test]
+    fn delegation_timeout_must_be_strictly_below_the_parent_tool_timeout() {
+        let limits = DelegationLimits {
+            timeout: Duration::from_millis(10_000),
+            ..DelegationLimits::default()
+        };
+        let tools_config = ToolExecutionConfig {
+            timeout: Duration::from_millis(10_000),
+            ..ToolExecutionConfig::default()
+        };
+        let configured = config()
+            .with_delegation(Some(limits))
+            .with_tools(tools_config);
+
+        let error = EngineBuilder::new()
+            .provider(provider())
+            .tool_provider(tools())
+            .config(configured)
+            .build()
+            .expect_err("a child timeout equal to the parent tool timeout must be rejected");
+
+        assert!(
+            matches!(
+                error,
+                EngineError::Delegation(
+                    jessica_runtime::DelegationError::TimeoutNotBelowParent { .. }
+                )
+            ),
+            "unexpected error: {error:?}"
+        );
     }
 
     #[test]
@@ -4750,6 +4787,11 @@ mod tests {
 
     fn delegation_config(allowed: &[&str], profile: CatalogProfile) -> EngineConfig {
         run_config(allowed, Vec::new(), 1_000_000)
+            .with_tools(ToolExecutionConfig {
+                timeout: Duration::from_secs(10),
+                max_args_bytes: None,
+                max_result_bytes: 1024,
+            })
             .with_catalog_profile(profile)
             .with_delegation(Some(DelegationLimits::default()))
     }
