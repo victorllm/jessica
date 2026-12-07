@@ -85,8 +85,13 @@ struct JournalState {
     writes_stopped: bool,
     /// Whether `turn_ended` has been committed.
     closed: bool,
-    /// Child lifecycle and trajectory state keyed by `(child_session, call_id)`.
-    children: BTreeMap<(SessionId, String), ChildBracket>,
+    /// Child lifecycle and trajectory state keyed by
+    /// `(parent_attempt, child_session, call_id)`.
+    ///
+    /// The attempt is part of the key so an acceptance retry may reuse the
+    /// same `child_session_hash` and parent call id without colliding with the
+    /// previous attempt's bracket.
+    children: BTreeMap<(u32, SessionId, String), ChildBracket>,
     /// Monotonic start order for child brackets.
     next_child_ordinal: u64,
 }
@@ -481,13 +486,13 @@ impl TurnJournal {
             .ok_or_else(|| integrity("the turn trace was never started"))?;
         {
             let state = self.lock_state();
-            if let Some(((child, call), _)) = state
+            if let Some(((attempt, child, call), _)) = state
                 .children
                 .iter()
                 .find(|(_, bracket)| !bracket.parent_ended)
             {
                 return Err(integrity(format!(
-                    "child session `{child}` for call `{call}` was never ended"
+                    "child session `{child}` for call `{call}` in attempt {attempt} was never ended"
                 )));
             }
         }
@@ -671,10 +676,9 @@ impl TurnJournal {
         event: &AgentEvent,
     ) -> Result<Option<TraceEvent>, String> {
         let mut state = self.lock_state();
-        let key = (child_session_id.clone(), call_id.to_owned());
-        if let Some(bracket) = state.children.get(&key)
-            && bracket.synthesized
-        {
+        if state.children.iter().any(|((_, child, call), bracket)| {
+            child == child_session_id && call == call_id && bracket.synthesized
+        }) {
             return Ok(None);
         }
         if state.closed {
@@ -696,6 +700,11 @@ impl TurnJournal {
                 "child session `{child_session_id}` emitted an event with no active parent session"
             )
         })?;
+        let key = (
+            active_parent.attempt,
+            child_session_id.clone(),
+            call_id.to_owned(),
+        );
         let bracket = state.children.get_mut(&key).ok_or_else(|| {
             format!(
                 "child session `{child_session_id}` for call `{call_id}` emitted an event \
@@ -816,10 +825,9 @@ impl TurnJournal {
             call_id,
             ..
         } = event
-            && let Some(bracket) = state
-                .children
-                .get(&(child_session_id.clone(), call_id.clone()))
-            && bracket.synthesized
+            && state.children.iter().any(|((_, child, call), bracket)| {
+                child == child_session_id && call == call_id && bracket.synthesized
+            })
         {
             return Ok(None);
         }
@@ -906,7 +914,7 @@ impl TurnJournal {
                         current.session_id
                     ));
                 }
-                let mut open: Vec<(u64, (SessionId, String))> = state
+                let mut open: Vec<(u64, (u32, SessionId, String))> = state
                     .children
                     .iter()
                     .filter(|(_, bracket)| {
@@ -924,7 +932,7 @@ impl TurnJournal {
                 if normal && let Some((_, key)) = open.first() {
                     return Err(format!(
                         "session `{session_id}` ended while child `{}` from call `{}` was still open",
-                        key.0, key.1
+                        key.1, key.2
                     ));
                 }
                 let mut before = Vec::new();
@@ -936,7 +944,7 @@ impl TurnJournal {
                     // cancellation. Never invent normal completion.
                     for (_, key) in open {
                         if let Some(bracket) = state.children.get_mut(&key) {
-                            let synthesized = bracket.synthesized_end(&key.0, &key.1);
+                            let synthesized = bracket.synthesized_end(&key.1, &key.2);
                             bracket.parent_ended = true;
                             bracket.synthesized = true;
                             before.push(TraceEvent::new(
@@ -1025,7 +1033,7 @@ impl TurnJournal {
                     .current
                     .clone()
                     .ok_or_else(|| "an event arrived with no active session".to_owned())?;
-                let key = (child_session_id.clone(), call_id.clone());
+                let key = (current.attempt, child_session_id.clone(), call_id.clone());
                 if state.children.contains_key(&key) {
                     return Err(format!(
                         "child session `{child_session_id}` for call `{call_id}` started twice"
@@ -1068,11 +1076,11 @@ impl TurnJournal {
                 reason,
                 ..
             } => {
-                let key = (child_session_id.clone(), call_id.clone());
                 let current = state
                     .current
                     .clone()
                     .ok_or_else(|| "an event arrived with no active session".to_owned())?;
+                let key = (current.attempt, child_session_id.clone(), call_id.clone());
                 let bracket = state.children.get_mut(&key).ok_or_else(|| {
                     format!(
                         "child session `{child_session_id}` for call `{call_id}` ended \
@@ -2807,6 +2815,144 @@ mod tests {
             2,
             "only the observed child prefix is evidence"
         );
+    }
+
+    #[tokio::test]
+    async fn acceptance_retries_may_reuse_the_same_child_session_and_call_id() {
+        let (recorder, journal, parent, child) = journal_with_parent_session().await;
+        let sink = journal.sink().expect("sink");
+        let child_sink = journal.child_sink().expect("child sink");
+
+        open_child_bracket(&sink, &child).await;
+        child_sink
+            .emit(
+                child.clone(),
+                "parent-call".to_owned(),
+                AgentEvent::SessionStarted {
+                    session_id: child.clone(),
+                    messages: Vec::new(),
+                },
+            )
+            .await
+            .expect("first child start");
+        child_sink
+            .emit(
+                child.clone(),
+                "parent-call".to_owned(),
+                AgentEvent::SessionEnded {
+                    session_id: child.clone(),
+                    reason: SessionEndReason::Completed,
+                },
+            )
+            .await
+            .expect("first child terminal");
+        sink.emit(AgentEvent::ChildSessionEnded {
+            child_session_id: child.clone(),
+            call_id: "parent-call".to_owned(),
+            reason: SessionEndReason::Completed,
+            rounds: 0,
+            tool_calls: 0,
+            tool_errors: 0,
+        })
+        .await
+        .expect("first child end");
+        sink.emit(AgentEvent::SessionEnded {
+            session_id: parent,
+            reason: SessionEndReason::Completed,
+        })
+        .await
+        .expect("first parent end");
+
+        let retry_parent = SessionId::new("parent-retry");
+        journal
+            .begin_attempt(2, &retry_parent)
+            .expect("second attempt");
+        journal
+            .record_session_start(&retry_parent, &[Message::user("retry")])
+            .await
+            .expect("retry metadata");
+        sink.emit(AgentEvent::SessionStarted {
+            session_id: retry_parent.clone(),
+            messages: Vec::new(),
+        })
+        .await
+        .expect("retry parent start");
+
+        // The retry reuses the same child_session_hash and parent call id.
+        open_child_bracket(&sink, &child).await;
+        child_sink
+            .emit(
+                child.clone(),
+                "parent-call".to_owned(),
+                AgentEvent::SessionStarted {
+                    session_id: child.clone(),
+                    messages: Vec::new(),
+                },
+            )
+            .await
+            .expect("retry child start");
+        child_sink
+            .emit(
+                child.clone(),
+                "parent-call".to_owned(),
+                AgentEvent::SessionEnded {
+                    session_id: child.clone(),
+                    reason: SessionEndReason::Completed,
+                },
+            )
+            .await
+            .expect("retry child terminal");
+        sink.emit(AgentEvent::ChildSessionEnded {
+            child_session_id: child,
+            call_id: "parent-call".to_owned(),
+            reason: SessionEndReason::Completed,
+            rounds: 0,
+            tool_calls: 0,
+            tool_errors: 0,
+        })
+        .await
+        .expect("retry child end");
+        sink.emit(AgentEvent::SessionEnded {
+            session_id: retry_parent,
+            reason: SessionEndReason::Completed,
+        })
+        .await
+        .expect("retry parent end");
+
+        journal
+            .finish_turn(SessionEndReason::Completed)
+            .await
+            .expect("the retry must close the same turn");
+        journal.shutdown();
+
+        let records = recorder.records();
+        let child_starts = records
+            .iter()
+            .filter(|(trace, _)| {
+                matches!(
+                    trace.payload,
+                    TracePayload::Agent {
+                        event: AgentEvent::ChildSessionStarted { .. }
+                    }
+                )
+            })
+            .count();
+        let child_ends = records
+            .iter()
+            .filter(|(trace, _)| {
+                matches!(
+                    trace.payload,
+                    TracePayload::Agent {
+                        event: AgentEvent::ChildSessionEnded { .. }
+                    }
+                )
+            })
+            .count();
+        assert_eq!(
+            child_starts, 2,
+            "each attempt must record its own child start"
+        );
+        assert_eq!(child_ends, 2, "each attempt must record its own child end");
     }
 
     #[tokio::test]
