@@ -3,6 +3,67 @@
 Notable changes to Jessica. Older release notes are published on GitHub
 Releases.
 
+## v0.16.0 — 2026-12-07
+
+Theme: auditable trace lifecycle and reliable audit access.
+
+### Added
+
+- `jessica trace prune` selects closed turns by end time (`--older-than`),
+  count (`--keep`), or live trace payload budget (`--max-bytes`), supports
+  `--dry-run`, `--yes`, `--json`, and an optional `--reason`, and deletes only
+  turns that still match the digest verified during planning. Open, corrupt,
+  or digest-changed turns are never deleted; turns whose sessions are still
+  referenced by a survivor are skipped and reported.
+- `jessica trace forget --turn <id> | --session <id> --reason <text>` removes
+  trace and legacy event evidence for the selected turn or session with
+  `--dry-run`, `--yes`, and `--json`. A shared session, an open/invalid turn,
+  or a missing reason refuses the whole request; already-forgotten turns are
+  idempotent.
+- Event-store schema 3 adds immutable `trace_tombstones` and
+  `forgotten_sessions` receipts. Trace/legacy delete triggers now only allow a
+  delete when the matching receipt was written in the same transaction;
+  ordinary deletes and every update remain rejected.
+- `trace verify` reports tombstoned turns as `status: "pruned"` with the
+  original digest, kind, timestamps, reason, and released bytes.
+  `--allow-pruned` accepts them; report version 4 is used only when tombstones
+  are present. Replay reports a pruned turn as `unsupported` and skips it only
+  with `--allow-pruned`.
+- `trace digest --all --include-pruned` emits tombstones and a
+  `jessica.trace.lifecycle.v1` full-state digest over live turn digests and
+  tombstone metadata. The default live-only digest keeps its v1 contract and
+  warns on stderr when tombstones are excluded.
+- Portable evidence bundles gain v2 (`jessica.trace.bundle.v2`): live turns
+  plus tombstones and a lifecycle aggregate digest. Bundles are v2 only when
+  tombstones exist; v1 bundles remain readable and `verify-bundle` accepts
+  both. `trace export --turn` on a pruned turn is refused with a pointer to
+  `--all`.
+- `EventStore::open_audit` audits a store with pending WAL frames by copying a
+  consistent committed snapshot into a private in-memory database with
+  SQLite's online backup API. A clean store keeps using the immutable,
+  sidecar-free audit path.
+
+### Changed
+
+- One-shot CLI shutdown now waits for the journal writer task to release its
+  recorder handle before `std::process::exit`, so a clean turn checkpoints its
+  WAL and can be audited immediately. The writer is aborted only after a
+  bounded wait.
+- New evidence directories and event-store files are owner-only on Unix
+  (0700/0600), and exported bundles are written with mode 0600.
+
+### Compatibility
+
+- Trace schema 4 is unchanged and versions 1–4 remain readable. Event-store
+  schema 2 upgrades to 3 on the next read-write open; a read-only audit still
+  requires a current schema.
+- `jessica-core` and the `jessica-engine` public API are unchanged. The only
+  dependency change is enabling the existing `rusqlite` `backup` feature; no
+  new third-party crate was added.
+- `trace forget` covers trace and legacy event evidence only. Memory, skills,
+  artifacts, and ACP indexes keep their own lifecycle and are not deleted by
+  this command.
+
 ## v0.15.0 — 2026-12-06
 
 Theme: sibling child agents and replayable child traces.
