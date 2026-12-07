@@ -50,6 +50,11 @@ rusqlite = { version = "0.41", features = ["bundled", "backup"] }
 # of sha256(canonical workspace path). This is the only new third-party crate
 # approved for the layered-memory work.
 sha2 = "0.10"
+# Task 15.2 (G3 approved 2026-12-07): detached Ed25519 signatures over trace
+# digests. Only jessica-cli depends on these; jessica-core/engine stay free of
+# crypto. `getrandom` supplies the 32-byte signing seed.
+ed25519-dalek = { version = "2", default-features = false, features = ["std", "zeroize"] }
+getrandom = "0.4"
 # Task ACP-0 (user-approved by the instruction to execute the task): the
 # official ACP v1 SDK provides the stdio JSON-RPC transport and the stable v1
 # schema types. Only `stdio` is enabled; default features, `process`, and

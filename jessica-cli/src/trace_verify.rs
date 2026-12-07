@@ -91,6 +91,22 @@ pub(crate) enum TraceCommand {
         /// Optional externally recorded aggregate digest to require.
         expect: Option<String>,
     },
+    /// Generates an Ed25519 key pair for evidence signatures.
+    Keygen {
+        /// Private key output path; the public key is written to `<out>.pub`.
+        out: PathBuf,
+        /// Whether existing key files may be overwritten.
+        force: bool,
+    },
+    /// Writes or prints a public key derived from a private key file.
+    ExportPublic {
+        /// Private key file to load.
+        key: PathBuf,
+        /// Optional public key output path; stdout when omitted.
+        out: Option<PathBuf>,
+        /// Whether an existing public key file may be overwritten.
+        force: bool,
+    },
     /// Deletes closed turns according to a retention policy.
     Prune {
         /// Selection rule.
@@ -188,6 +204,13 @@ pub(crate) async fn run_command(
             allow_open,
             expect,
         } => crate::trace_bundle::run_verify_bundle(bundle, json, allow_open, expect).await,
+        TraceCommand::Keygen { out, force } => {
+            crate::trace_sign::run_keygen(&out, force).map_err(CliError::from)
+        }
+        TraceCommand::ExportPublic { key, out, force } => {
+            crate::trace_sign::run_export_public(&key, out.as_deref(), force)
+                .map_err(CliError::from)
+        }
         TraceCommand::Prune {
             selection,
             dry_run,

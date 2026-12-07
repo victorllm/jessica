@@ -507,6 +507,9 @@ pub(crate) enum CliError {
     /// Offline replay failed.
     #[error("replay failed: {0}")]
     Replay(#[from] ReplayError),
+    /// An evidence signing, key, or trust-store operation failed.
+    #[error("signature error: {0}")]
+    Signature(#[from] crate::trace_sign::SignatureError),
     /// `trace` was requested while trace persistence was disabled.
     #[error("`trace` requires trace persistence (`profile.trace = \"strict\"`)")]
     TraceRequiresEventStore,

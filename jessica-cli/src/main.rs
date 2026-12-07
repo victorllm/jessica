@@ -22,6 +22,7 @@ mod trace_bundle;
 mod trace_digest;
 mod trace_lifecycle;
 mod trace_replay;
+mod trace_sign;
 mod trace_verify;
 
 use std::io::{self, IsTerminal, Write};
@@ -956,9 +957,11 @@ fn parse_trace_args(
         "verify-bundle" => parse_trace_verify_bundle_args(args),
         "prune" => parse_trace_prune_args(args),
         "forget" => parse_trace_forget_args(args),
+        "keygen" => parse_trace_keygen_args(args),
+        "key" => parse_trace_key_args(args),
         other => Err(CliError::InvalidTraceCommand {
             message: format!(
-                "unknown subcommand `{other}`; expected verify, digest, export, verify-bundle, prune, or forget"
+                "unknown subcommand `{other}`; expected verify, digest, export, verify-bundle, prune, forget, keygen, or key"
             ),
         }),
     }
@@ -1487,6 +1490,126 @@ fn parse_trace_forget_args(
     }))
 }
 
+/// Parses the arguments following `trace keygen`.
+fn parse_trace_keygen_args(
+    mut args: impl Iterator<Item = String>,
+) -> Result<Option<TraceCommand>, CliError> {
+    let mut out = None;
+    let mut force = false;
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--help" | "-h" => {
+                print_trace_usage();
+                return Ok(None);
+            }
+            "--out" => {
+                let path = args.next().ok_or_else(|| CliError::InvalidTraceCommand {
+                    message: "`trace keygen --out` requires a path".to_owned(),
+                })?;
+                set_once(&mut out, PathBuf::from(path), "--out")?;
+            }
+            _ if arg.starts_with("--out=") => {
+                let path = arg
+                    .strip_prefix("--out=")
+                    .filter(|path| !path.is_empty())
+                    .ok_or_else(|| CliError::InvalidTraceCommand {
+                        message: "`trace keygen --out` requires a path".to_owned(),
+                    })?;
+                set_once(&mut out, PathBuf::from(path), "--out")?;
+            }
+            "--force" => force = true,
+            _ => {
+                return Err(CliError::InvalidTraceCommand {
+                    message: format!("unexpected `trace keygen` argument `{arg}`"),
+                });
+            }
+        }
+    }
+    let out = out.ok_or_else(|| CliError::InvalidTraceCommand {
+        message: "`trace keygen` requires --out <path>".to_owned(),
+    })?;
+    Ok(Some(TraceCommand::Keygen { out, force }))
+}
+
+/// Parses the arguments following `trace key`.
+fn parse_trace_key_args(
+    mut args: impl Iterator<Item = String>,
+) -> Result<Option<TraceCommand>, CliError> {
+    let Some(subcommand) = args.next() else {
+        print_trace_usage();
+        return Err(CliError::InvalidTraceCommand {
+            message: "`trace key` requires a subcommand; expected `export-public`".to_owned(),
+        });
+    };
+    if subcommand == "--help" || subcommand == "-h" {
+        print_trace_usage();
+        return Ok(None);
+    }
+    match subcommand.as_str() {
+        "export-public" => parse_trace_key_export_args(args),
+        other => Err(CliError::InvalidTraceCommand {
+            message: format!("unknown `trace key` subcommand `{other}`; expected `export-public`"),
+        }),
+    }
+}
+
+/// Parses the arguments following `trace key export-public`.
+fn parse_trace_key_export_args(
+    mut args: impl Iterator<Item = String>,
+) -> Result<Option<TraceCommand>, CliError> {
+    let mut key = None;
+    let mut out = None;
+    let mut force = false;
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--help" | "-h" => {
+                print_trace_usage();
+                return Ok(None);
+            }
+            "--key" => {
+                let path = args.next().ok_or_else(|| CliError::InvalidTraceCommand {
+                    message: "`trace key export-public --key` requires a path".to_owned(),
+                })?;
+                set_once(&mut key, PathBuf::from(path), "--key")?;
+            }
+            _ if arg.starts_with("--key=") => {
+                let path = arg
+                    .strip_prefix("--key=")
+                    .filter(|path| !path.is_empty())
+                    .ok_or_else(|| CliError::InvalidTraceCommand {
+                        message: "`trace key export-public --key` requires a path".to_owned(),
+                    })?;
+                set_once(&mut key, PathBuf::from(path), "--key")?;
+            }
+            "--out" => {
+                let path = args.next().ok_or_else(|| CliError::InvalidTraceCommand {
+                    message: "`trace key export-public --out` requires a path".to_owned(),
+                })?;
+                set_once(&mut out, PathBuf::from(path), "--out")?;
+            }
+            _ if arg.starts_with("--out=") => {
+                let path = arg
+                    .strip_prefix("--out=")
+                    .filter(|path| !path.is_empty())
+                    .ok_or_else(|| CliError::InvalidTraceCommand {
+                        message: "`trace key export-public --out` requires a path".to_owned(),
+                    })?;
+                set_once(&mut out, PathBuf::from(path), "--out")?;
+            }
+            "--force" => force = true,
+            _ => {
+                return Err(CliError::InvalidTraceCommand {
+                    message: format!("unexpected `trace key export-public` argument `{arg}`"),
+                });
+            }
+        }
+    }
+    let key = key.ok_or_else(|| CliError::InvalidTraceCommand {
+        message: "`trace key export-public` requires --key <path>".to_owned(),
+    })?;
+    Ok(Some(TraceCommand::ExportPublic { key, out, force }))
+}
+
 fn set_once<T>(slot: &mut Option<T>, value: T, name: &str) -> Result<(), CliError> {
     if slot.is_some() {
         return Err(CliError::InvalidTraceCommand {
@@ -1638,6 +1761,8 @@ fn print_trace_usage() {
          \x20      jessica trace verify-bundle --bundle <path> [--json] [--allow-open] [--expect <digest>]\n\
          \x20      jessica [--config <path>] trace prune (--older-than <duration> | --keep <n> | --max-bytes <n>) [--dry-run] [--yes] [--json] [--reason <text>]\n\
          \x20      jessica [--config <path>] trace forget (--turn <turn_id> | --session <session_id>) --reason <text> [--dry-run] [--yes] [--json]\n\
+         \x20      jessica [--config <path>] trace keygen --out <private-key> [--force]\n\
+         \x20      jessica [--config <path>] trace key export-public --key <private-key> [--out <public-key>] [--force]\n\
          \n\
          Verifies, digests, exports, prunes, or forgets recorded turn traces.\n\
          Verification checks structural completeness, version-2 semantics,\n\
@@ -1663,6 +1788,8 @@ fn print_trace_usage() {
          \x20                 aggregate digest (verify-bundle) to match 64 hex chars\n\
          --out <path>      Write the evidence bundle; an existing file is replaced\n\
          --bundle <path>   Read a portable evidence bundle for offline verification\n\
+         --key <path>      Private Ed25519 key for key export-public\n\
+         --force           Overwrite an existing key file (keygen/export-public)\n\
          --older-than <d>  Prune closed turns ending at least <d> ago (30d/24h/15m/10s)\n\
          --keep <n>        Keep the newest N closed turns and prune the rest\n\
          --max-bytes <n>   Prune oldest closed turns until live trace payload fits\n\
