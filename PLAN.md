@@ -3560,13 +3560,18 @@ Task 14.1 设计记录（2026-12-07，仅文档；用户指令“开始 v0.16.0 
 - README/Arch/CHANGELOG：保留期、prune/forget 边界、审计快照、文件权限、pruned 语义、bundle v1/v2。
 - 版本升至 `0.16.0`，用户授权后发布并回读资产；兼容性：trace v1–v4 可读、无 tombstone 的库行为不变、bundle v1 仍可验证。
 
-完成记录（2026-12-07，发布准备完成；远端发布待用户明确授权）：
+完成记录（2026-12-07，已发布）：
 
 - 版本：根 `Cargo.toml` 的 `[workspace.package] version` 与 `Cargo.lock` 的 9 个成员升至 `0.16.0`。
 - 文档：`CHANGELOG.md` 新增 v0.16.0（prune/forget、tombstone schema v3、pruned verify/digest/bundle、审计快照、干净收尾、权限与兼容性）；`README.md` 新增保留期/隐私删除、pruned verify/digest、bundle v2 与 schema v3 说明；`Arch.md` 状态快照升至 `0.16.0`，9.4/9.6/9.7 改为当前行为。
 - 验收：`cargo fmt --check` 通过；`cargo clippy --workspace --all-targets -- -D warnings` 通过；`cargo test --workspace --locked` 通过（1309 passed, 0 failed, 2 ignored）；`cargo tree -p jessica-engine --edges normal` 仅 core/harness/memory/runtime；`cargo run -p jessica-engine --example governed_turn` 通过（12 durable events）；`RUSTDOCFLAGS="-D warnings" cargo doc -p jessica-engine --no-deps` 通过。
 - Release 构建：`cargo build --release --locked -p jessica-cli` 成功（57.47s）；`target/release/jessica --version` 输出 `jessica 0.16.0`；二进制约 38 MiB，sha256 `bac8f32ec2ac002048639d578a74ff6a37a68e18c3df6be7e03aca058951b269`。
-- 发布状态：本轮未 push、未创建 tag、未创建 GitHub Release。发布属于对外操作，等待用户明确授权后执行 push/tag/Release workflow 并回读资产。
+- 发布记录（2026-12-07）：
+  - PR [#62](https://github.com/victorllm/jessica/pull/62) 已合并到 main，merge commit `e1ef4ed`；PR CI run [47812146076](https://github.com/victorllm/jessica/actions/runs/47812146076) 与 main push CI run [47813635088](https://github.com/victorllm/jessica/actions/runs/47813635088) 均 success（PR CI 4m39s）。
+  - annotated tag `v0.16.0` 已推送；Release workflow run [47816589174](https://github.com/victorllm/jessica/actions/runs/47816589174) success（3m38s），构建、tag/version 校验、打包、发布与资产回读全部通过。
+  - GitHub Release：https://github.com/victorllm/jessica/releases/tag/v0.16.0
+  - 资产：`jessica-linux-x86_64.tar.gz`（12,044,857 bytes，sha256 `12e36c52a692e20ce743f6bf92f2c689b94470f8e35f0ebc6c648bf9a6ba9867`）与 `.sha256`（94 bytes）；workflow 下载回读并确认 `jessica 0.16.0`。
+  - 本地 `cargo build --release --locked -p jessica-cli` 的二进制 sha256 为 `bac8f32ec2ac002048639d578a74ff6a37a68e18c3df6be7e03aca058951b269`；发布资产由 CI 构建，二者不要求字节一致。
 
 | Task | 内容 | 状态 |
 | --- | --- | --- |
@@ -3575,7 +3580,7 @@ Task 14.1 设计记录（2026-12-07，仅文档；用户指令“开始 v0.16.0 
 | 14.3 | turn 级 prune 与 tombstone（G2） | ☑（2026-12-07） |
 | 14.4 | turn/session 级 forget（G2） | ☑（2026-12-07） |
 | 14.5 | verify/digest/bundle/replay 的 pruned 语义 | ☑（2026-12-07） |
-| 14.6 | 验收与发布 v0.16.0 | ☑（2026-12-07，发布准备完成；远端发布待授权） |
+| 14.6 | 验收与发布 v0.16.0 | ☑（2026-12-07，已发布） |
 
 Phase 14 优先级与拆分说明：
 
