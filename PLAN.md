@@ -3654,6 +3654,32 @@ Phase 14 优先级与拆分说明：
 
 ---
 
+## Phase 16（v0.18.0）：全存储数据生命周期（2026-12-08 规划）
+
+主题：把 v0.16.0 的 trace/legacy 删除扩展为跨存储、可审计、可重试的 session 级删除，覆盖 memory、skills、skill jobs、ACP 索引与显式 artifact；跨存储不是分布式事务，以不可变 receipt 与幂等重跑收敛。G4 未批准，TSA 继续停留在设计记录；artifact 的 session 级删除与引用索引顺延 v0.19.0。
+
+| Task | 内容 | 状态 |
+| --- | --- | --- |
+| 16.1 | 设计与存储盘点：selector、preflight、删除顺序、receipt schema、部分失败/幂等、ACP 离线约束、artifact 边界；仅文档 | ☑（2026-12-08） |
+| 16.2 | 事件库 schema 4 与存储适配：`data_operations`/`data_receipts`、append-only trigger、迁移；memory/skills/skill_jobs 按 session 批量软删除；ACP 索引删除；行为测试 | ☐ |
+| 16.3 | `jessica data forget --session`/`--artifact`：dry-run/yes/json/operation、preflight、trace 最后、receipt、幂等重跑；拒绝 open turn、shared session、active job、ACP 在线 | ☐ |
+| 16.4 | `jessica data prune`：memory/skills/ACP 按 age/status 清理；artifacts 复用既有 cleanup；显式 per-store 选择；跳过活动 job/open session；不替代 `trace prune` | ☐ |
+| 16.5 | 文档、权限与边界验收：README/Arch/CHANGELOG；部分失败注入、幂等、receipt、artifact digest 校验、ACP 离线约束 | ☐ |
+| 16.6 | 全量验收并发布 v0.18.0 | ☐ |
+
+范围约束：
+
+- 不新增第三方 crate；不修改 `jessica-core`/`jessica-engine` 公共 API；trace schema 4 不变。
+- 事件库 schema 3 → 4 只新增 receipt 表与 trigger；`open_audit` 仍要求当前 schema，旧库需一次 read-write open 迁移。
+- artifacts 的 sidecar 没有 session/turn 归属，v0.18.0 只支持显式 digest 删除与既有 retention；禁止按 session 猜测删除共享 artifact。
+- 跨存储删除不是原子事务；receipt 记录 partial，重跑幂等，不静默成功。
+- `data` 命令要求 ACP 进程停止并使用同一 `state_dir` 的单一写者；无锁检测时必须在文档与 `--yes` 提示中明确。
+- v0.19.0 候选：artifact 引用索引与 session 级删除、receipt retention、ACP live 检测、自动 retention/GC。
+
+16.1 完成记录（2026-12-08）：`Arch.md` 新增第 21 节「全存储数据生命周期（v0.18.0 设计稿）」，覆盖存储归属盘点、事件库 schema 4 的 `data_operations`/`data_receipts`、append-only 与单次 status 更新约束、`data forget`/`data prune` CLI 语义、删除顺序（trace 最后）、preflight 与幂等重跑、ACP 离线约束、artifact 显式 digest 边界、迁移与测试矩阵。未修改代码、`Cargo.toml`、schema 或冻结 API；16.2 起实现。
+
+---
+
 Claude Code 执行纪律（写入 CLAUDE.md 末尾）
 
 1. 一次会话只做一个 Task，完成后主动运行该 Task 的所有验收命令，把结果贴出来。

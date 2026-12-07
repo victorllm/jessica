@@ -1676,7 +1676,142 @@ G3 已于 2026-12-07 批准 `ed25519-dalek` v2（纯 Rust、`verify_strict`）�
 
 ---
 
-## 21. 结论
+## 21. 全存储数据生命周期（v0.18.0 设计稿）
+
+> 本节是 Task 16.1 的设计产出，仅文档。16.2 起实现事件库 schema 4、存储适配与 `data forget`/`data prune`。v0.16.0 的 trace tombstone 与 `trace forget` 继续作为 trace/legacy 证据的唯一删除路径。
+
+### 21.1 目标与非目标
+
+目标：把“删除一个 session 的全部数据”做成可审计、可重试、可验证的跨存储操作，覆盖 trace/legacy、memory、skills、skill jobs 与 ACP 索引；每存储写入不可变 receipt；部分失败可见且可重跑。
+
+非目标：
+
+- 不提供跨存储分布式事务；跨存储删除是幂等编排，不是原子提交。
+- 不实现通配符或按 workspace 的“一键全删”；只接受显式 selector。
+- 不删除 artifacts 的 session 级内容；artifacts 没有 session/turn 归属，v0.18.0 只支持显式 digest 删除与既有 retention。引用索引与 session 级 artifact 删除顺延 v0.19.0。
+- 不改变 trace schema 4；事件库 schema 从 3 升到 4，只新增 receipt 表。
+- 不修改 `jessica-core` / `jessica-engine` 公共 API；不新增第三方 crate。
+- 不在 ACP 进程在线时执行删除；`data` 命令要求 ACP 停止并使用同一 `state_dir` 的单一写者。
+
+### 21.2 存储盘点与归属
+
+| 存储 | 位置 | 归属字段 | v0.18.0 删除方式 |
+| --- | --- | --- | --- |
+| trace / legacy | `[events].path` | turn/session | 复用 `trace forget`，写 `trace_tombstones` / `forgotten_sessions` |
+| memory | `[memory].path` | `memory_entries.session_id` | 按 session 软删除；embeddings/FTS 由既有 trigger 清理 |
+| skills | `[skills].path` | `skills.source_session`、`source_turn_index` | 按 session 软删除 |
+| skill jobs | `[skills].path` | `skill_jobs.session_id` | 只清理终态 job；活动 job 拒绝 |
+| ACP 索引 | `[acp].state_dir` | 索引 JSON 的 `sessionId` | 删除索引文件；事件库由 trace 覆盖 |
+| artifacts | `[tools].artifact_dir` | sidecar 无 session/turn | 仅 `--artifact <digest>` 显式删除；或既有 retention |
+
+Memory/skills 的软删除沿用 `deleted_at` 与既有 append-only/immutability trigger；不 `DELETE` 行，因此不破坏审计与索引一致性。技能 provenance 是单 session，删除不会误伤其他 session 派生技能。
+
+### 21.3 事件库 schema 4：receipt
+
+事件库新增两张表，均在 `EventStore` 迁移中安装：
+
+```sql
+CREATE TABLE data_operations (
+    op_id TEXT PRIMARY KEY,
+    kind TEXT NOT NULL CHECK (kind IN ('forget', 'prune')),
+    selector TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    started_at INTEGER NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('planned', 'partial', 'complete'))
+) WITHOUT ROWID;
+
+CREATE TABLE data_receipts (
+    op_id TEXT NOT NULL,
+    store TEXT NOT NULL CHECK (store IN
+        ('memory', 'skills', 'skill_jobs', 'acp', 'trace', 'artifacts')),
+    target TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN
+        ('deleted', 'already_absent', 'skipped', 'failed')),
+    deleted_rows INTEGER NOT NULL DEFAULT 0 CHECK (deleted_rows >= 0),
+    released_bytes INTEGER NOT NULL DEFAULT 0 CHECK (released_bytes >= 0),
+    detail TEXT,
+    recorded_at INTEGER NOT NULL,
+    PRIMARY KEY (op_id, store, target)
+) WITHOUT ROWID;
+```
+
+- `data_operations` 只允许一次 `status` 从 `planned` 到 `partial`/`complete` 的更新；其余 UPDATE/DELETE 由 trigger 拒绝。`data_receipts` 完全 append-only，UPDATE/DELETE 均拒绝。
+- `op_id` 由 CLI 生成 16 字节随机数的 lowercase hex；`--operation <id>` 可复用。`reason` 最多 512 UTF-8 字节。
+- receipt 不记录 prompt、记忆正文、工具参数、文件内容或密钥；只记录 store、target id/digest、状态、计数、字节数、时间与稳定 detail。
+- receipt 写入事件库与 trace 删除共享同一 SQLite 事务；memory/skills/ACP 的 receipt 在各自删除完成后追加。跨存储不是原子事务，崩溃后 receipt 可能停留在 `partial`，重跑通过重新扫描收敛。
+- 事件库 schema 4 的迁移只新增表与 trigger；trace schema 4、事件行与 trace 行不改写。`open_audit` 仍要求当前 schema，旧 schema 3 需一次 read-write open 迁移。
+
+### 21.4 `data forget` 语义
+
+```text
+jessica data forget --session <id> --reason <text> [--dry-run] [--yes] [--json] [--operation <id>]
+jessica data forget --artifact <sha256:…> --reason <text> [--dry-run] [--yes] [--json]
+```
+
+- `--session` 覆盖 memory、skills、terminal skill jobs、ACP 索引和 trace/legacy。`--artifact` 只删除一个内容寻址 artifact（data + sidecar），用前重新计算内容 digest，必须与 selector 一致。
+- 非 dry-run 必须 `--yes`；`--reason` 必填且非空；拒绝空 selector 与同时多个 selector。
+- Preflight 在任何写操作前完成：session 的 trace 不能有 open/invalid 或 shared-session 冲突；不能有 active skill job；ACP `state_dir` 必须可解析且当前没有 live 进程（无法可靠检测时文档要求停止 ACP，并在文本/JSON 中提示）。dry-run 只输出计划。
+- 删除顺序：memory → skills → skill_jobs → ACP 索引 → trace/legacy。trace 最后，保留到其他存储成功后再删除；任何非 trace 存储失败则停在 trace 之前，receipt 标记 `failed`/`skipped`，退出 `1`，可重跑。
+- 每个 store 完成后追加 receipt；已不存在的数据记 `already_absent`，不报错。trace 删除由 `trace forget` 写 tombstone；receipt 与 tombstone 同时可见。
+- 重跑同一 `--session` 或 `--operation` 必须幂等：已删除的 store 记 `already_absent`，不产生重复 tombstone；已完成的 operation 追加最终 receipt 后退出 `0`。
+- 不删除 receipt 本身；即使该 session 的 trace 行已删除，`data_operations`/`data_receipts` 仍保留。receipt 的 retention 不在 v0.18.0 范围内。
+
+### 21.5 `data prune` 语义
+
+```text
+jessica data prune --memory --older-than <duration> [--dry-run] [--yes] [--json]
+jessica data prune --skills --status deleted --older-than <duration> [...]
+jessica data prune --acp --older-than <duration> [...]
+jessica data prune --artifacts [--dry-run] [--yes] [--json]
+```
+
+- 每个 store 必须显式选择；不支持隐式 `--all`。`--older-than` 按存储的 created/updated/deleted 时间；memory/skills 只软删除，ACP 只删索引，artifacts 复用 `ArtifactStore::cleanup` 的 retention/byte budget。
+- 跳过活动 skill job、open trace/session、被其他 session 引用的数据；不替代 `trace prune`，trace retention 仍由专门的 `trace prune` 执行（文档明确指引）。
+- 非 dry-run 必须 `--yes`；每 store 写 receipt；部分失败退出 `1` 并报告。
+- v0.18.0 不引入自动后台 GC；`data prune` 是显式离线操作。
+
+### 21.6 ACP 与 artifacts 边界
+
+- ACP 索引删除只移除索引 JSON，不触碰事件库；事件库由 trace 删除覆盖。ACP `session/delete` 仍保持既有逻辑删除语义；`data forget` 是更广的离线删除路径。
+- ACP 没有跨进程锁；`data` 命令与 ACP 进程不能同时使用同一 `state_dir`。文档与 `--yes` 提示必须明确。
+- artifacts 的 sidecar 只有 digest、tool、created_at、size 等字段，没有 session/turn；按 session 删除无法证明不误删共享内容。v0.18.0 只提供显式 digest 删除；session 级删除与引用计数在 v0.19.0 设计并实现。
+- 显式 artifact 删除先校验路径在 artifact_dir 内、拒绝 symlink/非普通文件、重新计算 SHA-256 与 selector 一致，再删 data + sidecar；任一步失败 fail-closed。
+
+### 21.7 CLI 与退出码
+
+- `data forget` / `data prune` 新增 `Mode::Data`，不进入 provider/agent 装配；可离线运行。
+- 文本输出逐 store 一行；JSON 报告包含 `operation_id`、selector、status、per-store receipts、deleted rows/bytes、skipped/failed detail。
+- 退出码：`0` 全部完成或 dry-run 计划成功；`1` 拒绝/部分失败/需要重跑；`2` 参数、I/O、schema、路径或 ACP 状态错误。
+- 不输出记忆正文、prompt、工具参数或 artifact 内容。
+
+### 21.8 兼容性与迁移
+
+- 事件库 schema 3 → 4：read-write open 在一个事务内新增表/trigger 并更新 `user_version`；失败回滚。`open_audit` 对 schema 3 返回 `SchemaTooOld`，提示先 read-write open。
+- memory/skills DB schema 不变；新增 bulk soft-delete 方法使用现有 `deleted_at` trigger。
+- trace schema 4、`trace prune`/`trace forget` 行为不变；`data forget --session` 内部调用 `trace forget`，不复制其 tombstone 逻辑。
+- 不新增第三方依赖；不修改 `jessica-core`/engine 公共 API。
+
+### 21.9 测试矩阵
+
+- 真实 event/memory/skills/ACP 存储：一个 session 跨五类存储写入后 `data forget --dry-run` 不写、真实删除后每类消失、trace tombstone 与 receipts 可读。
+- 重跑幂等：第二次删除全部 `already_absent`，无重复 tombstone；`--operation` 复用 receipt。
+- 拒绝路径：open turn、shared session、active skill job、空/多个 selector、无 `--yes`、空 reason、ACP state_dir 不可用。
+- 部分失败注入：memory/skills/ACP 之一失败时 trace 保留、退出 1、receipt 标记 failed；修复后重跑完成。
+- 保留路径：`data prune` 跳过活动 job/open session；memory/skills 软删除仍可被审计；ACP 索引删除不影响事件库。
+- artifact：digest 不匹配、symlink、越界路径、缺失文件均 fail-closed；显式删除 data+sidecar 幂等。
+- receipt：append-only trigger 拒绝 UPDATE/DELETE；0600；JSON/text 不含正文。
+- schema 3→4 迁移、audit 拒绝旧 schema、迁移失败回滚。
+
+### 21.10 v0.19.0 候选
+
+- artifact 引用索引（digest + session/turn）与 session 级 artifact 删除。
+- receipt 的 retention/归档策略。
+- ACP 跨进程锁或 live 检测。
+- 自动后台 retention/GC（需明确默认关闭与审计语义）。
+
+---
+
+## 22. 结论
 
 Jessica 的架构可以概括为五层同心边界：
 
