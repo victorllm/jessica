@@ -1455,7 +1455,179 @@ cargo clippy -p <crate> -- -D warnings
 
 ---
 
-## 20. 结论
+## 20. 证据签名与外部锚定（v0.17.0 设计稿）
+
+> 本节是 Task 15.1 的设计产出，仅文档。15.2 起需要 G3（新增 crypto 依赖）批准；15.5 的 TSA 设计记录在本节末尾，G4 未批准前不实现。
+
+### 20.1 目标与非目标
+
+目标：在不改 trace schema v4、event-store schema 3、`jessica-core` / `jessica-engine` 公共 API 的前提下，为 turn digest、lifecycle digest 和 portable bundle 提供可离线验证的 Ed25519 detached signature；支持密钥轮换、trust directory 和 bundle v3；把“可信时间”明确留给外部 TSA。
+
+非目标：
+
+- 不提供加密、访问控制、密钥托管、在线身份或证书链；
+- 不提供撤销列表；从 trust directory 移除公钥只停止后续信任，不追溯否定旧签名；
+- 签名不能阻止有写权限的人删除或重写证据，只能让持有可信公钥的验证者发现签名后的改动；
+- 不在 `jessica-core`、engine 或 trace schema 中加入 crypto 类型。
+
+### 20.2 威胁模型
+
+签名覆盖“已通过 `trace verify` / `trace digest` 的摘要”。验证者持有可信公钥时，能够发现：
+
+- 签名后的 trace 事件、chain 或 digest 被修改；
+- 签名文件中的 subject、digest、key id、signed_at 被替换；
+- bundle 的 aggregate digest 或 turn/tombstone 集合被替换；
+- 使用未受信任密钥伪造的签名（报告为 untrusted，不通过 `--require-signature`）。
+
+签名不解决的：签名者自己事后重写并重新签名、私钥泄露、删除整份证据、`signed_at` 的真实性（见 20.9）。
+
+### 20.3 规范签名载荷
+
+域分离前缀：
+
+```text
+DOMAIN = UTF-8("jessica.trace.signature.v1") || 0x00
+```
+
+字段编码（无 JSON 依赖、无 map 排序歧义）：
+
+```text
+field(name, value) = u32_be(name.len) || name || u32_be(value.len) || value
+message = DOMAIN || field("algorithm", "ed25519") || field("key_id", key_id)
+          || field("kind", kind) || <kind fields> || field("signed_at", signed_at)
+```
+
+`name`/`value` 均为 UTF-8；整数用无前导零的十进制 ASCII。`kind` 与字段顺序固定：
+
+| kind | 后续字段（按序） |
+| --- | --- |
+| `turn` | `turn_id`, `digest_format`, `digest`, `entries` |
+| `lifecycle` | `digest_format`, `digest`, `live_turns`, `pruned_turns` |
+| `bundle` | `bundle_format`, `bundle_version`, `aggregate_digest`, `turns`, `tombstones` |
+
+`digest_format` 复用现有 `jessica.trace.digest.v1` / `jessica.trace.lifecycle.v1`。`signed_at` 是 RFC 3339 UTC 秒，仅作为签名者自述，不是可信时间。签名本身是 64 字节 Ed25519，lowercase hex。验签必须用 `verify_strict`，并拒绝非规范编码、弱公钥和长度不符的输入。
+
+### 20.4 key id 与密钥文件
+
+`key_id = "sha256:" + lowercase_hex(SHA-256(public_key_bytes))`。公钥 32 字节，私钥 32 字节。
+
+私钥文件（`jessica.trace.key.v1`，mode 0600）：
+
+```json
+{"schema_version":1,"format":"jessica.trace.key.v1","algorithm":"ed25519",
+ "key_id":"sha256:…","public_key":"…","private_key":"…","created_at":"RFC3339"}
+```
+
+公钥文件（`jessica.trace.public_key.v1`，mode 0644）：
+
+```json
+{"schema_version":1,"format":"jessica.trace.public_key.v1","algorithm":"ed25519",
+ "key_id":"sha256:…","public_key":"…","created_at":"RFC3339"}
+```
+
+所有文件 `deny_unknown_fields`，拒绝符号链接；写入使用同目录临时文件 + `fsync` + `rename`，父目录 0700。`keygen --out <path>` 同时生成 `<path>` 与 `<path>.pub`，默认拒绝覆盖，`--force` 才覆盖。私钥不得出现在 trace、bundle、stdout/stderr、`tracing` 或错误消息中；key 结构体的 `Debug` 必须脱敏。
+
+### 20.5 签名文件
+
+detached signature（`jessica.trace.signature.v1`，mode 0644）：
+
+```json
+{"schema_version":1,"format":"jessica.trace.signature.v1","algorithm":"ed25519",
+ "key_id":"sha256:…","public_key":"…","signed_at":"RFC3339",
+ "payload":{"kind":"turn","turn_id":"…","digest_format":"jessica.trace.digest.v1",
+            "digest":"…","entries":12},
+ "signature":"128 hex"}
+```
+
+`payload` 必须与 `kind` 匹配的字段集合完全一致；文件中的 `public_key` 仅供发现，验签时以 trusted key 文件为准，并检查 `key_id == sha256(public_key)`。`payload` 的字段值就是 20.3 canonical message 的输入，因此签名文件可离线自包含复算。
+
+### 20.6 bundle v3
+
+v3 仅在显式签名时产生：
+
+```json
+{"bundle_version":3,"bundle_format":"jessica.trace.bundle.v3",
+ "aggregate_digest":"…","turns":[…],"tombstones":[…],
+ "signatures":[{…签名文件同构的 envelope…}]}
+```
+
+- v3 的 `aggregate_digest` 恒为 `jessica.trace.lifecycle.v1`，覆盖 live turn digests 与 tombstone 元数据，因此空 tombstone 集合也有统一摘要。
+- 每条 bundle signature 的 kind 为 `bundle`，覆盖 `bundle_format`、`bundle_version`、`aggregate_digest`、`turns`、`tombstones`、`signed_at`；`signatures` 数组本身不进入签名。
+- `signatures` 按 `(key_id, signed_at)` 排序；同一 key id 至多一条，重复即无效。
+- 未使用 `--sign` 时保持现有行为：无 tombstone 输出 v1，有 tombstone 输出 v2。v1/v2 仍可读；`verify-bundle --require-signature` 对 v1/v2 报 unsigned。
+- 15.4 不把 per-turn 签名嵌入 v3；per-turn 签名使用 detached 文件，避免 bundle 内出现两套签名语义。
+
+### 20.7 CLI 语义
+
+```text
+jessica trace keygen --out <private> [--force]
+jessica trace key export-public --key <private> [--out <public>]
+
+jessica trace sign --turn <turn-id> --key <private> [--out <sig>]
+jessica trace sign --all [--include-pruned] --key <private> [--out <sig>]
+jessica trace sign --bundle <bundle.json> --key <private> [--out <sig>]
+
+jessica trace digest --turn <turn-id> --sign --key <private> --signature-out <sig>
+jessica trace digest --all [--include-pruned] --sign --key <private> --signature-out <sig>
+
+jessica trace verify --turn <turn-id> --signature <sig> [--public-key <path>|--trust-dir <dir>] [--require-signature]
+jessica trace verify --all --signature <sig> [...] [--require-signature]
+jessica trace verify-bundle <bundle.json> [--signature <sig>] [--public-key <path>|--trust-dir <dir>] [--require-signature]
+```
+
+- `trace sign --turn/--all` 先执行与 `trace verify` 相同的结构/语义/digest 检查；open、invalid、pruned（未带 `--include-pruned`）拒绝签名。`--out` 缺省为 `<subject>.sig.json`，存在时拒绝覆盖。
+- `trace sign --bundle` 重新计算并校验 bundle aggregate digest 后签名；v3 导出路径内部完成同一动作。
+- `trace digest --sign` 不改变 digest 报告形状，额外写 detached signature；`--signature-out` 在 `--sign` 时必填。
+- `trace verify` 的检查顺序：结构 → 语义 → digest → signature → replay。签名失败时不进入 replay。`--signature` 可重复；至少一条“可信且有效”的签名即通过，报告每条签名的 key id、subject、signed_at、状态。
+- 没有 `--public-key` / `--trust-dir` 时，签名只做密码学校验并报告 `untrusted`；`--require-signature` 下 untrusted 视为失败。默认不读取 `~/.jessica/trust`，避免隐式信任。
+- `--require-signature` 对 turn/lifecycle 要求至少提供一条 `--signature`；对 bundle 要求 v3 `signatures` 至少一条通过。缺失为 `signature_required`，不通过。
+
+### 20.8 trust directory 与轮换
+
+`--trust-dir <dir>` 扫描目录中的普通文件（不跟随符号链接），解析 `jessica.trace.public_key.v1`，建立 `key_id -> public_key` 映射。同一 key id 出现不同公钥即报错；同一 key id 的重复相同公钥只保留一份。`--public-key <path>` 只信任单个文件。
+
+轮换流程：生成新 key → 将新公钥放入 trust dir → 用新 key 重新签名需要延续的证据；旧签名在旧公钥仍被信任期间继续有效。v0.17.0 不实现撤销列表、密钥过期或自动重签；移除旧公钥只影响之后的验证策略。签名报告始终显示实际使用的 key id，便于审计。
+
+### 20.9 TSA 边界（G4，未批准前不实现）
+
+Ed25519 证明完整性与私钥占有，不证明时间。`signed_at` 是签名者自述。若 G4 批准，v0.18 可实现 RFC 3161 时间戳作为独立 envelope：
+
+- `jessica.trace.timestamp.v1`：`tsa_url`、`hash_algorithm: "sha256"`、`message_imprint`（对 signature envelope 或 canonical message 的 SHA-256）、`token`（base64 DER）、`gen_time`、`serial`、`policy_oid`、`tsa_cert_chain`。
+- 验证默认离线，只使用显式配置的 TSA 信任锚；只有显式 `--tsa-url` 才联网。无网络时报告 `timestamp_unverified`（不是 invalid）；`--require-timestamp` 下视为失败；token 无效或链不受信任为 invalid。
+- TSA 不进入 trace schema；时间戳与 Ed25519 签名可独立存在。
+
+### 20.10 错误与退出码
+
+- 0：验证通过（含 `--require-signature` 满足）。
+- 1：证据或签名不通过（digest mismatch、signature invalid、untrusted、signature_required、unsupported replay）。
+- 2：操作错误（文件不可读、JSON/密钥格式错误、写入失败、参数冲突）。
+- 签名文件格式错误与密钥文件格式错误均 fail-closed，不回退为“无签名”。
+
+### 20.11 安全实现约束
+
+- 仅 `jessica-cli` 新增 crypto 依赖；不进入 `jessica-core`/engine。
+- 私钥只以 `SigningKey` 形式在内存中存在，避免复制 hex 字符串；drop 后不保留；任何 `Debug`/`Display` 不输出私钥。
+- 验证使用 `verify_strict`；拒绝非规范 signature、small-order/weak public key、错误长度；所有错误消息只包含 key id、路径类别和稳定错误码，不包含私钥内容。
+- 公钥/签名文件 0644，私钥 0600；目录 0700；原子写与符号链接拒绝沿用 v0.16.0 证据文件规则。
+- 签名只覆盖 digest/aggregate digest，不把消息内容重新序列化；这与现有“digest 是事实”的契约一致。
+
+### 20.12 测试与验收
+
+- RFC 8032 Ed25519 已知答案向量；keygen/sign/verify round-trip。
+- 篡改 payload 每个字段（kind、subject、digest、entries、signed_at、key id）均验签失败。
+- 错误公钥、未受信任公钥、重复 key id、损坏/未知字段签名文件、非规范/错误长度 signature 均 fail-closed。
+- 密钥轮换：旧签名继续通过，新签名通过；移除旧公钥后旧签名报 untrusted。
+- bundle v3：签名 round-trip、篡改 aggregate digest/turns/tombstones 失败、v1/v2 仍可读、`--require-signature` 对 unsigned v1/v2 失败。
+- 私钥不出现在 stdout/stderr/trace/bundle/`tracing`；文件权限与原子写行为测试。
+- CLI E2E 使用临时 key/trust dir，离线运行，无网络依赖。
+
+### 20.13 G3 依赖选择
+
+推荐 `ed25519-dalek` v2（纯 Rust、`verify_strict`、`SigningKey`/`VerifyingKey` API 清晰）加 `rand_core`/`getrandom` 生成密钥；仅加入 `jessica-cli` 的 `[dependencies]`。备选 `ring`：已在 rustls 传递依赖树中，但需要新增直接依赖并适配 PKCS#8/Ed25519 接口。批准 G3 前不修改 `Cargo.toml`，15.1 之外不写实现代码。
+
+---
+
+## 21. 结论
 
 Jessica 的架构可以概括为五层同心边界：
 

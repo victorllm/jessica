@@ -3624,7 +3624,7 @@ Phase 14 优先级与拆分说明：
 
 | Task | 内容 | 状态 |
 | --- | --- | --- |
-| 15.1 | 设计 + G3：签名 canonical payload、算法、key id、密钥轮换、公钥发现、bundle v3、CLI 语义与 TSA 边界；仅文档 | ☐ |
+| 15.1 | 设计 + G3：签名 canonical payload、算法、key id、密钥轮换、公钥发现、bundle v3、CLI 语义与 TSA 边界；仅文档 | ☑（2026-12-07，设计完成；G3 待批准） |
 | 15.2 | 密钥管理与签名核心：keygen、私钥 0600、公钥/key id、Ed25519 sign/verify、私钥不进入 trace/bundle/日志 | ☐ |
 | 15.3 | turn/digest CLI：`trace sign`、`trace verify --signature`、`trace digest --sign`、`--require-signature`、`--public-key`/`--trust-dir` | ☐ |
 | 15.4 | bundle v3：嵌入签名、`trace export --sign`、`verify-bundle --require-signature`；v1/v2 仍可读，未签名证据标记 `unsigned` | ☐ |
@@ -3639,6 +3639,8 @@ Phase 14 优先级与拆分说明：
 非目标：完整 PKI/HSM/密钥托管/在线吊销、内容加密、字段级脱敏、自动 GC、全存储隐私删除、多 Agent depth > 1、单 Agent 并行工具、MCP HTTP/SSE、WASM 插件签名。
 
 备选：若 G3 不批准，v0.17.0 改为「全存储数据生命周期」——memory/skills/artifacts/ACP 的 forget 与硬删除收据、跨存储 `data forget` 编排、opt-in 自动 retention/GC；签名/TSA 顺延到 v0.18.0。
+
+15.1 完成记录（2026-12-07）：`Arch.md` 新增第 20 节「证据签名与外部锚定（v0.17.0 设计稿）」，覆盖威胁模型、无 JSON 歧义的 canonical payload（域分离 + 长度前缀字段）、Ed25519/key id/密钥文件格式、detached signature 文件、bundle v3、CLI 语义与退出码、trust directory 与轮换、TSA 边界（G4）、安全约束、测试矩阵和 G3 依赖选择。结论：推荐 `ed25519-dalek` v2 + RNG，仅加入 `jessica-cli`；不修改 `jessica-core`/engine/trace schema；bundle v3 仅在显式签名时产生，v1/v2 保持可读。未修改任何代码或 `Cargo.toml`；15.2 起等待 G3 批准。
 
 ---
 
