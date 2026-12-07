@@ -14,7 +14,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use jessica_memory::EventStore;
 use serde_json::Value;
 
 /// Overall budget for one child process.
@@ -97,13 +96,13 @@ fn default_context_sends_one_request_and_trace_replays() {
     assert_eq!(messages[1]["role"], "user");
     assert_eq!(messages[1]["content"], "hello default context");
 
-    // The one-shot CLI exits through `std::process::exit` without dropping its
-    // event store, so a non-empty WAL sidecar remains. The read-only audit open
-    // deliberately rejects that state; reopen once read-write to checkpoint, as
-    // its error message instructs, before auditing the trace.
-    drop(
-        EventStore::open(workspace.path.join("events.db"))
-            .expect("event store must reopen to checkpoint the WAL"),
+    let wal = workspace.path.join("events.db-wal");
+    let pending = std::fs::metadata(&wal)
+        .map(|metadata| metadata.len())
+        .unwrap_or(0);
+    assert_eq!(
+        pending, 0,
+        "a clean one-shot exit must release the recorder and checkpoint the WAL"
     );
 
     let verified = run_trace_verify(&workspace.path, &config);

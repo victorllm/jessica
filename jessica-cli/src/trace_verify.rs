@@ -248,7 +248,7 @@ async fn run_verify(
 async fn run_all_replay(database: &Path, json: bool) -> Result<(), CliError> {
     let listing_database = database.to_path_buf();
     let turn_ids = tokio::task::spawn_blocking(move || -> Result<Vec<String>, EventStoreError> {
-        let store = EventStore::open_read_only(&listing_database)?;
+        let store = EventStore::open_audit(&listing_database)?;
         Ok(store
             .trace_turns(usize::MAX)?
             .into_iter()
@@ -327,7 +327,7 @@ type VerifiedTurn = Option<(TurnVerification, Vec<(u64, TraceEvent)>)>;
 /// Loads and fully verifies one trace in a blocking store session.
 async fn load_verified_turn(database: PathBuf, turn_id: String) -> Result<VerifiedTurn, CliError> {
     let loaded = tokio::task::spawn_blocking(move || -> Result<VerifiedTurn, EventStoreError> {
-        let store = EventStore::open_read_only(&database)?;
+        let store = EventStore::open_audit(&database)?;
         let requested = TurnId::new(turn_id);
         match load_trace(&store, &requested)? {
             Some(LoadedTrace::Complete(trace)) => Ok(Some(verify_stored_turn(&store, &trace))),
@@ -463,7 +463,7 @@ struct BuiltReport {
 
 /// Opens the store read-only and verifies the selected turns.
 fn build_report(database: &Path, selection: &TraceSelection) -> Result<BuiltReport, CliError> {
-    let store = EventStore::open_read_only(database)?;
+    let store = EventStore::open_audit(database)?;
 
     match selection {
         TraceSelection::Turn(turn_id) => {

@@ -610,7 +610,7 @@ impl Engine {
                 first_session,
             )
             .await;
-            setup.shutdown();
+            setup.shutdown().await;
             result.map_err(|error| trace_incomplete(&turn_id, error))?;
             return Ok(TurnOutcome {
                 reason: SessionEndReason::Cancelled,
@@ -720,7 +720,7 @@ impl Engine {
 
         if let Some(cause) = setup.journal.integrity_failure() {
             let _ = setup.journal.flush().await;
-            setup.shutdown();
+            setup.shutdown().await;
             return Err(EngineError::TraceIncomplete { turn_id, cause });
         }
 
@@ -738,18 +738,18 @@ impl Engine {
                 let cause = format!("failed to persist the outer session: {error}");
                 setup.journal.fail_integrity(cause.clone(), true);
                 let _ = setup.journal.flush().await;
-                setup.shutdown();
+                setup.shutdown().await;
                 return Err(EngineError::TraceIncomplete { turn_id, cause });
             }
         }
         if let Some(cause) = setup.journal.integrity_failure() {
             let _ = setup.journal.flush().await;
-            setup.shutdown();
+            setup.shutdown().await;
             return Err(EngineError::TraceIncomplete { turn_id, cause });
         }
         if let Err(error) = setup.journal.finish_turn(reason).await {
             let _ = setup.journal.flush().await;
-            setup.shutdown();
+            setup.shutdown().await;
             return Err(EngineError::TraceIncomplete {
                 turn_id,
                 cause: error.to_string(),
@@ -772,7 +772,7 @@ impl Engine {
         }
 
         let lagged = setup.pump.has_lagged();
-        setup.shutdown();
+        setup.shutdown().await;
         Ok(TurnOutcome {
             reason,
             messages: final_messages,
@@ -853,7 +853,7 @@ impl Engine {
                 session_id,
             )
             .await;
-            setup.shutdown();
+            setup.shutdown().await;
             result.map_err(|error| trace_incomplete(&turn_id, error))?;
             return Ok(TurnOutcome {
                 reason: SessionEndReason::Cancelled,
@@ -882,7 +882,7 @@ impl Engine {
 
         if let Some(cause) = setup.journal.integrity_failure() {
             let _ = setup.journal.flush().await;
-            setup.shutdown();
+            setup.shutdown().await;
             return Err(EngineError::TraceIncomplete { turn_id, cause });
         }
         if setup.governance.tripped() {
@@ -899,18 +899,18 @@ impl Engine {
                 let cause = format!("failed to persist the outer session: {error}");
                 setup.journal.fail_integrity(cause.clone(), true);
                 let _ = setup.journal.flush().await;
-                setup.shutdown();
+                setup.shutdown().await;
                 return Err(EngineError::TraceIncomplete { turn_id, cause });
             }
         }
         if let Some(cause) = setup.journal.integrity_failure() {
             let _ = setup.journal.flush().await;
-            setup.shutdown();
+            setup.shutdown().await;
             return Err(EngineError::TraceIncomplete { turn_id, cause });
         }
         if let Err(error) = setup.journal.finish_turn(reason).await {
             let _ = setup.journal.flush().await;
-            setup.shutdown();
+            setup.shutdown().await;
             return Err(EngineError::TraceIncomplete {
                 turn_id,
                 cause: error.to_string(),
@@ -935,7 +935,7 @@ impl Engine {
         }
 
         let lagged = setup.pump.has_lagged();
-        setup.shutdown();
+        setup.shutdown().await;
         Ok(TurnOutcome {
             reason,
             messages: attempt.messages,
@@ -1536,9 +1536,9 @@ struct TurnSetup {
 
 impl TurnSetup {
     /// Stops the background tasks owned by this turn.
-    fn shutdown(self) {
+    async fn shutdown(self) {
         self.pump_task.abort();
-        self.journal.shutdown();
+        self.journal.shutdown_and_wait().await;
     }
 }
 

@@ -913,6 +913,7 @@ Artifact 存储：
 - 表级 trigger 拒绝 `UPDATE` 和 `DELETE`，append-only。
 - `sessions` 表保存 bootstrap messages，因为 `AgentEvent` 没有 user-message 变体；恢复必须能拿到最初的 system/user 消息。
 - 文件数据库使用 WAL + `synchronous = FULL`；内存数据库使用 memory journal。
+- 新建事件库文件在 Unix 上设为 0600；`EventRecorder` 新建的证据库父目录设为 0700。已存在文件或目录不改权限。
 - API 是同步的；Tokio 调用方必须通过 `spawn_blocking`，CLI 打开 `EventRecorder` 时正是这样做的。
 - 存储不读取宿主时钟，时间戳由调用方提供，便于确定性回放。
 
@@ -959,7 +960,7 @@ prev_hash  = 上一条 entry_hash；第一条为全零 genesis
 
 ### 9.4 验证、摘要与离线 bundle
 
-`jessica trace verify` 只读打开事件库，不创建、不迁移。检查三层：
+`jessica trace verify` 只读打开事件库，不创建、不迁移。无 pending WAL 时使用 `immutable=1` 的只读路径，不创建 sidecar；存在非空 `-wal` 时，`EventStore::open_audit` 用 SQLite online backup 把已提交状态快照到私有内存库再验证，原库与 WAL 不被修改。检查三层：
 
 1. **结构完整性**：连续序号、信封与镜像列一致、开头/结尾 marker、closed 一致性；
 2. **v2/v3/v4 语义**：attempt/session 归属、round 生命周期、权限决议、child-session 配对，以及压缩证据的顺序、范围、摘要与视图 digest；
@@ -995,7 +996,7 @@ prev_hash  = 上一条 entry_hash；第一条为全零 genesis
 
 ### 9.7 证据生命周期与删除契约（v0.16.0 设计，尚未实现）
 
-本节只记录 Phase 14 的设计目标，不表示代码已经落地。实现完成后本节会改为当前行为。
+本节只记录 Phase 14 的设计目标，不表示代码已经落地。Task 14.2 的审计快照、干净收尾与证据文件权限已经实现；prune/forget、tombstone schema 与 pruned 审计语义仍为设计。全部实现完成后本节会改为当前行为。
 
 - **删除单位**：只能是整 turn。`prune` 是保留期/容量策略，`forget` 是隐私删除；两者都写不可变 tombstone，并留下原 turn digest 以便外部锚点识别“这里曾有证据”。
 - **存储（schema v3）**：新增只增不改的 `trace_tombstones(turn_id, kind, original_digest, original_last_seq, original_created_at, removed_at, reason, released_bytes)` 与 `forgotten_sessions(session_id, kind, removed_at, reason)`。

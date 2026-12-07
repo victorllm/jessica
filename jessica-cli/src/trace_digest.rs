@@ -74,7 +74,7 @@ pub(crate) async fn run_command(
 
 /// Opens the store read-only and validates every selected chain.
 fn build_report(database: &Path, selection: &TraceSelection) -> Result<DigestReport, CliError> {
-    let store = EventStore::open_read_only(database)?;
+    let store = EventStore::open_audit(database)?;
     let traces = match selection {
         TraceSelection::Turn(turn_id) => {
             let requested = TurnId::new(turn_id.clone());

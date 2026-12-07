@@ -3469,6 +3469,21 @@ Task 14.1 设计记录（2026-12-07，仅文档；用户指令“开始 v0.16.0 
 - 行为测试：真实 one-shot CLI 写 turn 后立即 `trace verify` 成功（不再手动重开）；SIGKILL 后审计包含全部已提交 turn；活 writer 的快照一致；clean DB 审计不创建 sidecar；权限断言。
 - 不改 `jessica-core`/`jessica-engine` 公共 API；若必须给 engine 增加 close/checkpoint 方法，先停下并单开审批 Task。
 
+完成记录（2026-12-07，实际耗时未精确计时）：
+
+实现：
+
+- `jessica-memory`：workspace `rusqlite` 启用 `backup` feature（原有 crate，不新增第三方依赖）。新增 `EventStore::open_audit`：无 pending WAL 时复用 `open_read_only`；有非空 `-wal` 时用 SQLite online backup 把已提交状态复制到私有内存库，原库与 WAL 不改写。新增 `pending_wal_bytes`、`validate_audit_connection`、`read_only_uri` 与 `AuditSnapshot`/`Permissions` 错误。新建事件库文件在 Unix 上设为 0600；已存在文件不改权限。
+- `jessica-cli`：`trace verify`/`digest`/`export` 的审计打开全部改用 `open_audit`。bundle/export 输出在 Unix 上设为 0600。
+- `jessica-engine`：新增 `TurnJournal::shutdown_and_wait`，发送 `Shutdown` 后有界等待 writer 任务结束，超时则 abort 并 await；`TurnSetup::shutdown` 改为 async，12 个调用点改为 `.await`。这样 writer 持有的 `Arc<dyn EventJournal>` 会在 CLI `std::process::exit` 前释放，最后一个 `EventStore` 能正常 checkpoint WAL。`EventRecorder::open` 新建的叶子父目录在 Unix 上设为 0700。
+- `jessica-cli/tests/context_e2e.rs` 删除“先读写重开 checkpoint”的规避，改为断言 one-shot 退出后 `events.db-wal` 为空，并立即验证/replay trace。
+
+测试：新增/更新 7 个行为测试：pending WAL 审计快照且不修改源 WAL、SIGKILL 后审计快照包含全部已提交事件、新建事件库 0600、新建证据目录 0700、bundle 0600、one-shot 干净退出无 pending WAL、引擎 recorder 目录/文件权限。它们与既有测试一起通过。
+
+偏离/说明：`shutdown_and_wait` 使用 5 秒有界等待，超时 abort；实现过程中 `context_e2e` 暴露了“timeout 成功后再次 await 已完成 JoinHandle”的 panic，已改为只在超时分支 abort+await。`open_audit` 在 pending WAL 且目录可写时可能创建或复用 SQLite 的 `-shm` sidecar；它不修改数据库或 WAL，只读目录无法提供 SHM 状态时返回 `AuditSnapshot` 错误。`EventRecorder` 只收紧新建的叶子父目录，不递归修改既有祖先目录权限。
+
+验收：`cargo fmt --check` 通过；`cargo clippy --workspace --all-targets -- -D warnings` 通过；`cargo test --workspace --locked` 通过（1291 passed, 0 failed, 2 ignored）；`cargo tree -p jessica-engine --edges normal` 仅 core/harness/memory/runtime；`cargo run -p jessica-engine --example governed_turn` 通过（12 durable events）。
+
 ### Task 14.3：turn 级 prune 与 tombstone（依赖 G2）
 
 范围：
@@ -3509,7 +3524,7 @@ Task 14.1 设计记录（2026-12-07，仅文档；用户指令“开始 v0.16.0 
 | Task | 内容 | 状态 |
 | --- | --- | --- |
 | 14.1 | 证据生命周期与删除契约（仅文档） | ☑（2026-12-07） |
-| 14.2 | 审计可用性、干净收尾与文件权限 | ☐ |
+| 14.2 | 审计可用性、干净收尾与文件权限 | ☑（2026-12-07） |
 | 14.3 | turn 级 prune 与 tombstone（G2） | ☐ |
 | 14.4 | turn/session 级 forget（G2） | ☐ |
 | 14.5 | verify/digest/bundle/replay 的 pruned 语义 | ☐ |

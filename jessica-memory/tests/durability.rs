@@ -353,6 +353,23 @@ fn a_sigkill_after_commit_recovers_all_events_from_the_wal() {
         "the helper must die from the signal rather than exit cleanly"
     );
 
+    let audit = EventStore::open_audit(database.path())
+        .expect("an audit snapshot must recover committed WAL frames after SIGKILL");
+    let audited = audit
+        .events(&session)
+        .expect("the snapshot's events should read");
+    assert_eq!(
+        audited.len(),
+        3,
+        "the audit snapshot must see every committed event"
+    );
+    assert_eq!(
+        audited.iter().map(|event| event.seq()).collect::<Vec<_>>(),
+        vec![1, 2, 3],
+        "the audit snapshot must preserve sequence order"
+    );
+    drop(audit);
+
     let store = EventStore::open(database.path()).expect("WAL recovery should succeed");
     let events = store
         .events(&session)

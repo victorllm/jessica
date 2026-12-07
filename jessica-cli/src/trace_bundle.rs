@@ -164,7 +164,7 @@ fn write_bundle(
     out: &Path,
     allow_open: bool,
 ) -> Result<(usize, String), CliError> {
-    let store = EventStore::open_read_only(database)?;
+    let store = EventStore::open_audit(database)?;
     let traces = load_export_traces(&store, selection)?;
 
     let mut turns = Vec::with_capacity(traces.len());
@@ -214,11 +214,33 @@ fn write_bundle(
     };
     let mut encoded = serde_json::to_vec_pretty(&bundle).map_err(CliError::TraceReport)?;
     encoded.push(b'\n');
-    std::fs::write(out, encoded).map_err(|source| CliError::TraceBundleWrite {
+    write_private_output(out, &encoded).map_err(|source| CliError::TraceBundleWrite {
         path: out.to_path_buf(),
         source,
     })?;
     Ok((bundle.turns.len(), aggregate_digest))
+}
+
+/// Writes an exported evidence file with owner-only permissions on Unix.
+fn write_private_output(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(path)?;
+        file.write_all(bytes)?;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(path, bytes)
+    }
 }
 
 /// Loads every selected trace, rejecting structural corruption.

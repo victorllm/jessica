@@ -538,6 +538,35 @@ impl TurnJournal {
         }
     }
 
+    /// Stops the writer task and waits for it to release the journal handle.
+    ///
+    /// The writer owns an `Arc<dyn EventJournal>`. Aborting its task without
+    /// waiting can leave that handle alive until the Tokio runtime is dropped,
+    /// which in turn keeps the SQLite `EventStore` from checkpointing its WAL
+    /// before a CLI process exits. This method sends the shutdown command,
+    /// waits a bounded time for the writer to finish, and aborts it on timeout
+    /// so the future is dropped before the caller returns.
+    pub async fn shutdown_and_wait(&self) {
+        if let Some(sender) = &self.sender {
+            let _ = sender.try_send(JournalCommand::Shutdown);
+        }
+        let handle = {
+            let mut writer = self
+                .writer
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            writer.take()
+        };
+        if let Some(mut handle) = handle
+            && tokio::time::timeout(std::time::Duration::from_secs(5), &mut handle)
+                .await
+                .is_err()
+        {
+            handle.abort();
+            let _ = handle.await;
+        }
+    }
+
     /// Attributes and enqueues one agent event.
     ///
     /// A queue permit is acquired before the journal state is prepared. The
