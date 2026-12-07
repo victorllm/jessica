@@ -871,6 +871,86 @@ impl SkillLog {
         Ok(())
     }
 
+    /// Counts live skills created before `cutoff`.
+    pub fn count_live_before(&self, cutoff: Timestamp) -> Result<u64, SkillLogError> {
+        let count: i64 = self
+            .connection
+            .query_row(
+                "SELECT COUNT(*) FROM skills                  WHERE created_at < ?1 AND deleted_at IS NULL",
+                [cutoff.as_millis()],
+                |row| row.get(0),
+            )
+            .map_err(SkillLogError::Query)?;
+        u64::try_from(count)
+            .map_err(|_| SkillLogError::Query(rusqlite::Error::IntegralValueOutOfRange(0, count)))
+    }
+
+    /// Soft-deletes every live skill created before `cutoff`.
+    pub fn soft_delete_before(&mut self, cutoff: Timestamp) -> Result<usize, SkillLogError> {
+        let transaction = self
+            .connection
+            .transaction()
+            .map_err(|source| SkillLogError::Prune { source })?;
+        let changed = transaction
+            .execute(
+                "UPDATE skills SET deleted_at = ?1                  WHERE created_at < ?2 AND deleted_at IS NULL",
+                params![cutoff.as_millis(), cutoff.as_millis()],
+            )
+            .map_err(|source| SkillLogError::Prune { source })?;
+        transaction
+            .commit()
+            .map_err(|source| SkillLogError::Prune { source })?;
+        Ok(changed)
+    }
+
+    /// Counts live skills sourced from `session`.
+    pub fn count_live_for_session(&self, session: &SessionId) -> Result<u64, SkillLogError> {
+        let count: i64 = self
+            .connection
+            .query_row(
+                "SELECT COUNT(*) FROM skills                  WHERE source_session = ?1 AND deleted_at IS NULL",
+                [session.as_str()],
+                |row| row.get(0),
+            )
+            .map_err(SkillLogError::Query)?;
+        u64::try_from(count)
+            .map_err(|_| SkillLogError::Query(rusqlite::Error::IntegralValueOutOfRange(0, count)))
+    }
+
+    /// Soft-deletes every live skill sourced from `session`.
+    ///
+    /// Skills are provenance-scoped to one source session, so this cannot
+    /// affect another session. Returns the number of newly deleted skills.
+    pub fn soft_delete_session(
+        &mut self,
+        session: &SessionId,
+        deleted_at: Timestamp,
+    ) -> Result<usize, SkillLogError> {
+        let transaction =
+            self.connection
+                .transaction()
+                .map_err(|source| SkillLogError::DeleteSession {
+                    session_id: session.to_string(),
+                    source,
+                })?;
+        let changed = transaction
+            .execute(
+                "UPDATE skills SET deleted_at = ?1                  WHERE source_session = ?2 AND deleted_at IS NULL",
+                params![deleted_at.as_millis(), session.as_str()],
+            )
+            .map_err(|source| SkillLogError::DeleteSession {
+                session_id: session.to_string(),
+                source,
+            })?;
+        transaction
+            .commit()
+            .map_err(|source| SkillLogError::DeleteSession {
+                session_id: session.to_string(),
+                source,
+            })?;
+        Ok(changed)
+    }
+
     /// Activates a draft skill at `activated_at`.
     ///
     /// Activating an already active skill is idempotent: it returns `Ok(())`
@@ -1539,6 +1619,22 @@ pub enum SkillLogError {
     Delete {
         /// Requested row id.
         id: i64,
+        /// Underlying SQLite error.
+        #[source]
+        source: rusqlite::Error,
+    },
+    /// A retention soft deletion failed.
+    #[error("failed to prune skills: {source}")]
+    Prune {
+        /// Underlying SQLite error.
+        #[source]
+        source: rusqlite::Error,
+    },
+    /// A session-wide skill soft deletion failed.
+    #[error("failed to soft-delete skills for session `{session_id}`: {source}")]
+    DeleteSession {
+        /// Session whose skills were targeted.
+        session_id: String,
         /// Underlying SQLite error.
         #[source]
         source: rusqlite::Error,

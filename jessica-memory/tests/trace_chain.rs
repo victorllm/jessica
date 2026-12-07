@@ -238,7 +238,7 @@ fn migration_backfills_the_same_digest_and_read_only_audit_requires_it() {
             found, required, ..
         } => {
             assert_eq!(found, 1);
-            assert_eq!(required, 3);
+            assert_eq!(required, 4);
         }
         other => panic!("expected TraceSchemaOutdated, found {other:?}"),
     }
@@ -260,7 +260,7 @@ fn migration_backfills_the_same_digest_and_read_only_audit_requires_it() {
     let version: i64 = connection
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .expect("version should read");
-    assert_eq!(version, 3);
+    assert_eq!(version, 4);
     let chain_count: i64 = connection
         .query_row("SELECT COUNT(*) FROM trace_chain", [], |row| row.get(0))
         .expect("chain rows should count");

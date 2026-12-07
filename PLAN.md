@@ -3654,6 +3654,42 @@ Phase 14 优先级与拆分说明：
 
 ---
 
+## Phase 16（v0.18.0）：全存储数据生命周期（2026-12-08 规划）
+
+主题：把 v0.16.0 的 trace/legacy 删除扩展为跨存储、可审计、可重试的 session 级删除，覆盖 memory、skills、skill jobs、ACP 索引与显式 artifact；跨存储不是分布式事务，以不可变 receipt 与幂等重跑收敛。G4 未批准，TSA 继续停留在设计记录；artifact 的 session 级删除与引用索引顺延 v0.19.0。
+
+| Task | 内容 | 状态 |
+| --- | --- | --- |
+| 16.1 | 设计与存储盘点：selector、preflight、删除顺序、receipt schema、部分失败/幂等、ACP 离线约束、artifact 边界；仅文档 | ☑（2026-12-08） |
+| 16.2 | 事件库 schema 4 与存储适配：`data_operations`/`data_receipts`、append-only trigger、迁移；memory/skills/skill_jobs 按 session 批量软删除；ACP 索引删除；行为测试 | ☑（2026-12-08） |
+| 16.3 | `jessica data forget --session`/`--artifact`：dry-run/yes/json/operation、preflight、trace 最后、receipt、幂等重跑；拒绝 open turn、shared session、active job、ACP 在线 | ☑（2026-12-08） |
+| 16.4 | `jessica data prune`：memory/skills/ACP 按 age/status 清理；artifacts 复用既有 cleanup；显式 per-store 选择；跳过活动 job/open session；不替代 `trace prune` | ☑（2026-12-08） |
+| 16.5 | 文档、权限与边界验收：README/Arch/CHANGELOG；部分失败注入、幂等、receipt、artifact digest 校验、ACP 离线约束 | ☑（2026-12-08） |
+| 16.6 | 全量验收并发布 v0.18.0 | ☑（2026-12-08，发布准备完成；远端发布待授权） |
+
+范围约束：
+
+- 不新增第三方 crate；不修改 `jessica-core`/`jessica-engine` 公共 API；trace schema 4 不变。
+- 事件库 schema 3 → 4 只新增 receipt 表与 trigger；`open_audit` 仍要求当前 schema，旧库需一次 read-write open 迁移。
+- artifacts 的 sidecar 没有 session/turn 归属，v0.18.0 只支持显式 digest 删除与既有 retention；禁止按 session 猜测删除共享 artifact。
+- 跨存储删除不是原子事务；receipt 记录 partial，重跑幂等，不静默成功。
+- `data` 命令要求 ACP 进程停止并使用同一 `state_dir` 的单一写者；无锁检测时必须在文档与 `--yes` 提示中明确。
+- v0.19.0 候选：artifact 引用索引与 session 级删除、receipt retention、ACP live 检测、自动 retention/GC。
+
+16.1 完成记录（2026-12-08）：`Arch.md` 新增第 21 节「全存储数据生命周期（v0.18.0 设计稿）」，覆盖存储归属盘点、事件库 schema 4 的 `data_operations`/`data_receipts`、append-only 与单次 status 更新约束、`data forget`/`data prune` CLI 语义、删除顺序（trace 最后）、preflight 与幂等重跑、ACP 离线约束、artifact 显式 digest 边界、迁移与测试矩阵。未修改代码、`Cargo.toml`、schema 或冻结 API；16.2 起实现。
+
+16.2 完成记录（2026-12-08）：`jessica-memory` 事件库 schema 升到 4，新增 `data_operations`/`data_receipts` 与 append-only trigger；`data_operations` 只允许 planned→partial/complete 与 partial→complete，`data_receipts` 允许同一 `(op_id, store, target)` 追加多条历史。新增 `NewDataOperation`/`NewDataReceipt`/`DataOperation`/`DataReceipt` 及 `EventStore::begin_data_operation`/`finish_data_operation`/`append_data_receipt`/`data_operation`/`data_receipts`。`MemoryLog::soft_delete_session`、`SkillLog::soft_delete_session`、`SkillLog::count_active_jobs_for_session`/`delete_terminal_jobs_for_session` 与 ACP `delete_index_if_present` 完成。测试：`jessica-memory/tests/data_lifecycle.rs` 4 个（receipt append-only/状态前进、memory 幂等、skills 幂等、job active/terminal），ACP 离线删除 1 个；schema 版本断言更新到 4。未修改 trace schema、`jessica-core`/engine 公共 API，未新增第三方 crate。
+
+16.3 完成记录（2026-12-08）：新增 `jessica data forget`，支持 `--session <id>` 与 `--artifact <sha256:…>`、`--dry-run`/`--yes`/`--json`/`--operation`。Session 预检覆盖 trace 计划、memory/skills/live-job 计数、ACP 索引存在性；有 active skill job 时整个操作拒绝。执行顺序 memory → skills → skill_jobs → ACP → artifacts（session 级标记 skipped）→ trace（最后）；每 store 写 append-only receipt，失败则 trace 保留并标记 partial，可重跑。Artifact 路径经 canonicalize/界内检查、拒绝 symlink/非普通文件、删除前重算 SHA-256；data+sidecar 都删除。E2E 3 个：跨存储删除与 receipts/幂等重跑、dry-run 与 active-job 拒绝、artifact digest 校验与删除。未改 trace schema、冻结 API，未新增 crate。
+
+16.4 完成记录（2026-12-08）：新增 `jessica data prune`，显式 `--memory`/`--skills`/`--acp`/`--artifacts`，前三者要求 `--older-than`；memory/skills 按 created_at 软删除，ACP 按 updated_at 删除索引，artifacts 复用 `ArtifactStore::cleanup` 的 retention/byte budget。dry-run 给出每条 store 的计数（artifacts 只标记 planned），非 dry-run 写 prune operation 与每 store receipt；artifacts cleanup 的 failed>0 视为 partial。未包含 trace retention（仍由 `trace prune` 负责），未改冻结 API/schema/deps。E2E 新增 old/recent memory/skills/artifact 清理与保留测试；ACP 单测覆盖只删旧索引、幂等与不创建目录。
+
+16.5 完成记录（2026-12-08）：`README.md` 新增「Cross-store data lifecycle」章节，说明 `data forget --session/--artifact`、`data prune`、receipt 语义、trace 最后、partial/幂等重跑、artifact 无 session 归属、ACP 离线约束与 event-store schema 4 迁移；`Arch.md` 第 21 节标记 21.1–21.8 已落地。边界测试已由 `jessica-cli/tests/data_lifecycle_e2e.rs`（4 个：跨存储删除/receipt/幂等、dry-run/active job 拒绝、artifact digest、prune old/recent）与 ACP 单测覆盖；无新增 crate、无冻结 API/trace schema 变更。
+
+16.6 完成记录（2026-12-08，发布准备完成；远端 tag/Release 待授权）：版本升至 `0.18.0`（根 `Cargo.toml` 与 `Cargo.lock`）；`CHANGELOG.md` 新增 v0.18.0；`Arch.md` 状态快照升至 0.18.0，第 21 节标记已落地。验收：`cargo fmt --check` 通过；`cargo clippy --workspace --all-targets -- -D warnings` 通过；`cargo test --workspace --locked` 通过（1336 passed, 0 failed, 2 ignored）；engine 依赖树仅 core/harness/memory/runtime；`governed_turn` 示例通过（12 durable events）；`RUSTDOCFLAGS="-D warnings" cargo doc -p jessica-engine --no-deps` 通过。Release 构建：`cargo build --release --locked -p jessica-cli` 成功（1m00s），`target/release/jessica --version` 输出 `jessica 0.18.0`，本地二进制 sha256 `cc2fc4ea9487377c1e18d5fc4303b692a9464f3ccb3e701575a97b2365812e2a`。远端 tag/Release 尚未创建，等待用户明确授权。
+
+---
+
 Claude Code 执行纪律（写入 CLAUDE.md 末尾）
 
 1. 一次会话只做一个 Task，完成后主动运行该 Task 的所有验收命令，把结果贴出来。

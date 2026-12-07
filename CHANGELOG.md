@@ -3,6 +3,59 @@
 Notable changes to Jessica. Older release notes are published on GitHub
 Releases.
 
+## v0.18.0 — 2026-12-08
+
+Theme: auditable cross-store data lifecycle.
+
+### Added
+
+- `jessica data forget --session <id> --reason <text>` deletes one session's
+  memory entries, skills, terminal skill jobs, ACP index, and trace/legacy
+  evidence with append-only receipts. It plans first, refuses active skill
+  jobs, keeps trace evidence until every other store settles, and reruns
+  idempotently after a partial failure.
+- `jessica data forget --artifact <sha256:digest>` deletes one
+  content-addressed artifact data file and sidecar after re-hashing the bytes
+  and rejecting a mismatched digest, symlink, or unsafe path.
+- `jessica data prune` applies explicit retention: `--memory`, `--skills`, and
+  `--acp` with `--older-than`, or `--artifacts` using the existing
+  `[tools].artifact_retention_days` / `artifact_max_bytes` cleanup. Every
+  store is selected explicitly; dry-run reports counts and receipts record the
+  outcome.
+- Event-store schema 4 adds `data_operations` and append-only `data_receipts`.
+  Receipts record the store, target, status, row/byte counts, time, and a
+  bounded detail; they never contain memory text, prompts, tool arguments, or
+  file contents. Operation status only moves forward.
+- Memory and skills gain session-scoped and age-cutoff soft deletes; skill
+  jobs expose active/terminal counts and terminal-only cleanup; ACP indexes
+  can be deleted offline without creating a missing state directory.
+
+### Changed
+
+- `trace forget` remains the trace/legacy-only path. The README now directs
+  session-wide privacy deletion to `data forget`, and trace retention to
+  `trace prune`; `data prune` does not replace it.
+- Event-store schema 3 migrates to 4 on the next read-write open. A read-only
+  audit still requires the current schema, so a schema-3 database must be
+  opened once with a read-write build.
+
+### Security
+
+- Data commands are offline single-writer operations; ACP must be stopped
+  before using its `state_dir`. Receipts are owner-only SQLite rows and are
+  not deleted by the same operation. Artifact deletion is fail-closed on
+  digest, symlink, or path mismatch.
+- Session-scoped artifact deletion is not implemented: artifact sidecars do
+  not record session/turn ownership. Use `--artifact` or configured retention;
+  a reference index is planned for v0.19.0.
+
+### Compatibility
+
+- Trace schema 4 and the `jessica-core` / `jessica-engine` public APIs are
+  unchanged. No third-party crate was added.
+- `trace prune`/`trace forget`, signatures, bundles, ACP session deletion, and
+  memory/skill recall behavior are otherwise unchanged.
+
 ## v0.17.0 — 2026-12-07
 
 Theme: externally verifiable evidence signatures.

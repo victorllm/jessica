@@ -46,6 +46,7 @@
 
 #![deny(missing_docs)]
 
+mod data_lifecycle;
 mod embedding;
 mod fts_query;
 mod lifecycle;
@@ -65,6 +66,10 @@ use jessica_core::types::{AgentEvent, Message, SessionId};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use thiserror::Error;
 
+pub use data_lifecycle::{
+    DataOperation, DataOperationKind, DataOperationStatus, DataReceipt, DataReceiptStatus,
+    DataStore, NewDataOperation, NewDataReceipt,
+};
 pub use embedding::{
     BruteForceIndex, DeterministicEmbedder, EmbedError, Embedder, VectorError, VectorIndex,
     VectorIndexError, VectorMatch, decode_vector, encode_vector,
@@ -148,9 +153,11 @@ const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 /// `trace_chain` table and backfills one SHA-256 link per existing trace entry.
 /// Version 3 adds `trace_tombstones` and `forgotten_sessions`; the delete
 /// triggers now require these receipts, so ordinary deletes remain rejected.
-/// Migrations are applied one version at a time inside a transaction; a schema
-/// change bumps this constant and adds the matching arm in `apply_migration`.
-const SCHEMA_VERSION: i64 = 3;
+/// Version 4 adds `data_operations` and `data_receipts` for cross-store
+/// lifecycle auditing. Migrations are applied one version at a time inside a
+/// transaction; a schema change bumps this constant and adds the matching arm
+/// in `apply_migration`.
+const SCHEMA_VERSION: i64 = 4;
 
 /// Milliseconds since the Unix epoch, supplied by the caller.
 ///
@@ -611,6 +618,7 @@ fn apply_migration(
             trace_chain::backfill(transaction)
         }
         3 => install_v3_guards(transaction),
+        4 => data_lifecycle::install(transaction),
         _ => Err(EventStoreError::MigrationUnavailable { version }),
     }
 }
@@ -640,7 +648,8 @@ fn install_v3_guards(transaction: &rusqlite::Transaction<'_>) -> Result<(), Even
 /// backfills, recomputes, or repairs chain rows, so a missing or edited chain
 /// link remains a detectable audit failure.
 fn repair_schema(transaction: &rusqlite::Transaction<'_>) -> Result<(), EventStoreError> {
-    install_v3_guards(transaction)
+    install_v3_guards(transaction)?;
+    data_lifecycle::install(transaction)
 }
 
 /// Configures WAL journaling and full write durability on a writable connection.
@@ -1003,6 +1012,19 @@ pub enum EventStoreError {
         /// Underlying filesystem error.
         #[source]
         source: std::io::Error,
+    },
+    /// A data-lifecycle operation was refused without changing the store.
+    #[error("data lifecycle operation refused: {reason}")]
+    DataLifecycleRefused {
+        /// Human-readable validation or state failure.
+        reason: String,
+    },
+    /// Data-lifecycle rows could not be read or written.
+    #[error("failed to access data lifecycle records: {source}")]
+    DataLifecycleDatabase {
+        /// Underlying SQLite error.
+        #[source]
+        source: rusqlite::Error,
     },
     /// A trace lifecycle operation was refused without changing the store.
     #[error("trace lifecycle operation refused: {reason}")]
