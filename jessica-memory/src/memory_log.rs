@@ -564,6 +564,41 @@ impl MemoryLog {
         Ok(())
     }
 
+    /// Soft-deletes every live entry for `session` at `deleted_at`.
+    ///
+    /// The update is one transaction over all workspace scopes. The rows and
+    /// their embeddings remain for audit; recall paths exclude them. Returns
+    /// the number of entries transitioned from live to deleted.
+    pub fn soft_delete_session(
+        &mut self,
+        session: &SessionId,
+        deleted_at: Timestamp,
+    ) -> Result<usize, MemoryLogError> {
+        let transaction =
+            self.connection
+                .transaction()
+                .map_err(|source| MemoryLogError::DeleteSession {
+                    session_id: session.to_string(),
+                    source,
+                })?;
+        let changed = transaction
+            .execute(
+                "UPDATE memory_entries SET deleted_at = ?1                  WHERE session_id = ?2 AND deleted_at IS NULL",
+                params![deleted_at.as_millis(), session.as_str()],
+            )
+            .map_err(|source| MemoryLogError::DeleteSession {
+                session_id: session.to_string(),
+                source,
+            })?;
+        transaction
+            .commit()
+            .map_err(|source| MemoryLogError::DeleteSession {
+                session_id: session.to_string(),
+                source,
+            })?;
+        Ok(changed)
+    }
+
     /// Stores or replaces the embedding for `entry_id` and `model`.
     ///
     /// The vector is expected to be a little-endian `f32` blob produced by
@@ -783,6 +818,15 @@ pub enum MemoryLogError {
     Delete {
         /// Requested row id.
         id: i64,
+        /// Underlying SQLite error.
+        #[source]
+        source: rusqlite::Error,
+    },
+    /// A session-wide soft deletion failed.
+    #[error("failed to soft-delete memory entries for session `{session_id}`: {source}")]
+    DeleteSession {
+        /// Session whose entries were targeted.
+        session_id: String,
         /// Underlying SQLite error.
         #[source]
         source: rusqlite::Error,

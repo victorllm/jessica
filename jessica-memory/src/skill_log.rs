@@ -871,6 +871,40 @@ impl SkillLog {
         Ok(())
     }
 
+    /// Soft-deletes every live skill sourced from `session`.
+    ///
+    /// Skills are provenance-scoped to one source session, so this cannot
+    /// affect another session. Returns the number of newly deleted skills.
+    pub fn soft_delete_session(
+        &mut self,
+        session: &SessionId,
+        deleted_at: Timestamp,
+    ) -> Result<usize, SkillLogError> {
+        let transaction =
+            self.connection
+                .transaction()
+                .map_err(|source| SkillLogError::DeleteSession {
+                    session_id: session.to_string(),
+                    source,
+                })?;
+        let changed = transaction
+            .execute(
+                "UPDATE skills SET deleted_at = ?1                  WHERE source_session = ?2 AND deleted_at IS NULL",
+                params![deleted_at.as_millis(), session.as_str()],
+            )
+            .map_err(|source| SkillLogError::DeleteSession {
+                session_id: session.to_string(),
+                source,
+            })?;
+        transaction
+            .commit()
+            .map_err(|source| SkillLogError::DeleteSession {
+                session_id: session.to_string(),
+                source,
+            })?;
+        Ok(changed)
+    }
+
     /// Activates a draft skill at `activated_at`.
     ///
     /// Activating an already active skill is idempotent: it returns `Ok(())`
@@ -1539,6 +1573,15 @@ pub enum SkillLogError {
     Delete {
         /// Requested row id.
         id: i64,
+        /// Underlying SQLite error.
+        #[source]
+        source: rusqlite::Error,
+    },
+    /// A session-wide skill soft deletion failed.
+    #[error("failed to soft-delete skills for session `{session_id}`: {source}")]
+    DeleteSession {
+        /// Session whose skills were targeted.
+        session_id: String,
         /// Underlying SQLite error.
         #[source]
         source: rusqlite::Error,

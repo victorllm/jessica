@@ -400,6 +400,23 @@ pub enum SkillJobError {
     /// The atomic claim transaction failed.
     #[error("failed to claim a skill job: {0}")]
     Claim(#[source] rusqlite::Error),
+    /// A session still has pending or processing jobs.
+    #[error("session `{session_id}` still has {active} active skill job(s)")]
+    ActiveJobs {
+        /// Session with active jobs.
+        session_id: String,
+        /// Number of pending or processing jobs.
+        active: u64,
+    },
+    /// A session-wide skill-job deletion failed.
+    #[error("failed to delete skill jobs for session `{session_id}`: {source}")]
+    DeleteSession {
+        /// Session whose jobs were targeted.
+        session_id: String,
+        /// Underlying SQLite error.
+        #[source]
+        source: rusqlite::Error,
+    },
     /// A job was submitted to an adapter bound to another workspace.
     #[error("skill job does not belong to this store's workspace")]
     WorkspaceMismatch,
@@ -412,6 +429,41 @@ pub enum SkillJobError {
         /// Join error text.
         message: String,
     },
+}
+
+impl SkillLog {
+    /// Counts pending or processing jobs for `session`.
+    pub fn count_active_jobs_for_session(&self, session: &SessionId) -> Result<u64, SkillJobError> {
+        let count: i64 = self
+            .connection()
+            .query_row(
+                "SELECT COUNT(*) FROM skill_jobs                  WHERE session_id = ?1 AND status IN ('pending', 'processing')",
+                [session.as_str()],
+                |row| row.get(0),
+            )
+            .map_err(SkillJobError::Query)?;
+        u64::try_from(count)
+            .map_err(|_| SkillJobError::Query(rusqlite::Error::IntegralValueOutOfRange(0, count)))
+    }
+
+    /// Deletes terminal (`done` or `failed`) jobs for `session`.
+    ///
+    /// Active jobs are deliberately left untouched; callers must check
+    /// [`Self::count_active_jobs_for_session`] first and refuse the operation.
+    pub fn delete_terminal_jobs_for_session(
+        &self,
+        session: &SessionId,
+    ) -> Result<usize, SkillJobError> {
+        self.connection()
+            .execute(
+                "DELETE FROM skill_jobs                  WHERE session_id = ?1 AND status IN ('done', 'failed')",
+                [session.as_str()],
+            )
+            .map_err(|source| SkillJobError::DeleteSession {
+                session_id: session.to_string(),
+                source,
+            })
+    }
 }
 
 /// Raw row values before status and source decoding.

@@ -1721,6 +1721,7 @@ CREATE TABLE data_operations (
 ) WITHOUT ROWID;
 
 CREATE TABLE data_receipts (
+    receipt_id INTEGER PRIMARY KEY AUTOINCREMENT,
     op_id TEXT NOT NULL,
     store TEXT NOT NULL CHECK (store IN
         ('memory', 'skills', 'skill_jobs', 'acp', 'trace', 'artifacts')),
@@ -1730,12 +1731,12 @@ CREATE TABLE data_receipts (
     deleted_rows INTEGER NOT NULL DEFAULT 0 CHECK (deleted_rows >= 0),
     released_bytes INTEGER NOT NULL DEFAULT 0 CHECK (released_bytes >= 0),
     detail TEXT,
-    recorded_at INTEGER NOT NULL,
-    PRIMARY KEY (op_id, store, target)
-) WITHOUT ROWID;
+    recorded_at INTEGER NOT NULL
+);
+CREATE INDEX data_receipts_operation ON data_receipts (op_id, recorded_at, receipt_id);
 ```
 
-- `data_operations` 只允许一次 `status` 从 `planned` 到 `partial`/`complete` 的更新；其余 UPDATE/DELETE 由 trigger 拒绝。`data_receipts` 完全 append-only，UPDATE/DELETE 均拒绝。
+- `data_operations` 只允许 `planned → partial/complete` 与 `partial → complete` 的状态前进；其余 UPDATE/DELETE 由 trigger 拒绝。`data_receipts` 完全 append-only，UPDATE/DELETE 均拒绝；同一 `(op_id, store, target)` 可追加多条 receipt，以记录重跑时的 `already_absent` 或后续失败/完成。
 - `op_id` 由 CLI 生成 16 字节随机数的 lowercase hex；`--operation <id>` 可复用。`reason` 最多 512 UTF-8 字节。
 - receipt 不记录 prompt、记忆正文、工具参数、文件内容或密钥；只记录 store、target id/digest、状态、计数、字节数、时间与稳定 detail。
 - receipt 写入事件库与 trace 删除共享同一 SQLite 事务；memory/skills/ACP 的 receipt 在各自删除完成后追加。跨存储不是原子事务，崩溃后 receipt 可能停留在 `partial`，重跑通过重新扫描收敛。

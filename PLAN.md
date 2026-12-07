@@ -3661,7 +3661,7 @@ Phase 14 优先级与拆分说明：
 | Task | 内容 | 状态 |
 | --- | --- | --- |
 | 16.1 | 设计与存储盘点：selector、preflight、删除顺序、receipt schema、部分失败/幂等、ACP 离线约束、artifact 边界；仅文档 | ☑（2026-12-08） |
-| 16.2 | 事件库 schema 4 与存储适配：`data_operations`/`data_receipts`、append-only trigger、迁移；memory/skills/skill_jobs 按 session 批量软删除；ACP 索引删除；行为测试 | ☐ |
+| 16.2 | 事件库 schema 4 与存储适配：`data_operations`/`data_receipts`、append-only trigger、迁移；memory/skills/skill_jobs 按 session 批量软删除；ACP 索引删除；行为测试 | ☑（2026-12-08） |
 | 16.3 | `jessica data forget --session`/`--artifact`：dry-run/yes/json/operation、preflight、trace 最后、receipt、幂等重跑；拒绝 open turn、shared session、active job、ACP 在线 | ☐ |
 | 16.4 | `jessica data prune`：memory/skills/ACP 按 age/status 清理；artifacts 复用既有 cleanup；显式 per-store 选择；跳过活动 job/open session；不替代 `trace prune` | ☐ |
 | 16.5 | 文档、权限与边界验收：README/Arch/CHANGELOG；部分失败注入、幂等、receipt、artifact digest 校验、ACP 离线约束 | ☐ |
@@ -3677,6 +3677,8 @@ Phase 14 优先级与拆分说明：
 - v0.19.0 候选：artifact 引用索引与 session 级删除、receipt retention、ACP live 检测、自动 retention/GC。
 
 16.1 完成记录（2026-12-08）：`Arch.md` 新增第 21 节「全存储数据生命周期（v0.18.0 设计稿）」，覆盖存储归属盘点、事件库 schema 4 的 `data_operations`/`data_receipts`、append-only 与单次 status 更新约束、`data forget`/`data prune` CLI 语义、删除顺序（trace 最后）、preflight 与幂等重跑、ACP 离线约束、artifact 显式 digest 边界、迁移与测试矩阵。未修改代码、`Cargo.toml`、schema 或冻结 API；16.2 起实现。
+
+16.2 完成记录（2026-12-08）：`jessica-memory` 事件库 schema 升到 4，新增 `data_operations`/`data_receipts` 与 append-only trigger；`data_operations` 只允许 planned→partial/complete 与 partial→complete，`data_receipts` 允许同一 `(op_id, store, target)` 追加多条历史。新增 `NewDataOperation`/`NewDataReceipt`/`DataOperation`/`DataReceipt` 及 `EventStore::begin_data_operation`/`finish_data_operation`/`append_data_receipt`/`data_operation`/`data_receipts`。`MemoryLog::soft_delete_session`、`SkillLog::soft_delete_session`、`SkillLog::count_active_jobs_for_session`/`delete_terminal_jobs_for_session` 与 ACP `delete_index_if_present` 完成。测试：`jessica-memory/tests/data_lifecycle.rs` 4 个（receipt append-only/状态前进、memory 幂等、skills 幂等、job active/terminal），ACP 离线删除 1 个；schema 版本断言更新到 4。未修改 trace schema、`jessica-core`/engine 公共 API，未新增第三方 crate。
 
 ---
 

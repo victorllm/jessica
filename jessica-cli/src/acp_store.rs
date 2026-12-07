@@ -279,6 +279,38 @@ impl AcpSessionStore {
         })
     }
 
+    /// Opens an existing state directory without creating it.
+    ///
+    /// A missing directory is reported as `None`; a non-directory is rejected.
+    async fn open_existing(
+        directory: PathBuf,
+        max_turns: usize,
+    ) -> Result<Option<Self>, AcpStoreError> {
+        match tokio::fs::metadata(&directory).await {
+            Ok(metadata) if metadata.is_dir() => {}
+            Ok(_) => {
+                return Err(AcpStoreError::NotDirectory { path: directory });
+            }
+            Err(source) if source.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(source) => {
+                return Err(AcpStoreError::ReadDirectory {
+                    path: directory,
+                    source,
+                });
+            }
+        }
+        let directory = tokio::fs::canonicalize(&directory)
+            .await
+            .map_err(|source| AcpStoreError::ReadDirectory {
+                path: directory,
+                source,
+            })?;
+        Ok(Some(Self {
+            directory,
+            max_turns: max_turns.max(1),
+        }))
+    }
+
     /// Creates a new index, refusing to overwrite an existing session.
     async fn create_session(
         &self,
@@ -688,6 +720,24 @@ pub(crate) enum AcpLoadError {
     },
 }
 
+/// Deletes one session index if the state directory and index exist.
+///
+/// This is the offline data-lifecycle path: it never opens the event store and
+/// never creates a missing state directory. The caller must ensure no live ACP
+/// process is using the directory. Returns whether an index was removed.
+#[allow(dead_code)] // wired into `data forget` in 16.3.
+pub(crate) async fn delete_index_if_present(
+    state_dir: &Path,
+    session_id: &str,
+    max_turns: usize,
+) -> Result<bool, AcpStoreError> {
+    let Some(store) = AcpSessionStore::open_existing(state_dir.to_path_buf(), max_turns).await?
+    else {
+        return Ok(false);
+    };
+    store.delete(session_id).await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -711,6 +761,40 @@ mod tests {
         tokio::fs::canonicalize(path)
             .await
             .expect("temporary directory must resolve")
+    }
+
+    #[tokio::test]
+    async fn offline_delete_removes_only_existing_index_and_never_creates_directory() {
+        let directory = temp_dir("offline-delete").await;
+        let store = AcpSessionStore::open(directory.clone(), 8)
+            .await
+            .expect("store must open");
+        store
+            .create_session("session-a", Path::new("/workspace"), 10)
+            .await
+            .expect("index must be created");
+
+        assert!(
+            delete_index_if_present(&directory, "session-a", 8)
+                .await
+                .expect("first delete")
+        );
+        assert!(
+            !delete_index_if_present(&directory, "session-a", 8)
+                .await
+                .expect("repeat delete")
+        );
+
+        let missing = directory.join("missing");
+        assert!(
+            !delete_index_if_present(&missing, "session-a", 8)
+                .await
+                .expect("missing directory")
+        );
+        assert!(
+            !missing.exists(),
+            "offline deletion must not create a state directory"
+        );
     }
 
     #[tokio::test]
