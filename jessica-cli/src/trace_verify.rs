@@ -59,6 +59,12 @@ pub(crate) enum TraceCommand {
         replay: bool,
         /// Optional externally recorded chain digest to require.
         expect: Option<String>,
+        /// Detached signature files supplied by the caller.
+        signatures: Vec<PathBuf>,
+        /// Explicit trust source for signatures.
+        trust: TrustOptions,
+        /// Whether at least one valid trusted signature is required.
+        require_signature: bool,
     },
     /// Prints verified chain digests.
     Digest {
@@ -70,6 +76,21 @@ pub(crate) enum TraceCommand {
         include_pruned: bool,
         /// Whether a pruned single-turn report may exit successfully.
         allow_pruned: bool,
+        /// Optional detached signature to write while digesting.
+        sign: Option<crate::trace_digest::DigestSignOptions>,
+    },
+    /// Signs one turn digest or the full lifecycle digest.
+    Sign {
+        /// Turn selection.
+        selection: TraceSelection,
+        /// Whether to include tombstones in an `--all` sign request.
+        include_pruned: bool,
+        /// Private key file.
+        key: PathBuf,
+        /// Optional signature output path.
+        out: Option<PathBuf>,
+        /// Whether an existing signature file may be overwritten.
+        force: bool,
     },
     /// Exports selected verified traces as a portable evidence bundle.
     Export {
@@ -79,6 +100,8 @@ pub(crate) enum TraceCommand {
         out: PathBuf,
         /// Whether open traces are accepted in an `--all` export.
         allow_open: bool,
+        /// Optional private key for an embedded bundle v3 signature.
+        sign: Option<PathBuf>,
     },
     /// Verifies a portable evidence bundle without opening an event store.
     VerifyBundle {
@@ -90,6 +113,28 @@ pub(crate) enum TraceCommand {
         allow_open: bool,
         /// Optional externally recorded aggregate digest to require.
         expect: Option<String>,
+        /// Detached signature files supplied by the caller.
+        signatures: Vec<PathBuf>,
+        /// Explicit trust source for signatures.
+        trust: TrustOptions,
+        /// Whether at least one valid trusted signature is required.
+        require_signature: bool,
+    },
+    /// Generates an Ed25519 key pair for evidence signatures.
+    Keygen {
+        /// Private key output path; the public key is written to `<out>.pub`.
+        out: PathBuf,
+        /// Whether existing key files may be overwritten.
+        force: bool,
+    },
+    /// Writes or prints a public key derived from a private key file.
+    ExportPublic {
+        /// Private key file to load.
+        key: PathBuf,
+        /// Optional public key output path; stdout when omitted.
+        out: Option<PathBuf>,
+        /// Whether an existing public key file may be overwritten.
+        force: bool,
     },
     /// Deletes closed turns according to a retention policy.
     Prune {
@@ -146,6 +191,9 @@ pub(crate) async fn run_command(
             allow_pruned,
             replay,
             expect,
+            signatures,
+            trust,
+            require_signature,
         } => {
             run_verify(
                 config,
@@ -157,6 +205,9 @@ pub(crate) async fn run_command(
                     allow_pruned,
                     replay,
                     expect,
+                    signatures,
+                    trust,
+                    require_signature,
                 },
             )
             .await
@@ -166,6 +217,7 @@ pub(crate) async fn run_command(
             json,
             include_pruned,
             allow_pruned,
+            sign,
         } => {
             crate::trace_digest::run_command(
                 config,
@@ -174,20 +226,53 @@ pub(crate) async fn run_command(
                 json,
                 include_pruned,
                 allow_pruned,
+                sign,
             )
             .await
+        }
+        TraceCommand::Sign {
+            selection,
+            include_pruned,
+            key,
+            out,
+            force,
+        } => {
+            crate::trace_sign::run_sign(config, root, selection, include_pruned, &key, out, force)
+                .await
         }
         TraceCommand::Export {
             selection,
             out,
             allow_open,
-        } => crate::trace_bundle::run_export(config, root, selection, out, allow_open).await,
+            sign,
+        } => crate::trace_bundle::run_export(config, root, selection, out, allow_open, sign).await,
         TraceCommand::VerifyBundle {
             bundle,
             json,
             allow_open,
             expect,
-        } => crate::trace_bundle::run_verify_bundle(bundle, json, allow_open, expect).await,
+            signatures,
+            trust,
+            require_signature,
+        } => {
+            crate::trace_bundle::run_verify_bundle(
+                bundle,
+                json,
+                allow_open,
+                expect,
+                signatures,
+                trust,
+                require_signature,
+            )
+            .await
+        }
+        TraceCommand::Keygen { out, force } => {
+            crate::trace_sign::run_keygen(&out, force).map_err(CliError::from)
+        }
+        TraceCommand::ExportPublic { key, out, force } => {
+            crate::trace_sign::run_export_public(&key, out.as_deref(), force)
+                .map_err(CliError::from)
+        }
         TraceCommand::Prune {
             selection,
             dry_run,
@@ -224,6 +309,17 @@ pub(crate) fn event_store_path(config: &HarnessConfig, root: &Path) -> Result<Pa
 }
 
 /// Runs one `trace verify` invocation.
+/// Explicit trust source for signature verification.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum TrustOptions {
+    /// No trust source was supplied; signatures are reported as untrusted.
+    None,
+    /// Trust exactly one public key file.
+    PublicKey(PathBuf),
+    /// Trust every public key in a directory.
+    Directory(PathBuf),
+}
+
 /// Options shared by one `trace verify` invocation.
 struct VerifyOptions {
     json: bool,
@@ -231,6 +327,9 @@ struct VerifyOptions {
     allow_pruned: bool,
     replay: bool,
     expect: Option<String>,
+    signatures: Vec<PathBuf>,
+    trust: TrustOptions,
+    require_signature: bool,
 }
 
 async fn run_verify(
@@ -245,7 +344,11 @@ async fn run_verify(
         allow_pruned,
         replay,
         expect,
+        signatures,
+        trust,
+        require_signature,
     } = options;
+    let signature_selection = selection.clone();
     let database = event_store_path(config, root)?;
     if replay && matches!(selection, TraceSelection::All) {
         if allow_open {
@@ -315,7 +418,35 @@ async fn run_verify(
         report = TraceVerifyReport::new(report.turns);
     }
 
+    let signature_failure = if !signatures.is_empty() || require_signature {
+        if report.all_verified(allow_open) && (report.summary.pruned == 0 || allow_pruned) {
+            let outcome = verify_signature_files(
+                config,
+                root,
+                &signature_selection,
+                &report,
+                &signatures,
+                &trust,
+                require_signature,
+            )
+            .await?;
+            report.signatures = outcome.reports;
+            if !outcome.ok {
+                Some(outcome.summary)
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
     render_report(&report, json)?;
+    if let Some(summary) = signature_failure {
+        return Err(CliError::TraceVerificationFailed { summary });
+    }
 
     if !report.all_verified(allow_open) {
         let mut summary = report.summary.line();
@@ -342,6 +473,20 @@ async fn run_verify(
     }
 
     Ok(())
+}
+
+/// Runs the structural and semantic verifier without printing a report.
+pub(crate) async fn verify_selection_report(
+    config: &HarnessConfig,
+    root: &Path,
+    selection: &TraceSelection,
+) -> Result<TraceVerifyReport, CliError> {
+    let database = event_store_path(config, root)?;
+    let selection = selection.clone();
+    let built = tokio::task::spawn_blocking(move || build_report(&database, &selection))
+        .await
+        .map_err(CliError::TraceTask)??;
+    Ok(built.report)
 }
 
 /// Replays every stored turn while holding at most one trace's entries.
@@ -567,6 +712,123 @@ fn render_report(report: &TraceVerifyReport, json: bool) -> Result<(), CliError>
         print_text(report);
     }
     Ok(())
+}
+
+/// Verifies supplied detached signatures against the selected verified subject.
+async fn verify_signature_files(
+    config: &HarnessConfig,
+    root: &Path,
+    selection: &TraceSelection,
+    report: &TraceVerifyReport,
+    signatures: &[PathBuf],
+    trust: &TrustOptions,
+    _require_signature: bool,
+) -> Result<SignatureOutcome, CliError> {
+    let expected = match selection {
+        TraceSelection::Turn(_) => {
+            let turn = report
+                .turns
+                .first()
+                .ok_or_else(|| CliError::TraceVerificationFailed {
+                    summary: "the single-turn report is missing its turn".to_owned(),
+                })?;
+            let digest = turn
+                .digest
+                .clone()
+                .ok_or_else(|| CliError::TraceVerificationFailed {
+                    summary: "cannot verify a signature for a turn without a digest".to_owned(),
+                })?;
+            let entries = turn
+                .entries
+                .ok_or_else(|| CliError::TraceVerificationFailed {
+                    summary: "cannot verify a signature for a turn without an entry count"
+                        .to_owned(),
+                })?;
+            crate::trace_sign::SignaturePayload::turn(
+                turn.turn_id.clone(),
+                crate::trace_digest::DIGEST_FORMAT,
+                digest,
+                entries,
+            )
+        }
+        TraceSelection::All => {
+            crate::trace_digest::build_signable(config, root, selection, true).await?
+        }
+    };
+
+    let trust_store = match trust {
+        TrustOptions::None => None,
+        TrustOptions::PublicKey(path) => {
+            Some(crate::trace_sign::TrustStore::from_public_key(path)?)
+        }
+        TrustOptions::Directory(path) => Some(crate::trace_sign::TrustStore::from_dir(path)?),
+    };
+
+    if signatures.is_empty() {
+        return Ok(SignatureOutcome {
+            reports: vec![SignatureReport {
+                status: "missing".to_owned(),
+                key_id: "none".to_owned(),
+                signed_at: "none".to_owned(),
+                message: Some(
+                    "--require-signature was given without --signature <path>".to_owned(),
+                ),
+            }],
+            ok: false,
+            summary: "signature required; supply --signature <path>".to_owned(),
+        });
+    }
+
+    let mut reports = Vec::with_capacity(signatures.len());
+    let mut any_valid = false;
+    for path in signatures {
+        let envelope = crate::trace_sign::SignatureEnvelope::load(path)?;
+        let mut result = SignatureReport {
+            status: "invalid".to_owned(),
+            key_id: envelope.key_id().to_owned(),
+            signed_at: envelope.signed_at().to_owned(),
+            message: None,
+        };
+        if envelope.payload() != &expected {
+            result.message = Some(
+                "the signature subject does not match the selected turn or lifecycle digest"
+                    .to_owned(),
+            );
+        } else if let Some(store) = &trust_store {
+            match envelope.verify(store) {
+                Ok(()) => {
+                    result.status = "valid".to_owned();
+                    any_valid = true;
+                }
+                Err(crate::trace_sign::SignatureError::Untrusted(key)) => {
+                    result.status = "untrusted".to_owned();
+                    result.message = Some(format!("key `{key}` is not in the trust source"));
+                }
+                Err(error) => {
+                    result.status = "invalid".to_owned();
+                    result.message = Some(error.to_string());
+                }
+            }
+        } else {
+            result.status = "untrusted".to_owned();
+            result.message = Some(
+                "no --public-key or --trust-dir was supplied; the signature was not trusted"
+                    .to_owned(),
+            );
+        }
+        reports.push(result);
+    }
+
+    let summary = if any_valid {
+        "signature verified".to_owned()
+    } else {
+        "no supplied signature verified against the selected subject".to_owned()
+    };
+    Ok(SignatureOutcome {
+        reports,
+        ok: any_valid,
+        summary,
+    })
 }
 
 /// A stored trace as loaded for verification.
@@ -842,6 +1104,30 @@ pub(crate) type LegacyIndex = BTreeMap<(SessionId, Timestamp, String), usize>;
 /// Attempt and session that own one agent event.
 type Attribution = (u32, SessionId);
 
+/// One detached-signature verification result.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(crate) struct SignatureReport {
+    /// `valid`, `untrusted`, `invalid`, or `missing`.
+    pub(crate) status: String,
+    /// Signing key id, or `none` for a missing signature.
+    pub(crate) key_id: String,
+    /// Self-asserted signing time, or `none` for a missing signature.
+    pub(crate) signed_at: String,
+    /// Optional explanation for a non-valid result.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) message: Option<String>,
+}
+
+/// Aggregate signature outcome for one verification run.
+struct SignatureOutcome {
+    /// Per-signature reports.
+    reports: Vec<SignatureReport>,
+    /// Whether at least one trusted signature verified.
+    ok: bool,
+    /// Failure summary when `ok` is false.
+    summary: String,
+}
+
 /// Result of verifying one turn.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub(crate) struct TurnVerification {
@@ -1030,13 +1316,16 @@ pub(crate) fn all_verified(turns: &[TurnVerification], allow_open: bool) -> bool
 
 /// Stable JSON shape of one verification run.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-struct TraceVerifyReport {
+pub(crate) struct TraceVerifyReport {
     /// Report structure version.
     report_version: u32,
     /// Per-turn results.
     turns: Vec<TurnVerification>,
     /// Aggregate counts.
     summary: TraceSummary,
+    /// Detached signature results, present only when signatures were requested.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    signatures: Vec<SignatureReport>,
 }
 
 impl TraceVerifyReport {
@@ -1051,6 +1340,7 @@ impl TraceVerifyReport {
             },
             turns,
             summary,
+            signatures: Vec::new(),
         }
     }
 
@@ -1058,11 +1348,33 @@ impl TraceVerifyReport {
     fn all_verified(&self, allow_open: bool) -> bool {
         all_verified(&self.turns, allow_open)
     }
+
+    /// Returns whether the selection may be signed.
+    ///
+    /// A single turn must be fully valid. A lifecycle signature may include
+    /// verified tombstones, but no open or invalid turn.
+    pub(crate) fn is_signable(&self, selection: &TraceSelection) -> bool {
+        match selection {
+            TraceSelection::Turn(_) => {
+                self.turns.len() == 1 && self.turns[0].status == TraceStatus::Ok
+            }
+            TraceSelection::All => self
+                .turns
+                .iter()
+                .all(|turn| matches!(turn.status, TraceStatus::Ok | TraceStatus::Pruned)),
+        }
+    }
 }
 
 /// Renders one report as text, one line per turn plus findings and a summary.
 fn print_text(report: &TraceVerifyReport) {
     print_verification_text(&report.turns, report.summary);
+    for signature in &report.signatures {
+        println!("signature\t{}\t{}", signature.status, signature.key_id);
+        if let Some(message) = &signature.message {
+            println!("  {message}");
+        }
+    }
 }
 
 /// Renders per-turn verification rows and the summary line.

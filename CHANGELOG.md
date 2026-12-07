@@ -3,6 +3,52 @@
 Notable changes to Jessica. Older release notes are published on GitHub
 Releases.
 
+## v0.17.0 — 2026-12-07
+
+Theme: externally verifiable evidence signatures.
+
+### Added
+
+- Ed25519 detached signatures over turn digests, full-state lifecycle digests,
+  and bundle aggregates. `jessica trace keygen` creates a 0600 private key and
+  a 0644 `<path>.pub`; `trace key export-public` prints or writes the public
+  key. The key id is `sha256:` plus the SHA-256 of the 32-byte public key.
+- `trace sign --turn/--all` signs only fully verified, closed evidence;
+  `trace digest --sign` writes a detached signature while printing the digest.
+  The signature covers a domain-separated, length-prefixed canonical message
+  bound to the algorithm, key id, subject, digest, and self-asserted
+  `signed_at`.
+- `trace verify --signature` accepts repeatable detached signatures with an
+  explicit `--public-key` or `--trust-dir`, reports `valid`, `untrusted`,
+  `invalid`, or `missing`, and supports `--require-signature`. A signature
+  failure blocks replay and exits `1`.
+- Signed bundles use `jessica.trace.bundle.v3`. `trace export --sign --key`
+  embeds a bundle-level signature over the lifecycle aggregate, format,
+  version, turn count, and tombstone count. `verify-bundle` accepts embedded or
+  detached signatures, reports `unsigned` v1/v2/v3 bundles, and rejects them
+  under `--require-signature`.
+- Explicit trust directories and key rotation: multiple public keys may be
+  trusted; old signatures remain valid while their public key is trusted.
+  There is no implicit trust store and no revocation list in this release.
+
+### Security
+
+- Only `jessica-cli` uses the approved `ed25519-dalek` v2 and `getrandom`
+  dependencies. Private keys are never written to traces, bundles, logs, or
+  error output; verification uses `verify_strict`; key files reject symbolic
+  links and the private file must be owner-only.
+- Signing first runs the structural and semantic verifier, so invalid or open
+  traces cannot be signed. The signature detects changes made after signing;
+  it does not prevent deletion or a signer from rewriting and re-signing.
+
+### Compatibility
+
+- No `jessica-core` or `jessica-engine` public API changes. Trace schema 4 and
+  event-store schema 3 are unchanged. Bundle v1/v2 remain readable; unsigned
+  evidence keeps its existing behavior and is reported as `unsigned`.
+- RFC 3161 trusted timestamps are design-only (G4 not approved) and are not
+  implemented; `signed_at` is not trusted time.
+
 ## v0.16.1 — 2026-12-07
 
 Theme: delegation lifecycle hardening.

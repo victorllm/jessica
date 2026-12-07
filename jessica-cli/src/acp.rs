@@ -968,7 +968,7 @@ fn decode_list_cursor(value: &str) -> Result<SessionListCursor, Error> {
 /// on a date-formatting crate, so this implements the civil-date conversion
 /// directly. Out-of-range years are omitted instead of returning an invalid
 /// timestamp; current wall-clock times always fit.
-fn format_rfc3339_millis(millis: u64) -> Option<String> {
+pub(crate) fn format_rfc3339_millis(millis: u64) -> Option<String> {
     let seconds = i64::try_from(millis / 1_000).ok()?;
     let milliseconds = millis % 1_000;
     let days = seconds.div_euclid(86_400);

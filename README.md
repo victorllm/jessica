@@ -1150,18 +1150,77 @@ invalid or unallowed open turn, a malformed or oversized bundle, or a digest
 mismatch. Bundles larger than 64 MiB are rejected before parsing. Replay is not
 run from a bundle, so `--replay` is rejected.
 
-A bundle is evidence, not a signature. An attacker able to rewrite the whole
-bundle can recompute every chain and the aggregate; compare the aggregate with
-a value recorded outside the bundle, for example through `--expect`, to detect
-that case. The bundle also records only positive evidence: an exporter that
-omits a turn is not proven inconsistent unless the expected aggregate or turn
-set is anchored externally.
+A bundle without a signature is evidence, not proof of authorship. An attacker
+able to rewrite the whole bundle can recompute every chain and the aggregate;
+compare the aggregate with a value recorded outside the bundle, for example
+through `--expect`, to detect that case. The bundle also records only positive
+evidence: an exporter that omits a turn is not proven inconsistent unless the
+expected aggregate or turn set is anchored externally.
 
-The hash chain is tamper-evident only relative to an externally kept digest:
-an attacker able to rewrite the whole database can recompute the chain. It is
-not a signature. Record the digest outside the database, for example in CI
-output or a release manifest, and pass it back with `--expect` to anchor the
-audit.
+## Evidence signatures and trust
+
+Ed25519 detached signatures anchor a turn digest, the full-state lifecycle
+digest, or a bundle aggregate without changing trace schema 4. Keys are local
+files; Jessica never uploads them and never prints a private key.
+
+```bash
+# Generate a private key and its <path>.pub companion (0600 / 0644).
+jessica trace keygen --out ~/.jessica/keys/agent-2026.key
+
+# Export just the public key, or print it to stdout.
+jessica trace key export-public --key ~/.jessica/keys/agent-2026.key \
+  --out ~/.jessica/trust/agent-2026.pub
+
+# Sign one verified closed turn or the full lifecycle state.
+jessica --config ~/.jessica/harness.toml trace sign --turn <turn_id> \
+  --key ~/.jessica/keys/agent-2026.key --out turn.sig.json
+jessica --config ~/.jessica/harness.toml trace sign --all \
+  --key ~/.jessica/keys/agent-2026.key --out lifecycle.sig.json
+
+# Sign while printing a digest report.
+jessica --config ~/.jessica/harness.toml trace digest --turn <turn_id> \
+  --sign --key ~/.jessica/keys/agent-2026.key --signature-out turn.sig.json
+
+# Verify a turn signature. A signature needs an explicit trust source.
+jessica --config ~/.jessica/harness.toml trace verify --turn <turn_id> \
+  --signature turn.sig.json --public-key ~/.jessica/trust/agent-2026.pub \
+  --require-signature
+
+# Or trust a directory of public keys.
+jessica --config ~/.jessica/harness.toml trace verify --turn <turn_id> \
+  --signature turn.sig.json --trust-dir ~/.jessica/trust --require-signature
+```
+
+`trace sign` and `trace digest --sign` run the same structural and semantic
+verifier as `trace verify`; a turn must be fully valid and closed, and an
+`--all` signature always covers the full-state lifecycle digest including
+tombstones. Signing a pruned single turn or an open trace is refused. The key
+id is `sha256:` plus the SHA-256 of the 32-byte public key; the signature
+envelope records the key id, public key, self-asserted `signed_at`, the exact
+subject payload, and the 64-byte signature. `signed_at` is not trusted time.
+
+`trace verify --signature` reports each signature as `valid`, `untrusted`,
+`invalid`, or `missing` in text and JSON. Supplying `--signature` without
+`--public-key` or `--trust-dir` is untrusted, not a pass; there is no implicit
+`~/.jessica/trust`. Multiple `--signature` flags are allowed and at least one
+valid trusted signature is required. A signature failure blocks replay and
+exits `1`. `trace key export-public` without `--out` prints the public key JSON.
+
+Signed bundles use `bundle_version: 3` and
+`bundle_format: "jessica.trace.bundle.v3"`. `trace export --sign --key` embeds
+one bundle-level signature over the lifecycle aggregate, the bundle format and
+version, and the turn/tombstone counts. `verify-bundle` accepts v1, v2, and v3;
+unsigned bundles are reported as `unsigned` and still verify normally, while
+`--require-signature` rejects them. v1 and v2 remain readable.
+
+Key rotation is explicit: generate a new key, add its public key to the trust
+directory, and re-sign the evidence that must remain anchored. Old signatures
+remain valid while the old public key stays trusted. Removing a public key only
+stops future trust; there is no revocation list in this release. The Ed25519
+signature proves integrity relative to a trusted key and detects changes made
+after signing; it does not prevent deletion or a signer from rewriting and
+re-signing the evidence. Trusted timestamping (RFC 3161) is a design record for
+a later release, not implemented here.
 
 ## ACP (Agent Client Protocol)
 

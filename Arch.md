@@ -1,6 +1,6 @@
 # Jessica 架构（当前实现）
 
-> 状态快照：2026-12-07，对应 workspace 版本 `0.16.1`。
+> 状态快照：2026-12-07，对应 workspace 版本 `0.17.0`。
 >
 > 除第 13 节末尾明确标注为“设计（尚未实现）”的子节外，本文只描述**已经落地并可验收**的架构，不描述未来计划。`README.md` 面向使用与行为说明，`PLAN.md` 面向任务与进度，本文面向代码结构与运行时数据流。若三者冲突，以代码与验收测试为准。
 
@@ -76,7 +76,7 @@ Jessica 是一个确定性 Rust Agent 运行时，核心目标不是让模型“
 
 ## 3. Workspace 与依赖方向
 
-Workspace 使用 `resolver = "2"`，版本单一来源为根 `Cargo.toml` 的 `[workspace.package] version = "0.16.1"`。
+Workspace 使用 `resolver = "2"`，版本单一来源为根 `Cargo.toml` 的 `[workspace.package] version = "0.17.0"`。
 
 | Crate | 角色 | 允许的内部依赖 | 关键实现依赖 |
 | --- | --- | --- | --- |
@@ -1455,9 +1455,9 @@ cargo clippy -p <crate> -- -D warnings
 
 ---
 
-## 20. 证据签名与外部锚定（v0.17.0 设计稿）
+## 20. 证据签名与外部锚定（v0.17.0）
 
-> 本节是 Task 15.1 的设计产出，仅文档。15.2 起需要 G3（新增 crypto 依赖）批准；15.5 的 TSA 设计记录在本节末尾，G4 未批准前不实现。
+> 20.1–20.8 已于 v0.17.0 落地；20.9/20.9.1 是 G4 的 TSA 设计记录，G4 未批准前不实现。
 
 ### 20.1 目标与非目标
 
@@ -1596,6 +1596,55 @@ Ed25519 证明完整性与私钥占有，不证明时间。`signed_at` 是签名
 - 验证默认离线，只使用显式配置的 TSA 信任锚；只有显式 `--tsa-url` 才联网。无网络时报告 `timestamp_unverified`（不是 invalid）；`--require-timestamp` 下视为失败；token 无效或链不受信任为 invalid。
 - TSA 不进入 trace schema；时间戳与 Ed25519 签名可独立存在。
 
+#### 20.9.1 RFC 3161 细节（G4 设计记录，未实现）
+
+请求使用 RFC 3161 `TimeStampReq`（DER）：
+
+```text
+TimeStampReq ::= SEQUENCE {
+  version        INTEGER { v1(1) },
+  messageImprint MessageImprint,
+  reqPolicy      TSAPolicyId OPTIONAL,
+  nonce          INTEGER OPTIONAL,
+  certReq        BOOLEAN DEFAULT FALSE,
+  extensions     [0] IMPLICIT Extensions OPTIONAL
+}
+MessageImprint ::= SEQUENCE {
+  hashAlgorithm  AlgorithmIdentifier,   -- SHA-256
+  hashedMessage  OCTET STRING
+}
+```
+
+`hashedMessage` 固定为 SHA-256，输入是：
+
+```text
+"jessica.trace.timestamp.v1" || 0x00
+  || u32_be(len(signature_hex)) || signature_hex
+  || canonical_message
+```
+
+其中 `signature_hex` 是 20.5 的 64 字节签名 lowercase hex，`canonical_message` 是 20.3 的规范消息。这样时间戳同时绑定签名和其覆盖的摘要，而不是只绑定一个可被替换的 digest。请求携带 `nonce` 与 `certReq = TRUE`，不携带 turn id、session id、prompt、工具参数或任何明文证据；TSA 只能看到两个哈希输入。
+
+响应 `TimeStampResp` 是 `SEQUENCE { status PKIStatusInfo, timeStampToken TimeStampToken OPTIONAL }`；token 是 CMS `ContentInfo`。验证必须：
+
+- DER 解析限制在 1 MiB 内，拒绝尾随字节、非规范长度和未知关键扩展；
+- 校验 token 的 `messageImprint` 与请求一致、`nonce` 一致、`genTime` 可解析；
+- 校验 TSA 证书链到显式信任锚，叶子证书带 `id-kp-timeStamping` EKU，且在 `genTime` 有效；
+- 校验 CMS 签名与 signed attributes，不信任 token 内自带的证书链作为锚。
+
+信任锚通过显式 `--tsa-trust <pem>` 或 `--tsa-trust-dir <dir>` 提供；默认不读取系统 CA store，不隐式信任任何 TSA。时间戳 envelope（`jessica.trace.timestamp.v1`）记录：
+
+```json
+{"schema_version":1,"format":"jessica.trace.timestamp.v1","tsa_url":"https://…",
+ "hash_algorithm":"sha256","message_imprint":"…","nonce":"…",
+ "gen_time":"RFC3339","serial":"…","policy_oid":"…",
+ "token":"base64 DER","tsa_cert_chain":["base64 DER", "…"]}
+```
+
+网络语义：签名时不联网验证证据，只有显式 `--tsa-url` 才发起一次 HTTPS 请求；默认 10 秒超时、不重试、不跟随跨域重定向、不读取代理环境变量。TSA 不可达、超时、5xx 或响应超限时，Ed25519 签名仍然有效，envelope 记录 `status: "unavailable"` 与稳定错误码；`--require-timestamp` 下该证据失败，否则报告 `timestamp_unverified`（不是 invalid）。验证时间戳默认离线，只使用 envelope 中的 token 与显式信任锚，不再联网。
+
+G4 依赖：若批准，需要 ASN.1/DER 与 X.509 解析（候选 `der`/`x509-cert`/`cms`），以及已有的 `reqwest` HTTPS 客户端；这些依赖只进入 `jessica-cli`。G4 未批准前不修改 `Cargo.toml`，不实现 20.9.1。
+
 ### 20.10 错误与退出码
 
 - 0：验证通过（含 `--require-signature` 满足）。
@@ -1623,7 +1672,7 @@ Ed25519 证明完整性与私钥占有，不证明时间。`signed_at` 是签名
 
 ### 20.13 G3 依赖选择
 
-推荐 `ed25519-dalek` v2（纯 Rust、`verify_strict`、`SigningKey`/`VerifyingKey` API 清晰）加 `rand_core`/`getrandom` 生成密钥；仅加入 `jessica-cli` 的 `[dependencies]`。备选 `ring`：已在 rustls 传递依赖树中，但需要新增直接依赖并适配 PKCS#8/Ed25519 接口。批准 G3 前不修改 `Cargo.toml`，15.1 之外不写实现代码。
+G3 已于 2026-12-07 批准 `ed25519-dalek` v2（纯 Rust、`verify_strict`）与 `getrandom`，仅加入 `jessica-cli` 的 `[dependencies]`；`jessica-core`/engine 不引入 crypto。备选 `ring` 未采用。
 
 ---
 

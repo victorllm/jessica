@@ -941,3 +941,149 @@ fn append(
         .append_traced(trace, legacy, Timestamp::from_millis(millis))
         .expect("trace append should satisfy the storage contract");
 }
+
+#[test]
+fn signed_bundle_v3_embeds_a_verifiable_signature_and_unsigned_bundles_stay_readable() {
+    let temp = TempDir::new("signed-v3");
+    let database = temp.path.join("events.sqlite");
+    let mut store = EventStore::open(&database).expect("event store should open");
+    seed_closed_turn(&mut store, "turn-alpha", "session-alpha", 1_000);
+    seed_closed_turn(&mut store, "turn-beta", "session-beta", 2_000);
+    drop(store);
+    let config = write_config(&temp, &database);
+    let offline = write_empty_config(&temp);
+
+    let key = temp.path.join("agent.key");
+    let other_key = temp.path.join("other.key");
+    assert!(
+        run_jessica(Some(&config), &["trace", "keygen", "--out", path(&key),],)
+            .status
+            .success()
+    );
+    assert!(
+        run_jessica(
+            Some(&config),
+            &["trace", "keygen", "--out", path(&other_key),],
+        )
+        .status
+        .success()
+    );
+    let public = PathBuf::from(format!("{}.pub", key.display()));
+    let other_public = PathBuf::from(format!("{}.pub", other_key.display()));
+
+    let signed_bundle = temp.path.join("signed.json");
+    let exported = run_export(
+        &config,
+        &[
+            "--all",
+            "--sign",
+            "--key",
+            path(&key),
+            "--out",
+            path(&signed_bundle),
+        ],
+    );
+    assert!(
+        exported.status.success(),
+        "signed export failed:\n{}",
+        String::from_utf8_lossy(&exported.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&exported.stdout).contains("signed with"),
+        "export must report the signing key"
+    );
+    let parsed = read_json(&signed_bundle);
+    assert_eq!(parsed["bundle_version"], 3);
+    assert_eq!(parsed["bundle_format"], "jessica.trace.bundle.v3");
+    assert_eq!(
+        parsed["signatures"].as_array().expect("signatures").len(),
+        1
+    );
+    assert_eq!(
+        parsed["signatures"][0]["payload"]["kind"],
+        Value::String("bundle".to_owned())
+    );
+
+    let verified = run_verify_bundle(
+        &offline,
+        &[
+            "--bundle",
+            path(&signed_bundle),
+            "--public-key",
+            path(&public),
+            "--require-signature",
+            "--json",
+        ],
+    );
+    assert!(
+        verified.status.success(),
+        "signed bundle verification failed:\n{}",
+        String::from_utf8_lossy(&verified.stderr)
+    );
+    let report: Value = serde_json::from_slice(&verified.stdout).expect("report JSON");
+    assert_eq!(report["report_version"], 3);
+    assert_eq!(report["signatures"][0]["status"], "valid");
+
+    let untrusted = run_verify_bundle(&offline, &["--bundle", path(&signed_bundle), "--json"]);
+    assert!(!untrusted.status.success());
+    let report: Value = serde_json::from_slice(&untrusted.stdout).expect("report JSON");
+    assert_eq!(report["signatures"][0]["status"], "untrusted");
+    assert!(bundle_problem_kinds(&report).contains(&"signature_invalid"));
+
+    let wrong_key = run_verify_bundle(
+        &offline,
+        &[
+            "--bundle",
+            path(&signed_bundle),
+            "--public-key",
+            path(&other_public),
+            "--json",
+        ],
+    );
+    assert!(!wrong_key.status.success());
+    let report: Value = serde_json::from_slice(&wrong_key.stdout).expect("report JSON");
+    assert_eq!(report["signatures"][0]["status"], "untrusted");
+
+    let unsigned_bundle = temp.path.join("unsigned.json");
+    assert!(
+        run_export(&config, &["--all", "--out", path(&unsigned_bundle)],)
+            .status
+            .success()
+    );
+    let unsigned_verified =
+        run_verify_bundle(&offline, &["--bundle", path(&unsigned_bundle), "--json"]);
+    assert!(unsigned_verified.status.success());
+    let report: Value = serde_json::from_slice(&unsigned_verified.stdout).expect("report JSON");
+    assert_eq!(report["signatures"][0]["status"], "unsigned");
+
+    let required = run_verify_bundle(
+        &offline,
+        &[
+            "--bundle",
+            path(&unsigned_bundle),
+            "--require-signature",
+            "--json",
+        ],
+    );
+    assert!(!required.status.success());
+    let report: Value = serde_json::from_slice(&required.stdout).expect("report JSON");
+    assert!(bundle_problem_kinds(&report).contains(&"signature_required"));
+
+    let mut tampered = parsed;
+    tampered["signatures"][0]["signature"] = Value::String("00".repeat(64));
+    let tampered_path = temp.path.join("tampered.json");
+    write_json(&tampered_path, &tampered);
+    let tampered_result = run_verify_bundle(
+        &offline,
+        &[
+            "--bundle",
+            path(&tampered_path),
+            "--public-key",
+            path(&public),
+            "--json",
+        ],
+    );
+    assert!(!tampered_result.status.success());
+    let report: Value = serde_json::from_slice(&tampered_result.stdout).expect("report JSON");
+    assert_eq!(report["signatures"][0]["status"], "invalid");
+}

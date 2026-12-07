@@ -3625,11 +3625,11 @@ Phase 14 优先级与拆分说明：
 | Task | 内容 | 状态 |
 | --- | --- | --- |
 | 15.1 | 设计 + G3：签名 canonical payload、算法、key id、密钥轮换、公钥发现、bundle v3、CLI 语义与 TSA 边界；仅文档 | ☑（2026-12-07，设计完成；G3 待批准） |
-| 15.2 | 密钥管理与签名核心：keygen、私钥 0600、公钥/key id、Ed25519 sign/verify、私钥不进入 trace/bundle/日志 | ☐ |
-| 15.3 | turn/digest CLI：`trace sign`、`trace verify --signature`、`trace digest --sign`、`--require-signature`、`--public-key`/`--trust-dir` | ☐ |
-| 15.4 | bundle v3：嵌入签名、`trace export --sign`、`verify-bundle --require-signature`；v1/v2 仍可读，未签名证据标记 `unsigned` | ☐ |
-| 15.5 | TSA 设计记录：RFC 3161、ASN.1、信任锚与网络失败语义；G4 未批准前不实现 | ☐ |
-| 15.6 | 全量验收并发布 v0.17.0 | ☐ |
+| 15.2 | 密钥管理与签名核心：keygen、私钥 0600、公钥/key id、Ed25519 sign/verify、私钥不进入 trace/bundle/日志 | ☑（2026-12-07） |
+| 15.3 | turn/digest CLI：`trace sign`、`trace verify --signature`、`trace digest --sign`、`--require-signature`、`--public-key`/`--trust-dir` | ☑（2026-12-07） |
+| 15.4 | bundle v3：嵌入签名、`trace export --sign`、`verify-bundle --require-signature`；v1/v2 仍可读，未签名证据标记 `unsigned` | ☑（2026-12-07） |
+| 15.5 | TSA 设计记录：RFC 3161、ASN.1、信任锚与网络失败语义；G4 未批准前不实现 | ☑（2026-12-07，仅设计） |
+| 15.6 | 全量验收并发布 v0.17.0 | ☑（2026-12-07，发布准备完成；远端发布待授权） |
 
 审批门：
 
@@ -3641,6 +3641,16 @@ Phase 14 优先级与拆分说明：
 备选：若 G3 不批准，v0.17.0 改为「全存储数据生命周期」——memory/skills/artifacts/ACP 的 forget 与硬删除收据、跨存储 `data forget` 编排、opt-in 自动 retention/GC；签名/TSA 顺延到 v0.18.0。
 
 15.1 完成记录（2026-12-07）：`Arch.md` 新增第 20 节「证据签名与外部锚定（v0.17.0 设计稿）」，覆盖威胁模型、无 JSON 歧义的 canonical payload（域分离 + 长度前缀字段）、Ed25519/key id/密钥文件格式、detached signature 文件、bundle v3、CLI 语义与退出码、trust directory 与轮换、TSA 边界（G4）、安全约束、测试矩阵和 G3 依赖选择。结论：推荐 `ed25519-dalek` v2 + RNG，仅加入 `jessica-cli`；不修改 `jessica-core`/engine/trace schema；bundle v3 仅在显式签名时产生，v1/v2 保持可读。未修改任何代码或 `Cargo.toml`；15.2 起等待 G3 批准。
+
+15.2 完成记录：G3 已批准 `ed25519-dalek` v2（default-features 关闭，启用 `std`/`zeroize`）与 `getrandom`，仅加入 `jessica-cli`。`trace_sign.rs` 实现 keygen、私钥 0600/公钥 0644、key id = `sha256:<hex>`、符号链接/覆盖/权限检查、canonical message（域分离 + 长度前缀字段）、detached envelope、trust store、`trace keygen`/`trace key export-public`。9 个行为测试覆盖 RFC 8032 向量、round-trip、篡改、untrusted、权限、未知字段和私钥脱敏；`signature_cli_e2e` 覆盖 keygen/export 的 0600/0644 与不输出私钥。未改 trace/schema/冻结 API。
+
+15.3 完成记录：`trace sign --turn/--all`、`trace digest --sign --signature-out`、`trace verify --signature`（可重复）/`--public-key`/`--trust-dir`/`--require-signature`。签名前复用语义 verifier，只允许 fully verified closed turn 或 lifecycle（含 tombstone）签名；验证报告新增 `signatures` 数组，状态为 valid/untrusted/invalid/missing，签名失败阻止 replay。E2E 覆盖 turn/lifecycle 签名、错误/缺失 trust、无签名 require 与篡改。
+
+15.4 完成记录：`trace export --sign --key` 输出 `jessica.trace.bundle.v3`，aggregate 恒为 lifecycle digest，嵌入 bundle 级签名（format/version/aggregate/turns/tombstones）；`verify-bundle` 支持嵌入或 detached `--signature`、`--public-key`/`--trust-dir`、`--require-signature`，未签名 v1/v2/v3 标记 `unsigned`，require 下报 `signature_required`。v1/v2 读取与未签名导出行为不变。E2E 覆盖签名 v3 round-trip、untrusted、unsigned、require 与篡改。
+
+15.5 完成记录（仅设计，G4 未批准）：`Arch.md` 20.9.1 记录 RFC 3161 `TimeStampReq`/`TimeStampResp` 的 ASN.1 形状、SHA-256 imprint 的精确输入（绑定签名与 canonical message）、CMS token 验证、显式 TSA 信任锚、EKU/有效期校验、`jessica.trace.timestamp.v1` envelope、HTTPS 超时/重试/无代理语义和“时间戳不可达不使 Ed25519 证据失效”的失败语义；G4 依赖候选 `der`/`x509-cert`/`cms` 与既有 `reqwest`，未修改 `Cargo.toml`、未写实现。
+
+15.6 完成记录（2026-12-07，发布准备完成；远端 tag/Release 待用户明确授权）：版本升至 `0.17.0`（根 `Cargo.toml` 与 `Cargo.lock`）；`CHANGELOG.md` 新增 v0.17.0；`README.md` 新增证据签名与 trust 章节并更新 bundle v3/unsigned 语义；`Arch.md` 状态快照升至 0.17.0，第 20 节标记 20.1–20.8 已落地、20.9.1 仅 G4 设计。验收：`cargo fmt --check` 通过；`cargo clippy --workspace --all-targets -- -D warnings` 通过；`cargo test --workspace --locked` 通过（1326 passed, 0 failed, 2 ignored）；engine 依赖树仅 core/harness/memory/runtime；`governed_turn` 示例通过（12 durable events）；`RUSTDOCFLAGS="-D warnings" cargo doc -p jessica-engine --no-deps` 通过。Release 构建：`cargo build --release --locked -p jessica-cli` 成功（1m07s），`target/release/jessica --version` 输出 `jessica 0.17.0`，本地二进制 sha256 `e1134767279dcffdc769532bb6e6ba593f179b75311326d7e68b08ac5a0f6975`。远端 tag/Release 尚未创建，等待用户明确授权。
 
 ---
 
