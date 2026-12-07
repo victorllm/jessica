@@ -3629,7 +3629,7 @@ Phase 14 优先级与拆分说明：
 | 15.3 | turn/digest CLI：`trace sign`、`trace verify --signature`、`trace digest --sign`、`--require-signature`、`--public-key`/`--trust-dir` | ☑（2026-12-07） |
 | 15.4 | bundle v3：嵌入签名、`trace export --sign`、`verify-bundle --require-signature`；v1/v2 仍可读，未签名证据标记 `unsigned` | ☑（2026-12-07） |
 | 15.5 | TSA 设计记录：RFC 3161、ASN.1、信任锚与网络失败语义；G4 未批准前不实现 | ☑（2026-12-07，仅设计） |
-| 15.6 | 全量验收并发布 v0.17.0 | ☐ |
+| 15.6 | 全量验收并发布 v0.17.0 | ☑（2026-12-07，发布准备完成；远端发布待授权） |
 
 审批门：
 
@@ -3649,6 +3649,8 @@ Phase 14 优先级与拆分说明：
 15.4 完成记录：`trace export --sign --key` 输出 `jessica.trace.bundle.v3`，aggregate 恒为 lifecycle digest，嵌入 bundle 级签名（format/version/aggregate/turns/tombstones）；`verify-bundle` 支持嵌入或 detached `--signature`、`--public-key`/`--trust-dir`、`--require-signature`，未签名 v1/v2/v3 标记 `unsigned`，require 下报 `signature_required`。v1/v2 读取与未签名导出行为不变。E2E 覆盖签名 v3 round-trip、untrusted、unsigned、require 与篡改。
 
 15.5 完成记录（仅设计，G4 未批准）：`Arch.md` 20.9.1 记录 RFC 3161 `TimeStampReq`/`TimeStampResp` 的 ASN.1 形状、SHA-256 imprint 的精确输入（绑定签名与 canonical message）、CMS token 验证、显式 TSA 信任锚、EKU/有效期校验、`jessica.trace.timestamp.v1` envelope、HTTPS 超时/重试/无代理语义和“时间戳不可达不使 Ed25519 证据失效”的失败语义；G4 依赖候选 `der`/`x509-cert`/`cms` 与既有 `reqwest`，未修改 `Cargo.toml`、未写实现。
+
+15.6 完成记录（2026-12-07，发布准备完成；远端 tag/Release 待用户明确授权）：版本升至 `0.17.0`（根 `Cargo.toml` 与 `Cargo.lock`）；`CHANGELOG.md` 新增 v0.17.0；`README.md` 新增证据签名与 trust 章节并更新 bundle v3/unsigned 语义；`Arch.md` 状态快照升至 0.17.0，第 20 节标记 20.1–20.8 已落地、20.9.1 仅 G4 设计。验收：`cargo fmt --check` 通过；`cargo clippy --workspace --all-targets -- -D warnings` 通过；`cargo test --workspace --locked` 通过（1326 passed, 0 failed, 2 ignored）；engine 依赖树仅 core/harness/memory/runtime；`governed_turn` 示例通过（12 durable events）；`RUSTDOCFLAGS="-D warnings" cargo doc -p jessica-engine --no-deps` 通过。Release 构建：`cargo build --release --locked -p jessica-cli` 成功（1m07s），`target/release/jessica --version` 输出 `jessica 0.17.0`，本地二进制 sha256 `e1134767279dcffdc769532bb6e6ba593f179b75311326d7e68b08ac5a0f6975`。远端 tag/Release 尚未创建，等待用户明确授权。
 
 ---
 

@@ -1,6 +1,6 @@
 # Jessica 架构（当前实现）
 
-> 状态快照：2026-12-07，对应 workspace 版本 `0.16.1`。
+> 状态快照：2026-12-07，对应 workspace 版本 `0.17.0`。
 >
 > 除第 13 节末尾明确标注为“设计（尚未实现）”的子节外，本文只描述**已经落地并可验收**的架构，不描述未来计划。`README.md` 面向使用与行为说明，`PLAN.md` 面向任务与进度，本文面向代码结构与运行时数据流。若三者冲突，以代码与验收测试为准。
 
@@ -76,7 +76,7 @@ Jessica 是一个确定性 Rust Agent 运行时，核心目标不是让模型“
 
 ## 3. Workspace 与依赖方向
 
-Workspace 使用 `resolver = "2"`，版本单一来源为根 `Cargo.toml` 的 `[workspace.package] version = "0.16.1"`。
+Workspace 使用 `resolver = "2"`，版本单一来源为根 `Cargo.toml` 的 `[workspace.package] version = "0.17.0"`。
 
 | Crate | 角色 | 允许的内部依赖 | 关键实现依赖 |
 | --- | --- | --- | --- |
@@ -1455,9 +1455,9 @@ cargo clippy -p <crate> -- -D warnings
 
 ---
 
-## 20. 证据签名与外部锚定（v0.17.0 设计稿）
+## 20. 证据签名与外部锚定（v0.17.0）
 
-> 本节是 Task 15.1 的设计产出，仅文档。15.2 起需要 G3（新增 crypto 依赖）批准；15.5 的 TSA 设计记录在本节末尾，G4 未批准前不实现。
+> 20.1–20.8 已于 v0.17.0 落地；20.9/20.9.1 是 G4 的 TSA 设计记录，G4 未批准前不实现。
 
 ### 20.1 目标与非目标
 
@@ -1672,7 +1672,7 @@ G4 依赖：若批准，需要 ASN.1/DER 与 X.509 解析（候选 `der`/`x509-c
 
 ### 20.13 G3 依赖选择
 
-推荐 `ed25519-dalek` v2（纯 Rust、`verify_strict`、`SigningKey`/`VerifyingKey` API 清晰）加 `rand_core`/`getrandom` 生成密钥；仅加入 `jessica-cli` 的 `[dependencies]`。备选 `ring`：已在 rustls 传递依赖树中，但需要新增直接依赖并适配 PKCS#8/Ed25519 接口。批准 G3 前不修改 `Cargo.toml`，15.1 之外不写实现代码。
+G3 已于 2026-12-07 批准 `ed25519-dalek` v2（纯 Rust、`verify_strict`）与 `getrandom`，仅加入 `jessica-cli` 的 `[dependencies]`；`jessica-core`/engine 不引入 crypto。备选 `ring` 未采用。
 
 ---
 
