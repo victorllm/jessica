@@ -1868,14 +1868,29 @@ impl Verifier {
         }
         let pair = (attempt, child_session_id.clone(), call_id.to_owned());
         let Some(record) = self.children.get_mut(&pair) else {
-            self.problems.push(TraceProblem::new(
-                Some(entry.seq),
-                "child_event_without_start",
-                format!(
-                    "child session `{child_session_id}` for call `{call_id}` emitted an event \
-                     without a parent `child_session_started`"
-                ),
-            ));
+            if let Some(((other_attempt, _, _), _)) = self
+                .children
+                .iter()
+                .find(|((_, child, call), _)| child == &child_session_id && call == call_id)
+            {
+                self.problems.push(TraceProblem::new(
+                    Some(entry.seq),
+                    "child_event_attribution",
+                    format!(
+                        "child session `{child_session_id}` emitted an event under attempt \
+                         {attempt} instead of its parent attempt {other_attempt}"
+                    ),
+                ));
+            } else {
+                self.problems.push(TraceProblem::new(
+                    Some(entry.seq),
+                    "child_event_without_start",
+                    format!(
+                        "child session `{child_session_id}` for call `{call_id}` emitted an event \
+                         without a parent `child_session_started`"
+                    ),
+                ));
+            }
             return;
         };
         if !record.open {
@@ -2285,14 +2300,30 @@ impl Verifier {
             return;
         };
         let pair = (parent.0, child_session_id.clone(), call_id.to_owned());
+        let other_attempt = self
+            .children
+            .iter()
+            .find(|((_, child, call), _)| child == child_session_id && call == call_id)
+            .map(|((attempt, _, _), _)| *attempt);
         let findings = match self.children.get_mut(&pair) {
-            None => vec![TraceProblem::new(
-                Some(seq),
-                "child_end_without_start",
-                format!(
-                    "child session `{child_session_id}` for call `{call_id}` ended without a start"
-                ),
-            )],
+            None => match other_attempt {
+                Some(other) => vec![TraceProblem::new(
+                    Some(seq),
+                    "child_event_attribution",
+                    format!(
+                        "child session `{child_session_id}` for call `{call_id}` ended under \
+                         attempt {} instead of its parent attempt {other}",
+                        parent.0
+                    ),
+                )],
+                None => vec![TraceProblem::new(
+                    Some(seq),
+                    "child_end_without_start",
+                    format!(
+                        "child session `{child_session_id}` for call `{call_id}` ended without a start"
+                    ),
+                )],
+            },
             Some(record) if !record.open => vec![TraceProblem::new(
                 Some(seq),
                 "child_end_without_start",
