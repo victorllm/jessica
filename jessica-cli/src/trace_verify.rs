@@ -100,6 +100,8 @@ pub(crate) enum TraceCommand {
         out: PathBuf,
         /// Whether open traces are accepted in an `--all` export.
         allow_open: bool,
+        /// Optional private key for an embedded bundle v3 signature.
+        sign: Option<PathBuf>,
     },
     /// Verifies a portable evidence bundle without opening an event store.
     VerifyBundle {
@@ -111,6 +113,12 @@ pub(crate) enum TraceCommand {
         allow_open: bool,
         /// Optional externally recorded aggregate digest to require.
         expect: Option<String>,
+        /// Detached signature files supplied by the caller.
+        signatures: Vec<PathBuf>,
+        /// Explicit trust source for signatures.
+        trust: TrustOptions,
+        /// Whether at least one valid trusted signature is required.
+        require_signature: bool,
     },
     /// Generates an Ed25519 key pair for evidence signatures.
     Keygen {
@@ -236,13 +244,28 @@ pub(crate) async fn run_command(
             selection,
             out,
             allow_open,
-        } => crate::trace_bundle::run_export(config, root, selection, out, allow_open).await,
+            sign,
+        } => crate::trace_bundle::run_export(config, root, selection, out, allow_open, sign).await,
         TraceCommand::VerifyBundle {
             bundle,
             json,
             allow_open,
             expect,
-        } => crate::trace_bundle::run_verify_bundle(bundle, json, allow_open, expect).await,
+            signatures,
+            trust,
+            require_signature,
+        } => {
+            crate::trace_bundle::run_verify_bundle(
+                bundle,
+                json,
+                allow_open,
+                expect,
+                signatures,
+                trust,
+                require_signature,
+            )
+            .await
+        }
         TraceCommand::Keygen { out, force } => {
             crate::trace_sign::run_keygen(&out, force).map_err(CliError::from)
         }

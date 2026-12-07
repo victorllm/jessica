@@ -25,11 +25,12 @@ use serde::{Deserialize, Serialize};
 
 use crate::app::CliError;
 use crate::config::HarnessConfig;
+use crate::trace_sign::{SignatureEnvelope, SignaturePayload, TrustStore};
 use crate::trace_verify::{
-    LegacyIndex, TraceProblem, TraceSelection, TraceStatus, TraceSummary, TurnVerification,
-    all_verified, entries_for_trace, event_store_path, exported_legacy_rows,
-    is_structural_trace_error, print_verification_text, pruned_verification, structural_failure,
-    summarize, verify_entries, verify_stored_turn,
+    LegacyIndex, SignatureReport, TraceProblem, TraceSelection, TraceStatus, TraceSummary,
+    TrustOptions, TurnVerification, all_verified, entries_for_trace, event_store_path,
+    exported_legacy_rows, is_structural_trace_error, print_verification_text, pruned_verification,
+    structural_failure, summarize, verify_entries, verify_stored_turn,
 };
 
 /// Version of the bundle document structure without tombstones.
@@ -43,6 +44,12 @@ const BUNDLE_FORMAT: &str = "jessica.trace.bundle.v1";
 
 /// Identifier of the bundle encoding with tombstones.
 const BUNDLE_FORMAT_V2: &str = "jessica.trace.bundle.v2";
+
+/// Version of the signed bundle document structure.
+const BUNDLE_VERSION_V3: u32 = 3;
+
+/// Identifier of the signed bundle encoding.
+const BUNDLE_FORMAT_V3: &str = "jessica.trace.bundle.v3";
 
 /// Version of the bundle verification report.
 const REPORT_VERSION: u32 = 1;
@@ -61,9 +68,12 @@ struct TraceBundle {
     aggregate_digest: String,
     /// Turns in ascending turn-id order.
     turns: Vec<BundleTurn>,
-    /// Immutable tombstones exported with a v2 bundle, sorted by turn id.
+    /// Immutable tombstones exported with a v2/v3 bundle, sorted by turn id.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     tombstones: Vec<BundleTombstone>,
+    /// Embedded bundle-level signatures, present only in a v3 bundle.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    signatures: Vec<SignatureEnvelope>,
 }
 
 /// One tombstone inside a v2 bundle.
@@ -168,6 +178,9 @@ struct BundleVerifyReport {
     turns: Vec<TurnVerification>,
     /// Aggregate counts.
     summary: TraceSummary,
+    /// Embedded and detached signature results.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    signatures: Vec<SignatureReport>,
 }
 
 /// Aggregate-digest state for one bundle.
@@ -206,17 +219,29 @@ pub(crate) async fn run_export(
     selection: TraceSelection,
     out: PathBuf,
     allow_open: bool,
+    sign: Option<PathBuf>,
 ) -> Result<(), CliError> {
     let database = event_store_path(config, root)?;
     let display = out.display().to_string();
-    let (count, tombstones, aggregate) =
-        tokio::task::spawn_blocking(move || write_bundle(&database, &selection, &out, allow_open))
-            .await
-            .map_err(CliError::TraceTask)??;
+    let sign_for_write = sign.clone();
+    let (count, tombstones, aggregate) = tokio::task::spawn_blocking(move || {
+        write_bundle(
+            &database,
+            &selection,
+            &out,
+            allow_open,
+            sign_for_write.as_deref(),
+        )
+    })
+    .await
+    .map_err(CliError::TraceTask)??;
     if tombstones == 0 {
         println!("exported {count} turn(s) to {display}");
     } else {
         println!("exported {count} turn(s) and {tombstones} tombstone(s) to {display}");
+    }
+    if let Some(key) = sign {
+        println!("signed with {}", key.display());
     }
     println!("aggregate {aggregate}");
     Ok(())
@@ -228,6 +253,7 @@ fn write_bundle(
     selection: &TraceSelection,
     out: &Path,
     allow_open: bool,
+    sign_key: Option<&Path>,
 ) -> Result<(usize, usize, String), CliError> {
     let store = EventStore::open_audit(database)?;
     let traces = load_export_traces(&store, selection)?;
@@ -273,21 +299,42 @@ fn write_bundle(
     let tombstones = store.trace_tombstones()?;
     let bundle_tombstones: Vec<BundleTombstone> =
         tombstones.iter().map(BundleTombstone::from).collect();
-    let (bundle_version, bundle_format, aggregate_digest) = if tombstones.is_empty() {
+    let live: Vec<(TurnId, String)> = traces
+        .iter()
+        .map(|trace| (trace.turn_id().clone(), trace.digest().to_owned()))
+        .collect();
+    let (bundle_version, bundle_format, aggregate_digest, signatures) = if let Some(key_path) =
+        sign_key
+    {
+        let aggregate = lifecycle_digest(&live, &tombstones)?;
+        let key = crate::trace_sign::KeyPair::load(key_path)?;
+        let payload = SignaturePayload::bundle(
+            BUNDLE_FORMAT_V3,
+            BUNDLE_VERSION_V3,
+            aggregate.clone(),
+            u64::try_from(turns.len()).unwrap_or(u64::MAX),
+            u64::try_from(bundle_tombstones.len()).unwrap_or(u64::MAX),
+        );
+        let envelope = SignatureEnvelope::sign(payload, &key, crate::trace_sign::now_rfc3339())?;
+        (
+            BUNDLE_VERSION_V3,
+            BUNDLE_FORMAT_V3,
+            aggregate,
+            vec![envelope],
+        )
+    } else if tombstones.is_empty() {
         (
             BUNDLE_VERSION,
             BUNDLE_FORMAT,
             trace_bundle_digest(&references)?,
+            Vec::new(),
         )
     } else {
-        let live: Vec<(TurnId, String)> = traces
-            .iter()
-            .map(|trace| (trace.turn_id().clone(), trace.digest().to_owned()))
-            .collect();
         (
             BUNDLE_VERSION_V2,
             BUNDLE_FORMAT_V2,
             lifecycle_digest(&live, &tombstones)?,
+            Vec::new(),
         )
     };
     let bundle = TraceBundle {
@@ -296,6 +343,7 @@ fn write_bundle(
         aggregate_digest: aggregate_digest.clone(),
         turns,
         tombstones: bundle_tombstones,
+        signatures,
     };
     let mut encoded = serde_json::to_vec_pretty(&bundle).map_err(CliError::TraceReport)?;
     encoded.push(b'\n');
@@ -419,12 +467,22 @@ pub(crate) async fn run_verify_bundle(
     json: bool,
     allow_open: bool,
     expect: Option<String>,
+    signatures: Vec<PathBuf>,
+    trust: TrustOptions,
+    require_signature: bool,
 ) -> Result<(), CliError> {
     let display = bundle.display().to_string();
-    let report =
-        tokio::task::spawn_blocking(move || build_bundle_report(&bundle, expect.as_deref()))
-            .await
-            .map_err(CliError::TraceTask)??;
+    let report = tokio::task::spawn_blocking(move || {
+        build_bundle_report(
+            &bundle,
+            expect.as_deref(),
+            &signatures,
+            &trust,
+            require_signature,
+        )
+    })
+    .await
+    .map_err(CliError::TraceTask)??;
 
     if json {
         let rendered = serde_json::to_string_pretty(&report).map_err(CliError::TraceReport)?;
@@ -442,7 +500,13 @@ pub(crate) async fn run_verify_bundle(
 }
 
 /// Reads, validates, and verifies one bundle.
-fn build_bundle_report(path: &Path, expect: Option<&str>) -> Result<BundleVerifyReport, CliError> {
+fn build_bundle_report(
+    path: &Path,
+    expect: Option<&str>,
+    detached_signatures: &[PathBuf],
+    trust: &TrustOptions,
+    require_signature: bool,
+) -> Result<BundleVerifyReport, CliError> {
     let bytes = read_bundle(path)?;
     let mut bundle: TraceBundle =
         serde_json::from_slice(&bytes).map_err(|source| CliError::TraceBundleDecode {
@@ -494,7 +558,7 @@ fn build_bundle_report(path: &Path, expect: Option<&str>) -> Result<BundleVerify
     turns.sort_by(|left, right| left.turn_id.cmp(&right.turn_id));
 
     let computed_digest = if recomputed.len() == bundle.turns.len() {
-        if bundle.bundle_version == BUNDLE_VERSION_V2 {
+        if matches!(bundle.bundle_version, BUNDLE_VERSION_V2 | BUNDLE_VERSION_V3) {
             let live: Vec<(TurnId, String)> = recomputed
                 .iter()
                 .map(|trace| (trace.turn_id().clone(), trace.digest().to_owned()))
@@ -542,12 +606,28 @@ fn build_bundle_report(path: &Path, expect: Option<&str>) -> Result<BundleVerify
         }
     }
 
+    let expected_signature = SignaturePayload::bundle(
+        bundle.bundle_format.clone(),
+        bundle.bundle_version,
+        bundle.aggregate_digest.clone(),
+        u64::try_from(bundle.turns.len()).unwrap_or(u64::MAX),
+        u64::try_from(bundle.tombstones.len()).unwrap_or(u64::MAX),
+    );
+    let (signature_reports, signature_problems) = verify_bundle_signatures(
+        &bundle,
+        &expected_signature,
+        detached_signatures,
+        trust,
+        require_signature,
+    )?;
+    problems.extend(signature_problems);
+
     let summary = summarize(&turns);
     Ok(BundleVerifyReport {
-        report_version: if bundle.bundle_version == BUNDLE_VERSION_V2 {
-            2
-        } else {
-            REPORT_VERSION
+        report_version: match bundle.bundle_version {
+            BUNDLE_VERSION_V3 => 3,
+            BUNDLE_VERSION_V2 => 2,
+            _ => REPORT_VERSION,
         },
         bundle_format: bundle.bundle_format.clone(),
         bundle: BundleSummary {
@@ -558,7 +638,104 @@ fn build_bundle_report(path: &Path, expect: Option<&str>) -> Result<BundleVerify
         },
         turns,
         summary,
+        signatures: signature_reports,
     })
+}
+
+/// Verifies embedded and detached bundle signatures.
+fn verify_bundle_signatures(
+    bundle: &TraceBundle,
+    expected: &SignaturePayload,
+    detached: &[PathBuf],
+    trust: &TrustOptions,
+    require_signature: bool,
+) -> Result<(Vec<SignatureReport>, Vec<TraceProblem>), CliError> {
+    let trust_store = match trust {
+        TrustOptions::None => None,
+        TrustOptions::PublicKey(path) => Some(TrustStore::from_public_key(path)?),
+        TrustOptions::Directory(path) => Some(TrustStore::from_dir(path)?),
+    };
+    let mut envelopes = bundle.signatures.clone();
+    for path in detached {
+        envelopes.push(SignatureEnvelope::load(path)?);
+    }
+    if envelopes.is_empty() {
+        let mut reports = Vec::new();
+        if require_signature {
+            reports.push(SignatureReport {
+                status: "missing".to_owned(),
+                key_id: "none".to_owned(),
+                signed_at: "none".to_owned(),
+                message: Some(
+                    "the bundle is unsigned and --require-signature was given".to_owned(),
+                ),
+            });
+            return Ok((
+                reports,
+                vec![TraceProblem::new(
+                    None,
+                    "signature_required",
+                    "the bundle has no embedded or detached signature".to_owned(),
+                )],
+            ));
+        }
+        reports.push(SignatureReport {
+            status: "unsigned".to_owned(),
+            key_id: "none".to_owned(),
+            signed_at: "none".to_owned(),
+            message: Some("the bundle carries no signature".to_owned()),
+        });
+        return Ok((reports, Vec::new()));
+    }
+
+    let mut reports = Vec::with_capacity(envelopes.len());
+    let mut any_valid = false;
+    for envelope in &envelopes {
+        let mut result = SignatureReport {
+            status: "invalid".to_owned(),
+            key_id: envelope.key_id().to_owned(),
+            signed_at: envelope.signed_at().to_owned(),
+            message: None,
+        };
+        if envelope.payload() != expected {
+            result.message = Some(
+                "the signature subject does not match this bundle's aggregate digest and counts"
+                    .to_owned(),
+            );
+        } else if let Some(store) = &trust_store {
+            match envelope.verify(store) {
+                Ok(()) => {
+                    result.status = "valid".to_owned();
+                    any_valid = true;
+                }
+                Err(crate::trace_sign::SignatureError::Untrusted(key)) => {
+                    result.status = "untrusted".to_owned();
+                    result.message = Some(format!("key `{key}` is not in the trust source"));
+                }
+                Err(error) => {
+                    result.status = "invalid".to_owned();
+                    result.message = Some(error.to_string());
+                }
+            }
+        } else {
+            result.status = "untrusted".to_owned();
+            result.message = Some(
+                "no --public-key or --trust-dir was supplied; the signature was not trusted"
+                    .to_owned(),
+            );
+        }
+        reports.push(result);
+    }
+
+    let mut problems = Vec::new();
+    if !any_valid {
+        problems.push(TraceProblem::new(
+            None,
+            "signature_invalid",
+            "no supplied bundle signature verified against the aggregate digest".to_owned(),
+        ));
+    }
+    Ok((reports, problems))
 }
 
 /// Verifies one reconstructed trace against the bundle's semantic evidence.
@@ -640,9 +817,26 @@ fn validate_bundle(bundle: &TraceBundle) -> Result<(), CliError> {
                     message: "a v1 bundle must not contain tombstones".to_owned(),
                 });
             }
+            if !bundle.signatures.is_empty() {
+                return Err(CliError::TraceBundleInvalid {
+                    message: "a v1 bundle must not contain signatures".to_owned(),
+                });
+            }
         }
         BUNDLE_VERSION_V2 => {
             if bundle.bundle_format != BUNDLE_FORMAT_V2 {
+                return Err(CliError::TraceBundleFormat {
+                    found: bundle.bundle_format.clone(),
+                });
+            }
+            if !bundle.signatures.is_empty() {
+                return Err(CliError::TraceBundleInvalid {
+                    message: "a v2 bundle must not contain signatures".to_owned(),
+                });
+            }
+        }
+        BUNDLE_VERSION_V3 => {
+            if bundle.bundle_format != BUNDLE_FORMAT_V3 {
                 return Err(CliError::TraceBundleFormat {
                     found: bundle.bundle_format.clone(),
                 });
@@ -651,7 +845,7 @@ fn validate_bundle(bundle: &TraceBundle) -> Result<(), CliError> {
         found => {
             return Err(CliError::TraceBundleVersion {
                 found,
-                supported: BUNDLE_VERSION_V2,
+                supported: BUNDLE_VERSION_V3,
             });
         }
     }
@@ -733,6 +927,12 @@ fn print_bundle_text(report: &BundleVerifyReport, path: &str) {
     }
     for problem in &report.bundle.problems {
         println!("  [{}] {}", problem.kind, problem.message);
+    }
+    for signature in &report.signatures {
+        println!("  signature {} {}", signature.status, signature.key_id);
+        if let Some(message) = &signature.message {
+            println!("    {message}");
+        }
     }
     print_verification_text(&report.turns, report.summary);
 }

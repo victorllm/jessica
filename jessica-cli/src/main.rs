@@ -1352,6 +1352,8 @@ fn parse_trace_export_args(
     let mut all = false;
     let mut out = None;
     let mut allow_open = false;
+    let mut sign = false;
+    let mut key = None;
 
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -1383,6 +1385,22 @@ fn parse_trace_export_args(
             }
             "--all" => all = true,
             "--allow-open" => allow_open = true,
+            "--sign" => sign = true,
+            "--key" => {
+                let path = args.next().ok_or_else(|| CliError::InvalidTraceCommand {
+                    message: "`trace export --key` requires a path".to_owned(),
+                })?;
+                set_once(&mut key, PathBuf::from(path), "--key")?;
+            }
+            _ if arg.starts_with("--key=") => {
+                let path = arg
+                    .strip_prefix("--key=")
+                    .filter(|path| !path.is_empty())
+                    .ok_or_else(|| CliError::InvalidTraceCommand {
+                        message: "`trace export --key` requires a path".to_owned(),
+                    })?;
+                set_once(&mut key, PathBuf::from(path), "--key")?;
+            }
             _ => {
                 return Err(CliError::InvalidTraceCommand {
                     message: format!("unexpected `trace export` argument `{arg}`"),
@@ -1405,10 +1423,23 @@ fn parse_trace_export_args(
         _ => return Err(CliError::MissingTraceSelection),
     };
     let out = out.ok_or(CliError::MissingTraceExportOut)?;
+    if !sign && key.is_some() {
+        return Err(CliError::InvalidTraceCommand {
+            message: "`trace export --key` requires `--sign`".to_owned(),
+        });
+    }
+    let sign = if sign {
+        Some(key.ok_or_else(|| CliError::InvalidTraceCommand {
+            message: "`trace export --sign` requires --key <path>".to_owned(),
+        })?)
+    } else {
+        None
+    };
     Ok(Some(TraceCommand::Export {
         selection,
         out,
         allow_open,
+        sign,
     }))
 }
 
@@ -1424,6 +1455,10 @@ fn parse_trace_verify_bundle_args(
     let mut json = false;
     let mut allow_open = false;
     let mut expect = None;
+    let mut signatures = Vec::new();
+    let mut public_key = None;
+    let mut trust_dir = None;
+    let mut require_signature = false;
 
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -1463,6 +1498,52 @@ fn parse_trace_verify_bundle_args(
                     message: "`--replay` is not supported with `trace verify-bundle`".to_owned(),
                 });
             }
+            "--require-signature" => require_signature = true,
+            "--signature" => {
+                let path = args.next().ok_or_else(|| CliError::InvalidTraceCommand {
+                    message: "`--signature` requires a path".to_owned(),
+                })?;
+                signatures.push(PathBuf::from(path));
+            }
+            _ if arg.starts_with("--signature=") => {
+                let path = arg
+                    .strip_prefix("--signature=")
+                    .filter(|path| !path.is_empty())
+                    .ok_or_else(|| CliError::InvalidTraceCommand {
+                        message: "`--signature` requires a path".to_owned(),
+                    })?;
+                signatures.push(PathBuf::from(path));
+            }
+            "--public-key" => {
+                let path = args.next().ok_or_else(|| CliError::InvalidTraceCommand {
+                    message: "`--public-key` requires a path".to_owned(),
+                })?;
+                set_once(&mut public_key, PathBuf::from(path), "--public-key")?;
+            }
+            _ if arg.starts_with("--public-key=") => {
+                let path = arg
+                    .strip_prefix("--public-key=")
+                    .filter(|path| !path.is_empty())
+                    .ok_or_else(|| CliError::InvalidTraceCommand {
+                        message: "`--public-key` requires a path".to_owned(),
+                    })?;
+                set_once(&mut public_key, PathBuf::from(path), "--public-key")?;
+            }
+            "--trust-dir" => {
+                let path = args.next().ok_or_else(|| CliError::InvalidTraceCommand {
+                    message: "`--trust-dir` requires a path".to_owned(),
+                })?;
+                set_once(&mut trust_dir, PathBuf::from(path), "--trust-dir")?;
+            }
+            _ if arg.starts_with("--trust-dir=") => {
+                let path = arg
+                    .strip_prefix("--trust-dir=")
+                    .filter(|path| !path.is_empty())
+                    .ok_or_else(|| CliError::InvalidTraceCommand {
+                        message: "`--trust-dir` requires a path".to_owned(),
+                    })?;
+                set_once(&mut trust_dir, PathBuf::from(path), "--trust-dir")?;
+            }
             _ => {
                 return Err(CliError::InvalidTraceCommand {
                     message: format!("unexpected `trace verify-bundle` argument `{arg}`"),
@@ -1471,12 +1552,26 @@ fn parse_trace_verify_bundle_args(
         }
     }
 
+    if public_key.is_some() && trust_dir.is_some() {
+        return Err(CliError::InvalidTraceCommand {
+            message: "`--public-key` cannot be combined with `--trust-dir`".to_owned(),
+        });
+    }
+    let trust = match (public_key, trust_dir) {
+        (Some(path), None) => TrustOptions::PublicKey(path),
+        (None, Some(path)) => TrustOptions::Directory(path),
+        (None, None) => TrustOptions::None,
+        (Some(_), Some(_)) => unreachable!("the conflict was rejected above"),
+    };
     let bundle = bundle.ok_or(CliError::MissingTraceBundle)?;
     Ok(Some(TraceCommand::VerifyBundle {
         bundle,
         json,
         allow_open,
         expect,
+        signatures,
+        trust,
+        require_signature,
     }))
 }
 
@@ -1977,9 +2072,9 @@ fn print_trace_usage() {
          \x20      jessica [--config <path>] trace digest --all --include-pruned --sign --key <private-key> --signature-out <path> [--json] [--force]\n\
          \x20      jessica [--config <path>] trace sign --turn <turn_id> --key <private-key> [--out <path>] [--force]\n\
          \x20      jessica [--config <path>] trace sign --all --key <private-key> [--out <path>] [--force]\n\
-         \x20      jessica [--config <path>] trace export --turn <turn_id> --out <path>\n\
-         \x20      jessica [--config <path>] trace export --all --out <path> [--allow-open]\n\
-         \x20      jessica trace verify-bundle --bundle <path> [--json] [--allow-open] [--expect <digest>]\n\
+         \x20      jessica [--config <path>] trace export --turn <turn_id> --out <path> [--sign --key <private-key>]\n\
+         \x20      jessica [--config <path>] trace export --all --out <path> [--allow-open] [--sign --key <private-key>]\n\
+         \x20      jessica trace verify-bundle --bundle <path> [--json] [--allow-open] [--expect <digest>] [--signature <path>] [--public-key <path>|--trust-dir <dir>] [--require-signature]\n\
          \x20      jessica [--config <path>] trace prune (--older-than <duration> | --keep <n> | --max-bytes <n>) [--dry-run] [--yes] [--json] [--reason <text>]\n\
          \x20      jessica [--config <path>] trace forget (--turn <turn_id> | --session <session_id>) --reason <text> [--dry-run] [--yes] [--json]\n\
          \x20      jessica [--config <path>] trace keygen --out <private-key> [--force]\n\
@@ -2638,6 +2733,8 @@ mod tests {
                 selection: TraceSelection::Turn("turn-a".to_owned()),
                 out: PathBuf::from("evidence.json"),
                 allow_open: false,
+
+                sign: None,
             })
         );
 
@@ -2653,6 +2750,8 @@ mod tests {
                 selection: TraceSelection::All,
                 out: PathBuf::from("all.json"),
                 allow_open: true,
+
+                sign: None,
             })
         );
     }
@@ -2677,6 +2776,10 @@ mod tests {
                 json: true,
                 allow_open: true,
                 expect: Some(lowercase.clone()),
+
+                signatures: Vec::new(),
+                trust: TrustOptions::None,
+                require_signature: false,
             })
         );
 
@@ -2692,6 +2795,10 @@ mod tests {
                 json: false,
                 allow_open: false,
                 expect: Some(lowercase),
+
+                signatures: Vec::new(),
+                trust: TrustOptions::None,
+                require_signature: false,
             })
         );
     }

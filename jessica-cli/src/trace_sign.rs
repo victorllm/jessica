@@ -329,6 +329,30 @@ impl SignaturePayload {
         }
     }
 
+    /// Builds a bundle aggregate-digest payload.
+    pub(crate) fn bundle(
+        bundle_format: impl Into<String>,
+        bundle_version: u32,
+        aggregate_digest: impl Into<String>,
+        turns: u64,
+        tombstones: u64,
+    ) -> Self {
+        Self {
+            kind: "bundle".to_owned(),
+            turn_id: None,
+            digest_format: None,
+            digest: None,
+            entries: None,
+            live_turns: None,
+            pruned_turns: None,
+            bundle_format: Some(bundle_format.into()),
+            bundle_version: Some(bundle_version),
+            aggregate_digest: Some(aggregate_digest.into()),
+            turns: Some(turns),
+            tombstones: Some(tombstones),
+        }
+    }
+
     /// Builds a full-state lifecycle-digest payload.
     pub(crate) fn lifecycle(
         digest_format: impl Into<String>,
