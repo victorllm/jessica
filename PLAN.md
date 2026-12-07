@@ -3629,7 +3629,7 @@ Phase 14 优先级与拆分说明：
 | 15.3 | turn/digest CLI：`trace sign`、`trace verify --signature`、`trace digest --sign`、`--require-signature`、`--public-key`/`--trust-dir` | ☑（2026-12-07） |
 | 15.4 | bundle v3：嵌入签名、`trace export --sign`、`verify-bundle --require-signature`；v1/v2 仍可读，未签名证据标记 `unsigned` | ☑（2026-12-07） |
 | 15.5 | TSA 设计记录：RFC 3161、ASN.1、信任锚与网络失败语义；G4 未批准前不实现 | ☑（2026-12-07，仅设计） |
-| 15.6 | 全量验收并发布 v0.17.0 | ☑（2026-12-07，发布准备完成；远端发布待授权） |
+| 15.6 | 全量验收并发布 v0.17.0 | ☑（2026-12-07，已发布） |
 
 审批门：
 
@@ -3650,7 +3650,7 @@ Phase 14 优先级与拆分说明：
 
 15.5 完成记录（仅设计，G4 未批准）：`Arch.md` 20.9.1 记录 RFC 3161 `TimeStampReq`/`TimeStampResp` 的 ASN.1 形状、SHA-256 imprint 的精确输入（绑定签名与 canonical message）、CMS token 验证、显式 TSA 信任锚、EKU/有效期校验、`jessica.trace.timestamp.v1` envelope、HTTPS 超时/重试/无代理语义和“时间戳不可达不使 Ed25519 证据失效”的失败语义；G4 依赖候选 `der`/`x509-cert`/`cms` 与既有 `reqwest`，未修改 `Cargo.toml`、未写实现。
 
-15.6 完成记录（2026-12-07，发布准备完成；远端 tag/Release 待用户明确授权）：版本升至 `0.17.0`（根 `Cargo.toml` 与 `Cargo.lock`）；`CHANGELOG.md` 新增 v0.17.0；`README.md` 新增证据签名与 trust 章节并更新 bundle v3/unsigned 语义；`Arch.md` 状态快照升至 0.17.0，第 20 节标记 20.1–20.8 已落地、20.9.1 仅 G4 设计。验收：`cargo fmt --check` 通过；`cargo clippy --workspace --all-targets -- -D warnings` 通过；`cargo test --workspace --locked` 通过（1326 passed, 0 failed, 2 ignored）；engine 依赖树仅 core/harness/memory/runtime；`governed_turn` 示例通过（12 durable events）；`RUSTDOCFLAGS="-D warnings" cargo doc -p jessica-engine --no-deps` 通过。Release 构建：`cargo build --release --locked -p jessica-cli` 成功（1m07s），`target/release/jessica --version` 输出 `jessica 0.17.0`，本地二进制 sha256 `e1134767279dcffdc769532bb6e6ba593f179b75311326d7e68b08ac5a0f6975`。远端 tag/Release 尚未创建，等待用户明确授权。
+15.6 完成记录（2026-12-07，已发布）：版本升至 `0.17.0`（根 `Cargo.toml` 与 `Cargo.lock`）；`CHANGELOG.md` 新增 v0.17.0；`README.md` 新增证据签名与 trust 章节并更新 bundle v3/unsigned 语义；`Arch.md` 状态快照升至 0.17.0，第 20 节标记 20.1–20.8 已落地、20.9.1 仅 G4 设计。验收：`cargo fmt --check` 通过；`cargo clippy --workspace --all-targets -- -D warnings` 通过；`cargo test --workspace --locked` 通过（1326 passed, 0 failed, 2 ignored）；engine 依赖树仅 core/harness/memory/runtime；`governed_turn` 示例通过（12 durable events）；`RUSTDOCFLAGS="-D warnings" cargo doc -p jessica-engine --no-deps` 通过。Release 构建：`cargo build --release --locked -p jessica-cli` 成功（1m07s），`target/release/jessica --version` 输出 `jessica 0.17.0`，本地二进制 sha256 `e1134767279dcffdc769532bb6e6ba593f179b75311326d7e68b08ac5a0f6975`。远端发布（2026-12-07）：PR #65 合并（v0.16.1 发布记录，merge `649a7042a23f540853d1cb7fdd6cc72b6fa47945`）、PR #66 合并（15.1 设计，merge `88fd73228bcbadfae1fe9cac4a89843fd8723fb9`）、PR #67 合并（v0.17.0 实现，merge `4382d28b1d2fca459611bd71f1cb2e35c6f5f62d`）；PR #67 CI `47853544066` success（4m48s），main CI `47854702426` success。`git fetch`/`push` 因 GitHub 443/GnuTLS 不稳定失败，改用 GitHub API 创建 annotated tag `v0.17.0`（tag object `74beedeeb2385794f76d590af5b40f0de0f67aec`，指向 `4382d28`）；Release workflow `47855769985` success，Release 于 15:38:32 发布。资产：`jessica-linux-x86_64.tar.gz` 12,252,597 bytes，sha256 `ac9b6206170f367db950e5c8351629e52cf22209917bdbc13e22046530d2d8b6`；`.sha256` 94 bytes。Release notes 已替换为 CHANGELOG v0.17.0 段落。
 
 ---
 
