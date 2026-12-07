@@ -4787,6 +4787,11 @@ mod tests {
 
     fn delegation_config(allowed: &[&str], profile: CatalogProfile) -> EngineConfig {
         run_config(allowed, Vec::new(), 1_000_000)
+            .with_tools(ToolExecutionConfig {
+                timeout: Duration::from_secs(10),
+                max_args_bytes: None,
+                max_result_bytes: 1024,
+            })
             .with_catalog_profile(profile)
             .with_delegation(Some(DelegationLimits::default()))
     }

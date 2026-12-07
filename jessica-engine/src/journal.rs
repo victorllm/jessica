@@ -705,12 +705,27 @@ impl TurnJournal {
             child_session_id.clone(),
             call_id.to_owned(),
         );
-        let bracket = state.children.get_mut(&key).ok_or_else(|| {
-            format!(
-                "child session `{child_session_id}` for call `{call_id}` emitted an event \
-                 without a matching start"
-            )
-        })?;
+        let other_attempt = state
+            .children
+            .iter()
+            .find(|((_, child, call), _)| child == child_session_id && call == call_id)
+            .map(|((attempt, _, _), _)| *attempt);
+        let bracket = match state.children.get_mut(&key) {
+            Some(bracket) => bracket,
+            None => {
+                if let Some(other) = other_attempt {
+                    return Err(format!(
+                        "child session `{child_session_id}` emitted an event while attempt {} \
+                         was active instead of its parent attempt {other}",
+                        active_parent.attempt
+                    ));
+                }
+                return Err(format!(
+                    "child session `{child_session_id}` for call `{call_id}` emitted an event \
+                     without a matching start"
+                ));
+            }
+        };
         if bracket.parent_ended {
             return Err(format!(
                 "child session `{child_session_id}` for call `{call_id}` emitted an event \
