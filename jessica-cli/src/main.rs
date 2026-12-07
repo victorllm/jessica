@@ -8,6 +8,7 @@ mod acp_store;
 mod app;
 mod approval;
 mod config;
+mod data_lifecycle;
 mod delegation;
 mod engine_ports;
 mod governance;
@@ -39,6 +40,9 @@ use tokio::sync::watch;
 
 use crate::app::{CliError, CliRuntime, load_wasm_tools};
 use crate::config::{HarnessConfig, ReliabilityConfig as CliReliabilityConfig};
+use crate::data_lifecycle::{
+    DataCommand, DataForgetSelection, ForgetOptions, PruneOptions, run_command as run_data_command,
+};
 use crate::hot_reload::ConfigWatcher;
 use crate::memory::MemoryAssembly;
 use crate::policy_command::{PolicyCommand, run_policy_command};
@@ -189,6 +193,19 @@ async fn run() -> RunOutcome {
             // listener; an audit must not change the evidence.
             let result: Result<Option<SessionEndReason>, CliError> = async {
                 run_trace_command(&config, &root, command).await?;
+                Ok(None)
+            }
+            .await;
+            RunOutcome {
+                result,
+                signal: None,
+            }
+        }
+        Mode::Data { command } => {
+            // Data lifecycle commands are offline and never initialize a
+            // provider, wasm tool, memory recall path, or turn loop.
+            let result: Result<Option<SessionEndReason>, CliError> = async {
+                run_data_command(&config, &root, command).await?;
                 Ok(None)
             }
             .await;
@@ -455,6 +472,11 @@ enum Mode {
         /// Parsed trace command.
         command: TraceCommand,
     },
+    /// Runs one cross-store data-lifecycle command.
+    Data {
+        /// Parsed data command.
+        command: DataCommand,
+    },
     /// Prints the effective resolved configuration as JSON.
     Config,
     /// Serves stable ACP v1 over stdin/stdout.
@@ -547,6 +569,15 @@ fn parse_args_from(mut args: impl Iterator<Item = String>) -> Result<Option<Opti
                 return Ok(Some(Options {
                     config,
                     mode: Mode::Policy { command },
+                }));
+            }
+            "data" if resume.is_none() && prompt_parts.is_empty() => {
+                let Some(command) = parse_data_args(args)? else {
+                    return Ok(None);
+                };
+                return Ok(Some(Options {
+                    config,
+                    mode: Mode::Data { command },
                 }));
             }
             "trace" if resume.is_none() && prompt_parts.is_empty() => {
@@ -2059,6 +2090,251 @@ fn print_skill_usage() {
          \n\
          Review commands require `[skills] enabled = true`. They never call the\n\
          model, load wasm tools, or use the network."
+    );
+}
+
+/// Parses the arguments following the `data` subcommand.
+fn parse_data_args(
+    mut args: impl Iterator<Item = String>,
+) -> Result<Option<DataCommand>, CliError> {
+    let Some(subcommand) = args.next() else {
+        print_data_usage();
+        return Err(CliError::InvalidDataCommand {
+            message: "missing subcommand; expected `forget`".to_owned(),
+        });
+    };
+    if subcommand == "--help" || subcommand == "-h" {
+        print_data_usage();
+        return Ok(None);
+    }
+    match subcommand.as_str() {
+        "forget" => parse_data_forget_args(args),
+        "prune" => parse_data_prune_args(args),
+        other => Err(CliError::InvalidDataCommand {
+            message: format!("unknown `data` subcommand `{other}`; expected `forget` or `prune`"),
+        }),
+    }
+}
+
+/// Parses the arguments following `data forget`.
+fn parse_data_forget_args(
+    mut args: impl Iterator<Item = String>,
+) -> Result<Option<DataCommand>, CliError> {
+    let mut session = None;
+    let mut artifact = None;
+    let mut reason = None;
+    let mut dry_run = false;
+    let mut yes = false;
+    let mut json = false;
+    let mut operation = None;
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--help" | "-h" => {
+                print_data_usage();
+                return Ok(None);
+            }
+            "--session" => {
+                let value = args.next().ok_or_else(|| CliError::InvalidDataCommand {
+                    message: "`--session` requires an id".to_owned(),
+                })?;
+                set_once(&mut session, value, "--session")?;
+            }
+            _ if arg.starts_with("--session=") => {
+                let value = arg
+                    .strip_prefix("--session=")
+                    .filter(|value| !value.is_empty())
+                    .ok_or_else(|| CliError::InvalidDataCommand {
+                        message: "`--session` requires an id".to_owned(),
+                    })?;
+                set_once(&mut session, value.to_owned(), "--session")?;
+            }
+            "--artifact" => {
+                let value = args.next().ok_or_else(|| CliError::InvalidDataCommand {
+                    message: "`--artifact` requires a digest".to_owned(),
+                })?;
+                set_once(&mut artifact, value, "--artifact")?;
+            }
+            _ if arg.starts_with("--artifact=") => {
+                let value = arg
+                    .strip_prefix("--artifact=")
+                    .filter(|value| !value.is_empty())
+                    .ok_or_else(|| CliError::InvalidDataCommand {
+                        message: "`--artifact` requires a digest".to_owned(),
+                    })?;
+                set_once(&mut artifact, value.to_owned(), "--artifact")?;
+            }
+            "--reason" => {
+                let value = args.next().ok_or_else(|| CliError::InvalidDataCommand {
+                    message: "`--reason` requires a value".to_owned(),
+                })?;
+                set_once(&mut reason, value, "--reason")?;
+            }
+            _ if arg.starts_with("--reason=") => {
+                let value = arg
+                    .strip_prefix("--reason=")
+                    .filter(|value| !value.is_empty())
+                    .ok_or_else(|| CliError::InvalidDataCommand {
+                        message: "`--reason` requires a value".to_owned(),
+                    })?;
+                set_once(&mut reason, value.to_owned(), "--reason")?;
+            }
+            "--operation" => {
+                let value = args.next().ok_or_else(|| CliError::InvalidDataCommand {
+                    message: "`--operation` requires an id".to_owned(),
+                })?;
+                set_once(&mut operation, value, "--operation")?;
+            }
+            _ if arg.starts_with("--operation=") => {
+                let value = arg
+                    .strip_prefix("--operation=")
+                    .filter(|value| !value.is_empty())
+                    .ok_or_else(|| CliError::InvalidDataCommand {
+                        message: "`--operation` requires an id".to_owned(),
+                    })?;
+                set_once(&mut operation, value.to_owned(), "--operation")?;
+            }
+            "--dry-run" => dry_run = true,
+            "--yes" => yes = true,
+            "--json" => json = true,
+            _ => {
+                return Err(CliError::InvalidDataCommand {
+                    message: format!("unexpected `data forget` argument `{arg}`"),
+                });
+            }
+        }
+    }
+    let selection = match (session, artifact) {
+        (Some(session), None) => DataForgetSelection::Session(session),
+        (None, Some(artifact)) => DataForgetSelection::Artifact(artifact),
+        (None, None) => {
+            return Err(CliError::InvalidDataCommand {
+                message: "`data forget` requires either --session or --artifact".to_owned(),
+            });
+        }
+        (Some(_), Some(_)) => {
+            return Err(CliError::InvalidDataCommand {
+                message: "`data forget` accepts either --session or --artifact, not both"
+                    .to_owned(),
+            });
+        }
+    };
+    let reason = reason.ok_or_else(|| CliError::InvalidDataCommand {
+        message: "`data forget` requires --reason".to_owned(),
+    })?;
+    Ok(Some(DataCommand::Forget(ForgetOptions {
+        selection,
+        reason,
+        dry_run,
+        yes,
+        json,
+        operation,
+    })))
+}
+
+/// Parses the arguments following `data prune`.
+fn parse_data_prune_args(
+    mut args: impl Iterator<Item = String>,
+) -> Result<Option<DataCommand>, CliError> {
+    let mut memory = false;
+    let mut skills = false;
+    let mut acp = false;
+    let mut artifacts = false;
+    let mut older_than_ms = None;
+    let mut dry_run = false;
+    let mut yes = false;
+    let mut json = false;
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--help" | "-h" => {
+                print_data_usage();
+                return Ok(None);
+            }
+            "--memory" => memory = true,
+            "--skills" => skills = true,
+            "--acp" => acp = true,
+            "--artifacts" => artifacts = true,
+            "--older-than" => {
+                let value = args.next().ok_or_else(|| CliError::InvalidDataCommand {
+                    message: "`--older-than` requires a duration".to_owned(),
+                })?;
+                set_once(
+                    &mut older_than_ms,
+                    parse_duration_ms(&value)?,
+                    "--older-than",
+                )?;
+            }
+            _ if arg.starts_with("--older-than=") => {
+                let value = arg
+                    .strip_prefix("--older-than=")
+                    .filter(|value| !value.is_empty())
+                    .ok_or_else(|| CliError::InvalidDataCommand {
+                        message: "`--older-than` requires a duration".to_owned(),
+                    })?;
+                set_once(
+                    &mut older_than_ms,
+                    parse_duration_ms(value)?,
+                    "--older-than",
+                )?;
+            }
+            "--dry-run" => dry_run = true,
+            "--yes" => yes = true,
+            "--json" => json = true,
+            _ => {
+                return Err(CliError::InvalidDataCommand {
+                    message: format!("unexpected `data prune` argument `{arg}`"),
+                });
+            }
+        }
+    }
+    if !(memory || skills || acp || artifacts) {
+        return Err(CliError::InvalidDataCommand {
+            message:
+                "`data prune` requires at least one of --memory, --skills, --acp, or --artifacts"
+                    .to_owned(),
+        });
+    }
+    if (memory || skills || acp) && older_than_ms.is_none() {
+        return Err(CliError::InvalidDataCommand {
+            message: "`data prune --memory/--skills/--acp` requires --older-than".to_owned(),
+        });
+    }
+    Ok(Some(DataCommand::Prune(PruneOptions {
+        memory,
+        skills,
+        acp,
+        artifacts,
+        older_than_ms,
+        dry_run,
+        yes,
+        json,
+    })))
+}
+
+/// Prints the `data` usage text.
+fn print_data_usage() {
+    println!(
+        "Usage: jessica [--config <path>] data forget --session <id> --reason <text> [--dry-run] [--yes] [--json] [--operation <id>]\n\
+         \x20      jessica [--config <path>] data forget --artifact <sha256:digest> --reason <text> [--dry-run] [--yes] [--json] [--operation <id>]\n\
+         \x20      jessica [--config <path>] data prune (--memory|--skills|--acp) --older-than <duration> [--dry-run] [--yes] [--json]\n\
+         \x20      jessica [--config <path>] data prune --artifacts [--dry-run] [--yes] [--json]\n\
+         \n\
+         Deletes one session's trace/legacy, memory, skills, terminal skill\n\
+         jobs, and ACP index with append-only receipts, or deletes one\n\
+         content-addressed artifact by digest. Trace evidence is deleted last.\n\
+         Non-dry-run deletion requires --yes. Artifacts are not session-scoped.\n\
+         \n\
+         --session <id>   Delete all stores owned by one session\n\
+         --artifact <d>   Delete one artifact data file and sidecar\n\
+         --reason <text>  Required, non-empty deletion reason\n\
+         --operation <id> Reuse a 32-lowercase-hex operation id\n\
+         --dry-run        Print the plan without writing\n\
+         --yes            Confirm non-dry-run deletion\n\
+         --json           Emit the stable JSON report\n\
+         --memory         Prune memory entries older than --older-than\n\
+         --skills         Prune live skills older than --older-than\n\
+         --acp            Prune ACP indexes older than --older-than\n\
+         --artifacts      Run the configured artifact retention/byte cleanup\n\
+         --older-than <d> Age cutoff for memory/skills/ACP"
     );
 }
 

@@ -564,6 +564,52 @@ impl MemoryLog {
         Ok(())
     }
 
+    /// Counts live entries for `session` across all workspace scopes.
+    pub fn count_live_for_session(&self, session: &SessionId) -> Result<u64, MemoryLogError> {
+        let count: i64 = self
+            .connection
+            .query_row(
+                "SELECT COUNT(*) FROM memory_entries                  WHERE session_id = ?1 AND deleted_at IS NULL",
+                [session.as_str()],
+                |row| row.get(0),
+            )
+            .map_err(MemoryLogError::Query)?;
+        u64::try_from(count)
+            .map_err(|_| MemoryLogError::Query(rusqlite::Error::IntegralValueOutOfRange(0, count)))
+    }
+
+    /// Counts live entries created before `cutoff`.
+    pub fn count_live_before(&self, cutoff: Timestamp) -> Result<u64, MemoryLogError> {
+        let count: i64 = self
+            .connection
+            .query_row(
+                "SELECT COUNT(*) FROM memory_entries                  WHERE created_at < ?1 AND deleted_at IS NULL",
+                [cutoff.as_millis()],
+                |row| row.get(0),
+            )
+            .map_err(MemoryLogError::Query)?;
+        u64::try_from(count)
+            .map_err(|_| MemoryLogError::Query(rusqlite::Error::IntegralValueOutOfRange(0, count)))
+    }
+
+    /// Soft-deletes every live entry created before `cutoff`.
+    pub fn soft_delete_before(&mut self, cutoff: Timestamp) -> Result<usize, MemoryLogError> {
+        let transaction = self
+            .connection
+            .transaction()
+            .map_err(|source| MemoryLogError::Prune { source })?;
+        let changed = transaction
+            .execute(
+                "UPDATE memory_entries SET deleted_at = ?1                  WHERE created_at < ?2 AND deleted_at IS NULL",
+                params![cutoff.as_millis(), cutoff.as_millis()],
+            )
+            .map_err(|source| MemoryLogError::Prune { source })?;
+        transaction
+            .commit()
+            .map_err(|source| MemoryLogError::Prune { source })?;
+        Ok(changed)
+    }
+
     /// Soft-deletes every live entry for `session` at `deleted_at`.
     ///
     /// The update is one transaction over all workspace scopes. The rows and
@@ -818,6 +864,13 @@ pub enum MemoryLogError {
     Delete {
         /// Requested row id.
         id: i64,
+        /// Underlying SQLite error.
+        #[source]
+        source: rusqlite::Error,
+    },
+    /// A retention soft deletion failed.
+    #[error("failed to prune memory entries: {source}")]
+    Prune {
         /// Underlying SQLite error.
         #[source]
         source: rusqlite::Error,

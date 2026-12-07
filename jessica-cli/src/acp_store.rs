@@ -725,6 +725,60 @@ pub(crate) enum AcpLoadError {
 /// This is the offline data-lifecycle path: it never opens the event store and
 /// never creates a missing state directory. The caller must ensure no live ACP
 /// process is using the directory. Returns whether an index was removed.
+/// Returns whether an ACP index exists without creating the state directory.
+#[allow(dead_code)] // wired into `data forget` in 16.3.
+pub(crate) async fn index_exists_if_present(
+    state_dir: &Path,
+    session_id: &str,
+    max_turns: usize,
+) -> Result<bool, AcpStoreError> {
+    let Some(store) = AcpSessionStore::open_existing(state_dir.to_path_buf(), max_turns).await?
+    else {
+        return Ok(false);
+    };
+    store.exists(session_id).await
+}
+
+/// Counts ACP indexes updated before `cutoff_ms`.
+#[allow(dead_code)] // wired into `data prune` in 16.4.
+pub(crate) async fn count_indexes_before(
+    state_dir: &Path,
+    cutoff_ms: u64,
+    max_turns: usize,
+) -> Result<usize, AcpStoreError> {
+    let Some(store) = AcpSessionStore::open_existing(state_dir.to_path_buf(), max_turns).await?
+    else {
+        return Ok(0);
+    };
+    Ok(store
+        .list()
+        .await?
+        .into_iter()
+        .filter(|index| index.updated_at() < cutoff_ms)
+        .count())
+}
+
+/// Deletes ACP indexes updated before `cutoff_ms`, returning how many existed.
+#[allow(dead_code)] // wired into `data prune` in 16.4.
+pub(crate) async fn delete_indexes_before(
+    state_dir: &Path,
+    cutoff_ms: u64,
+    max_turns: usize,
+) -> Result<usize, AcpStoreError> {
+    let Some(store) = AcpSessionStore::open_existing(state_dir.to_path_buf(), max_turns).await?
+    else {
+        return Ok(0);
+    };
+    let indexes = store.list().await?;
+    let mut deleted = 0;
+    for index in indexes {
+        if index.updated_at() < cutoff_ms && store.delete(index.session_id()).await? {
+            deleted += 1;
+        }
+    }
+    Ok(deleted)
+}
+
 #[allow(dead_code)] // wired into `data forget` in 16.3.
 pub(crate) async fn delete_index_if_present(
     state_dir: &Path,
@@ -761,6 +815,53 @@ mod tests {
         tokio::fs::canonicalize(path)
             .await
             .expect("temporary directory must resolve")
+    }
+
+    #[tokio::test]
+    async fn prune_deletes_only_old_indexes_and_never_creates_directory() {
+        let directory = temp_dir("prune").await;
+        let store = AcpSessionStore::open(directory.clone(), 8)
+            .await
+            .expect("store must open");
+        store
+            .create_session("old", Path::new("/workspace/old"), 10)
+            .await
+            .expect("old index");
+        store
+            .create_session("new", Path::new("/workspace/new"), 20)
+            .await
+            .expect("new index");
+
+        assert_eq!(
+            delete_indexes_before(&directory, 15, 8)
+                .await
+                .expect("first prune"),
+            1
+        );
+        let remaining = store.list().await.expect("list");
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].session_id(), "new");
+        assert_eq!(
+            delete_indexes_before(&directory, 100, 8)
+                .await
+                .expect("second prune"),
+            1
+        );
+        assert_eq!(
+            delete_indexes_before(&directory, 100, 8)
+                .await
+                .expect("idempotent prune"),
+            0
+        );
+
+        let missing = directory.join("missing");
+        assert_eq!(
+            delete_indexes_before(&missing, 100, 8)
+                .await
+                .expect("missing directory"),
+            0
+        );
+        assert!(!missing.exists(), "prune must not create a state directory");
     }
 
     #[tokio::test]

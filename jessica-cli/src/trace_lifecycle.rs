@@ -385,6 +385,15 @@ fn plan_prune(
 }
 
 fn plan_forget(database: &Path, selection: &ForgetSelection) -> Result<ForgetPlan, CliError> {
+    plan_forget_with(database, selection, false)
+}
+
+/// Plans a `trace forget`, optionally treating a missing session as absent.
+fn plan_forget_with(
+    database: &Path,
+    selection: &ForgetSelection,
+    allow_missing_session: bool,
+) -> Result<ForgetPlan, CliError> {
     let store = EventStore::open_audit(database)?;
     let turn_ids = match selection {
         ForgetSelection::Turn(turn_id) => vec![TurnId::new(turn_id.clone())],
@@ -403,6 +412,9 @@ fn plan_forget(database: &Path, selection: &ForgetSelection) -> Result<ForgetPla
                         already_sessions: vec![session_id.clone()],
                         ..ForgetPlan::default()
                     });
+                }
+                if allow_missing_session {
+                    return Ok(ForgetPlan::default());
                 }
                 return Err(CliError::TraceForgetFailed {
                     summary: format!("no traced turn references session `{session_id}`"),
@@ -758,4 +770,94 @@ fn now_millis() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|elapsed| i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX))
         .unwrap_or(0)
+}
+
+/// Summary of the trace slice of a `data forget` operation.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct DataTracePlan {
+    /// Closed turns that would be deleted.
+    pub(crate) turns: u64,
+    /// Payload bytes that would be released.
+    pub(crate) bytes: u64,
+    /// Whether the session's trace evidence is already absent.
+    pub(crate) already_absent: bool,
+}
+
+/// Plans the trace slice of `data forget --session` without writing.
+pub(crate) fn plan_forget_data(
+    database: &Path,
+    session_id: &str,
+) -> Result<DataTracePlan, CliError> {
+    let plan = plan_forget_with(
+        database,
+        &ForgetSelection::Session(session_id.to_owned()),
+        true,
+    )?;
+    if !plan.already_sessions.is_empty() || plan.selected.is_empty() {
+        return Ok(DataTracePlan {
+            already_absent: true,
+            ..DataTracePlan::default()
+        });
+    }
+    Ok(DataTracePlan {
+        turns: u64::try_from(plan.selected.len()).unwrap_or(u64::MAX),
+        bytes: plan.selected.iter().map(|turn| turn.bytes).sum(),
+        already_absent: false,
+    })
+}
+
+/// Deletes the trace slice of `data forget --session` and returns its summary.
+pub(crate) fn forget_data(
+    database: &Path,
+    session_id: &str,
+    reason: &str,
+    removed_at: Timestamp,
+) -> Result<DataTracePlan, CliError> {
+    let plan = plan_forget_with(
+        database,
+        &ForgetSelection::Session(session_id.to_owned()),
+        true,
+    )?;
+    if !plan.already_sessions.is_empty() || plan.selected.is_empty() {
+        return Ok(DataTracePlan {
+            already_absent: true,
+            ..DataTracePlan::default()
+        });
+    }
+    let turns = plan
+        .selected
+        .iter()
+        .map(|turn| LifecycleTurnRequest {
+            turn_id: TurnId::new(turn.turn_id.clone()),
+            expected_digest: turn.digest.clone(),
+        })
+        .collect();
+    let request = ForgetRequest {
+        turns,
+        removed_at,
+        reason: reason.to_owned(),
+    };
+    let mut store = EventStore::open(database).map_err(|error| CliError::TraceForgetFailed {
+        summary: error.to_string(),
+    })?;
+    let report = store
+        .forget_turns(&request)
+        .map_err(|error| CliError::TraceForgetFailed {
+            summary: error.to_string(),
+        })?;
+    if report.forgotten.is_empty() {
+        return Ok(DataTracePlan {
+            already_absent: true,
+            ..DataTracePlan::default()
+        });
+    }
+    Ok(DataTracePlan {
+        turns: u64::try_from(report.forgotten.len()).unwrap_or(u64::MAX),
+        bytes: report
+            .forgotten
+            .iter()
+            .map(|turn| turn.released_bytes)
+            .sum(),
+        already_absent: false,
+    })
 }

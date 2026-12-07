@@ -510,6 +510,30 @@ pub(crate) enum CliError {
     /// An evidence signing, key, or trust-store operation failed.
     #[error("signature error: {0}")]
     Signature(#[from] crate::trace_sign::SignatureError),
+    /// `data` was requested without an event-store path.
+    #[error("`data` requires trace persistence (`[events].path`)")]
+    DataRequiresEventStore,
+    /// The event store required for lifecycle receipts does not exist.
+    #[error("event store `{path}` does not exist; data lifecycle receipts require it")]
+    DataEventStoreMissing {
+        /// Missing event-store path.
+        path: PathBuf,
+    },
+    /// A `data` argument was missing, unknown, or malformed.
+    #[error("invalid data command: {message}")]
+    InvalidDataCommand {
+        /// Human-readable parse failure.
+        message: String,
+    },
+    /// A data-lifecycle operation was refused or ended partial.
+    #[error("data lifecycle operation failed: {summary}")]
+    DataLifecycleFailed {
+        /// Stable failure summary.
+        summary: String,
+    },
+    /// The data-lifecycle report could not be serialized.
+    #[error("failed to serialize the data lifecycle report: {0}")]
+    DataReport(#[source] serde_json::Error),
     /// `trace` was requested while trace persistence was disabled.
     #[error("`trace` requires trace persistence (`profile.trace = \"strict\"`)")]
     TraceRequiresEventStore,

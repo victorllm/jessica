@@ -446,6 +446,23 @@ impl SkillLog {
             .map_err(|_| SkillJobError::Query(rusqlite::Error::IntegralValueOutOfRange(0, count)))
     }
 
+    /// Counts terminal (`done` or `failed`) jobs for `session`.
+    pub fn count_terminal_jobs_for_session(
+        &self,
+        session: &SessionId,
+    ) -> Result<u64, SkillJobError> {
+        let count: i64 = self
+            .connection()
+            .query_row(
+                "SELECT COUNT(*) FROM skill_jobs                  WHERE session_id = ?1 AND status IN ('done', 'failed')",
+                [session.as_str()],
+                |row| row.get(0),
+            )
+            .map_err(SkillJobError::Query)?;
+        u64::try_from(count)
+            .map_err(|_| SkillJobError::Query(rusqlite::Error::IntegralValueOutOfRange(0, count)))
+    }
+
     /// Deletes terminal (`done` or `failed`) jobs for `session`.
     ///
     /// Active jobs are deliberately left untouched; callers must check
