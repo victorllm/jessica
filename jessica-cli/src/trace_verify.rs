@@ -92,6 +92,13 @@ pub(crate) enum TraceCommand {
         /// Whether an existing signature file may be overwritten.
         force: bool,
     },
+    /// Audits head/event/chain consistency without repairing anything.
+    Audit {
+        /// Optional single-turn scope.
+        turn: Option<String>,
+        /// Whether to render the report as JSON.
+        json: bool,
+    },
     /// Exports selected verified traces as a portable evidence bundle.
     Export {
         /// Turn selection.
@@ -239,6 +246,9 @@ pub(crate) async fn run_command(
         } => {
             crate::trace_sign::run_sign(config, root, selection, include_pruned, &key, out, force)
                 .await
+        }
+        TraceCommand::Audit { turn, json } => {
+            crate::trace_audit::run(config, root, turn, json).await
         }
         TraceCommand::Export {
             selection,

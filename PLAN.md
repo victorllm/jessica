@@ -3697,7 +3697,7 @@ Phase 14 优先级与拆分说明：
 | Task | 内容 | 状态 |
 | --- | --- | --- |
 | 17.1 | 设计与契约：孤儿行分类、head/trace/chain 一致性、`jessica.trace.turnset.v1` digest、manifest 文件、bundle 原子写、CLI/退出码；仅文档 | ☑（2026-12-08） |
-| 17.2 | `jessica trace audit`：只读扫描孤儿 `trace_events`、缺失 head、head 无事件、chain 缺失/多余、head seq/closed 不一致、tombstone 冲突；文本/JSON；不修复 | ☐ |
+| 17.2 | `jessica trace audit`：只读扫描孤儿 `trace_events`、缺失 head、head 无事件、chain 缺失/多余、head seq/closed 不一致、tombstone 冲突；文本/JSON；不修复 | ☑（2026-12-08） |
 | 17.3 | Turn-set manifest：`trace export --all --manifest <path>` 生成排序清单与 turn-set digest；`verify-bundle --manifest` 检测遗漏/多余 turn；v1/v2/v3 bundle 均可读 | ☐ |
 | 17.4 | 原子 bundle/manifest 导出：同目录临时文件 + `create_new` + `fsync` + `rename`，0600，失败清理；不留部分验证通过的文件 | ☐ |
 | 17.5 | 文档、全量验收并发布 v0.19.0 | ☐ |
@@ -3712,6 +3712,8 @@ Phase 14 优先级与拆分说明：
 - v0.20.0 候选：Merkle/expected turn-set 对照、manifest 纳入签名 bundle、敏感字段报告、data lifecycle 收尾。
 
 17.1 完成记录（2026-12-08）：`Arch.md` 新增第 22 节「审计完整性与负证据（v0.19.0 设计稿）」，定义 head/trace/chain 不一致分类、`trace audit` 只读语义与退出码、`jessica.trace.turnset.v1` canonical digest、`jessica.trace.manifest.v1` 文件、`trace export --all --manifest` / `verify-bundle --manifest` 语义、原子导出顺序、安全边界与测试矩阵。未修改代码、`Cargo.toml`、schema 或冻结 API；17.2 起实现。
+
+17.2 完成记录（2026-12-08）：`jessica-memory` 新增只读 `audit` 模块与 `EventStore::audit_trace_integrity`/`trace_turn_known`，覆盖 orphan event turn、head 无事件、event/chain 缺失、head last_seq 与 closed 不一致、tombstone 冲突；详情按 `MAX_AUDIT_ROWS` 截断并标记。`jessica-cli` 新增 `trace audit [--turn] [--json]`，报告 `report_version:1`、scope/summary/findings，发现不一致退出 1，`--turn` 不存在报告 `turn_not_found`。测试：memory 3 个（clean/tombstone-only/多类不一致与 known），CLI e2e 1 个（clean、orphan、scope、missing turn）。未修改冻结 API/schema，未新增 crate。
 
 ---
 

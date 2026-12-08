@@ -525,6 +525,12 @@ pub(crate) enum CliError {
         /// Human-readable parse failure.
         message: String,
     },
+    /// `trace audit` found one or more consistency problems.
+    #[error("trace audit found inconsistencies: {summary}")]
+    TraceAuditFailed {
+        /// Stable finding count/summary.
+        summary: String,
+    },
     /// A data-lifecycle operation was refused or ended partial.
     #[error("data lifecycle operation failed: {summary}")]
     DataLifecycleFailed {

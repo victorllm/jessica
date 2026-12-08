@@ -19,6 +19,7 @@ mod policy_command;
 mod shutdown;
 mod skills;
 mod tools;
+mod trace_audit;
 mod trace_bundle;
 mod trace_digest;
 mod trace_lifecycle;
@@ -985,6 +986,7 @@ fn parse_trace_args(
 
     match subcommand.as_str() {
         "verify" => parse_trace_verify_args(args),
+        "audit" => parse_trace_audit_args(args),
         "digest" => parse_trace_digest_args(args),
         "sign" => parse_trace_sign_args(args),
         "export" => parse_trace_export_args(args),
@@ -995,10 +997,44 @@ fn parse_trace_args(
         "key" => parse_trace_key_args(args),
         other => Err(CliError::InvalidTraceCommand {
             message: format!(
-                "unknown subcommand `{other}`; expected verify, digest, sign, export, verify-bundle, prune, forget, keygen, or key"
+                "unknown subcommand `{other}`; expected verify, audit, digest, sign, export, verify-bundle, prune, forget, keygen, or key"
             ),
         }),
     }
+}
+
+/// Parses the arguments following `trace audit`.
+fn parse_trace_audit_args(
+    mut args: impl Iterator<Item = String>,
+) -> Result<Option<TraceCommand>, CliError> {
+    let mut turn = None;
+    let mut json = false;
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--help" | "-h" => {
+                print_trace_usage();
+                return Ok(None);
+            }
+            "--turn" => {
+                let id = args.next().ok_or(CliError::MissingTraceTurn)?;
+                set_trace_turn(&mut turn, id)?;
+            }
+            _ if arg.starts_with("--turn=") => {
+                let id = arg
+                    .strip_prefix("--turn=")
+                    .filter(|id| !id.is_empty())
+                    .ok_or(CliError::MissingTraceTurn)?;
+                set_trace_turn(&mut turn, id.to_owned())?;
+            }
+            "--json" => json = true,
+            _ => {
+                return Err(CliError::InvalidTraceCommand {
+                    message: format!("unexpected `trace audit` argument `{arg}`"),
+                });
+            }
+        }
+    }
+    Ok(Some(TraceCommand::Audit { turn, json }))
 }
 
 /// Parses the arguments following `trace verify`.
@@ -2342,6 +2378,7 @@ fn print_trace_usage() {
     println!(
         "Usage: jessica [--config <path>] trace verify --turn <turn_id> [--json] [--replay] [--expect <digest>]\n\
          \x20      jessica [--config <path>] trace verify --all [--json] [--allow-open] [--replay]\n\
+         \x20      jessica [--config <path>] trace audit [--turn <turn_id>] [--json]\n\
          \x20      jessica [--config <path>] trace digest --turn <turn_id> [--json]\n\
          \x20      jessica [--config <path>] trace digest --all [--json]\n\
          \x20      jessica [--config <path>] trace digest --turn <turn_id> --sign --key <private-key> --signature-out <path> [--json] [--force]\n\
