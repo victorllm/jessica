@@ -23,6 +23,7 @@ mod trace_audit;
 mod trace_bundle;
 mod trace_digest;
 mod trace_lifecycle;
+mod trace_manifest;
 mod trace_replay;
 mod trace_sign;
 mod trace_verify;
@@ -1421,6 +1422,7 @@ fn parse_trace_export_args(
     let mut allow_open = false;
     let mut sign = false;
     let mut key = None;
+    let mut manifest = None;
 
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -1453,6 +1455,21 @@ fn parse_trace_export_args(
             "--all" => all = true,
             "--allow-open" => allow_open = true,
             "--sign" => sign = true,
+            "--manifest" => {
+                let path = args.next().ok_or_else(|| CliError::InvalidTraceCommand {
+                    message: "`trace export --manifest` requires a path".to_owned(),
+                })?;
+                set_once(&mut manifest, PathBuf::from(path), "--manifest")?;
+            }
+            _ if arg.starts_with("--manifest=") => {
+                let path = arg
+                    .strip_prefix("--manifest=")
+                    .filter(|path| !path.is_empty())
+                    .ok_or_else(|| CliError::InvalidTraceCommand {
+                        message: "`trace export --manifest` requires a path".to_owned(),
+                    })?;
+                set_once(&mut manifest, PathBuf::from(path), "--manifest")?;
+            }
             "--key" => {
                 let path = args.next().ok_or_else(|| CliError::InvalidTraceCommand {
                     message: "`trace export --key` requires a path".to_owned(),
@@ -1490,6 +1507,11 @@ fn parse_trace_export_args(
         _ => return Err(CliError::MissingTraceSelection),
     };
     let out = out.ok_or(CliError::MissingTraceExportOut)?;
+    if manifest.is_some() && !all {
+        return Err(CliError::InvalidTraceCommand {
+            message: "`trace export --manifest` requires `--all`".to_owned(),
+        });
+    }
     if !sign && key.is_some() {
         return Err(CliError::InvalidTraceCommand {
             message: "`trace export --key` requires `--sign`".to_owned(),
@@ -1507,6 +1529,7 @@ fn parse_trace_export_args(
         out,
         allow_open,
         sign,
+        manifest,
     }))
 }
 
@@ -1526,6 +1549,7 @@ fn parse_trace_verify_bundle_args(
     let mut public_key = None;
     let mut trust_dir = None;
     let mut require_signature = false;
+    let mut manifest: Option<PathBuf> = None;
 
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -1566,6 +1590,21 @@ fn parse_trace_verify_bundle_args(
                 });
             }
             "--require-signature" => require_signature = true,
+            "--manifest" => {
+                let path = args.next().ok_or_else(|| CliError::InvalidTraceCommand {
+                    message: "`trace verify-bundle --manifest` requires a path".to_owned(),
+                })?;
+                set_once(&mut manifest, PathBuf::from(path), "--manifest")?;
+            }
+            _ if arg.starts_with("--manifest=") => {
+                let path = arg
+                    .strip_prefix("--manifest=")
+                    .filter(|path| !path.is_empty())
+                    .ok_or_else(|| CliError::InvalidTraceCommand {
+                        message: "`trace verify-bundle --manifest` requires a path".to_owned(),
+                    })?;
+                set_once(&mut manifest, PathBuf::from(path), "--manifest")?;
+            }
             "--signature" => {
                 let path = args.next().ok_or_else(|| CliError::InvalidTraceCommand {
                     message: "`--signature` requires a path".to_owned(),
@@ -1639,6 +1678,7 @@ fn parse_trace_verify_bundle_args(
         signatures,
         trust,
         require_signature,
+        manifest,
     }))
 }
 
@@ -2385,9 +2425,9 @@ fn print_trace_usage() {
          \x20      jessica [--config <path>] trace digest --all --include-pruned --sign --key <private-key> --signature-out <path> [--json] [--force]\n\
          \x20      jessica [--config <path>] trace sign --turn <turn_id> --key <private-key> [--out <path>] [--force]\n\
          \x20      jessica [--config <path>] trace sign --all --key <private-key> [--out <path>] [--force]\n\
-         \x20      jessica [--config <path>] trace export --turn <turn_id> --out <path> [--sign --key <private-key>]\n\
-         \x20      jessica [--config <path>] trace export --all --out <path> [--allow-open] [--sign --key <private-key>]\n\
-         \x20      jessica trace verify-bundle --bundle <path> [--json] [--allow-open] [--expect <digest>] [--signature <path>] [--public-key <path>|--trust-dir <dir>] [--require-signature]\n\
+         \x20      jessica [--config <path>] trace export --turn <turn_id> --out <path> [--sign --key <private-key>] [--manifest <path>]\n\
+         \x20      jessica [--config <path>] trace export --all --out <path> [--allow-open] [--sign --key <private-key>] [--manifest <path>]\n\
+         \x20      jessica trace verify-bundle --bundle <path> [--json] [--allow-open] [--expect <digest>] [--signature <path>] [--public-key <path>|--trust-dir <dir>] [--require-signature] [--manifest <path>]\n\
          \x20      jessica [--config <path>] trace prune (--older-than <duration> | --keep <n> | --max-bytes <n>) [--dry-run] [--yes] [--json] [--reason <text>]\n\
          \x20      jessica [--config <path>] trace forget (--turn <turn_id> | --session <session_id>) --reason <text> [--dry-run] [--yes] [--json]\n\
          \x20      jessica [--config <path>] trace keygen --out <private-key> [--force]\n\
@@ -2417,6 +2457,7 @@ fn print_trace_usage() {
          \x20                 aggregate digest (verify-bundle) to match 64 hex chars\n\
          --out <path>      Write the evidence bundle; an existing file is replaced\n\
          --bundle <path>   Read a portable evidence bundle for offline verification\n\
+         --manifest <path> Write/verify a detached turn-set manifest (export --all)\n\
          --signature <path>        Detached signature file; repeatable for verification\n\
          --public-key <path>       Trust exactly one public key file\n\
          --trust-dir <path>        Trust every public key in a directory\n\
@@ -3048,6 +3089,8 @@ mod tests {
                 allow_open: false,
 
                 sign: None,
+
+                manifest: None,
             })
         );
 
@@ -3065,6 +3108,8 @@ mod tests {
                 allow_open: true,
 
                 sign: None,
+
+                manifest: None,
             })
         );
     }
@@ -3093,6 +3138,8 @@ mod tests {
                 signatures: Vec::new(),
                 trust: TrustOptions::None,
                 require_signature: false,
+
+                manifest: None,
             })
         );
 
@@ -3112,6 +3159,8 @@ mod tests {
                 signatures: Vec::new(),
                 trust: TrustOptions::None,
                 require_signature: false,
+
+                manifest: None,
             })
         );
     }
