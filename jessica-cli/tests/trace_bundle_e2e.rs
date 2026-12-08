@@ -1219,3 +1219,83 @@ fn manifest_export_and_verification_detect_missing_and_extra_turns() {
         "a turn export must reject --manifest"
     );
 }
+
+#[test]
+fn export_is_atomic_and_cleans_temporary_files_on_failure() {
+    let temp = TempDir::new("atomic");
+    let database = temp.path.join("events.sqlite");
+    let mut store = EventStore::open(&database).expect("event store should open");
+    seed_closed_turn(&mut store, "turn-alpha", "session-alpha", 1_000);
+    drop(store);
+    let config = write_config(&temp, &database);
+    let directory = temp.path.join("exports");
+    std::fs::create_dir_all(&directory).expect("exports directory");
+    let bundle = directory.join("bundle.json");
+
+    let exported = run_export(&config, &["--all", "--out", path(&bundle)]);
+    assert!(
+        exported.status.success(),
+        "atomic export failed:\n{}",
+        String::from_utf8_lossy(&exported.stderr)
+    );
+    assert!(bundle.is_file());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        assert_eq!(
+            std::fs::metadata(&bundle)
+                .expect("bundle metadata")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+    }
+    assert!(
+        !temporary_files(&directory),
+        "successful export must not leave temporary files"
+    );
+
+    let target_directory = directory.join("target-is-a-directory");
+    std::fs::create_dir_all(&target_directory).expect("target directory");
+    let failed = run_export(&config, &["--all", "--out", path(&target_directory)]);
+    assert!(
+        !failed.status.success(),
+        "writing over a directory must fail"
+    );
+    assert!(target_directory.is_dir());
+    assert!(
+        !temporary_files(&directory),
+        "failed export must clean its temporary file"
+    );
+
+    let manifest_target = directory.join("manifest-is-a-directory");
+    std::fs::create_dir_all(&manifest_target).expect("manifest directory");
+    let manifest_bundle = directory.join("bundle-with-manifest.json");
+    let failed_manifest = run_export(
+        &config,
+        &[
+            "--all",
+            "--out",
+            path(&manifest_bundle),
+            "--manifest",
+            path(&manifest_target),
+        ],
+    );
+    assert!(
+        !failed_manifest.status.success(),
+        "manifest write over a directory must fail"
+    );
+    assert!(manifest_target.is_dir());
+    assert!(
+        !temporary_files(&directory),
+        "failed manifest write must clean its temporary file"
+    );
+}
+
+fn temporary_files(directory: &Path) -> bool {
+    std::fs::read_dir(directory)
+        .expect("read exports directory")
+        .filter_map(Result::ok)
+        .any(|entry| entry.file_name().to_string_lossy().contains(".tmp-"))
+}

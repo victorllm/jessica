@@ -3699,7 +3699,7 @@ Phase 14 优先级与拆分说明：
 | 17.1 | 设计与契约：孤儿行分类、head/trace/chain 一致性、`jessica.trace.turnset.v1` digest、manifest 文件、bundle 原子写、CLI/退出码；仅文档 | ☑（2026-12-08） |
 | 17.2 | `jessica trace audit`：只读扫描孤儿 `trace_events`、缺失 head、head 无事件、chain 缺失/多余、head seq/closed 不一致、tombstone 冲突；文本/JSON；不修复 | ☑（2026-12-08） |
 | 17.3 | Turn-set manifest：`trace export --all --manifest <path>` 生成排序清单与 turn-set digest；`verify-bundle --manifest` 检测遗漏/多余 turn；v1/v2/v3 bundle 均可读 | ☑（2026-12-08） |
-| 17.4 | 原子 bundle/manifest 导出：同目录临时文件 + `create_new` + `fsync` + `rename`，0600，失败清理；不留部分验证通过的文件 | ☐ |
+| 17.4 | 原子 bundle/manifest 导出：同目录临时文件 + `create_new` + `fsync` + `rename`，0600，失败清理；不留部分验证通过的文件 | ☑（2026-12-08） |
 | 17.5 | 文档、全量验收并发布 v0.19.0 | ☐ |
 
 范围约束：
@@ -3716,6 +3716,8 @@ Phase 14 优先级与拆分说明：
 17.2 完成记录（2026-12-08）：`jessica-memory` 新增只读 `audit` 模块与 `EventStore::audit_trace_integrity`/`trace_turn_known`，覆盖 orphan event turn、head 无事件、event/chain 缺失、head last_seq 与 closed 不一致、tombstone 冲突；详情按 `MAX_AUDIT_ROWS` 截断并标记。`jessica-cli` 新增 `trace audit [--turn] [--json]`，报告 `report_version:1`、scope/summary/findings，发现不一致退出 1，`--turn` 不存在报告 `turn_not_found`。测试：memory 3 个（clean/tombstone-only/多类不一致与 known），CLI e2e 1 个（clean、orphan、scope、missing turn）。未修改冻结 API/schema，未新增 crate。
 
 17.3 完成记录（2026-12-08）：新增 `trace_manifest.rs`，实现 `jessica.trace.turnset.v1` canonical digest、`jessica.trace.manifest.v1` JSON、排序/重复/digest 形状校验，以及 `verify` 的 aggregate/turn/tombstone/集合比较。`trace export --all --manifest <path>` 生成 detached manifest；`verify-bundle --manifest` 重算并报告 `manifest_turn_missing`/`manifest_turn_extra`/digest/aggregate 等问题；v1/v2/v3 bundle 均可读，未改 bundle 版本或签名 envelope。测试：manifest 3 个单测 + bundle e2e 1 个（round-trip、missing、extra、`--turn` 拒绝 `--manifest`）。写入仍使用现有非原子 helper，17.4 改为原子发布；未改冻结 API/schema，未新增 crate。
+
+17.4 完成记录（2026-12-08）：`trace_bundle` 的 `write_private_output` 改为同目录临时文件 + `create_new` + `write_all` + `sync_all` + `rename`，Unix 0600，父目录 fsync；失败删除临时文件，bundle 与 manifest 都走同一 helper。新增 bundle e2e：成功导出无临时残留、over-directory 失败清理、manifest 写入失败清理、0600 权限。未改 bundle 格式/版本、冻结 API 或 schema。
 
 ---
 
