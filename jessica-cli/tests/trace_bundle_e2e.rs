@@ -1087,3 +1087,215 @@ fn signed_bundle_v3_embeds_a_verifiable_signature_and_unsigned_bundles_stay_read
     let report: Value = serde_json::from_slice(&tampered_result.stdout).expect("report JSON");
     assert_eq!(report["signatures"][0]["status"], "invalid");
 }
+
+#[test]
+fn manifest_export_and_verification_detect_missing_and_extra_turns() {
+    let temp = TempDir::new("manifest");
+    let database = temp.path.join("events.sqlite");
+    let mut store = EventStore::open(&database).expect("event store should open");
+    seed_closed_turn(&mut store, "turn-alpha", "session-alpha", 1_000);
+    seed_closed_turn(&mut store, "turn-beta", "session-beta", 2_000);
+    drop(store);
+    let config = write_config(&temp, &database);
+    let bundle = temp.path.join("evidence.json");
+    let manifest = temp.path.join("evidence.manifest.json");
+    let offline = write_empty_config(&temp);
+
+    let exported = run_export(
+        &config,
+        &[
+            "--all",
+            "--out",
+            path(&bundle),
+            "--manifest",
+            path(&manifest),
+        ],
+    );
+    assert!(
+        exported.status.success(),
+        "manifest export failed:\n{}",
+        String::from_utf8_lossy(&exported.stderr)
+    );
+    assert!(manifest.exists());
+    let manifest_json = read_json(&manifest);
+    assert_eq!(manifest_json["format"], "jessica.trace.manifest.v1");
+    assert_eq!(manifest_json["turns"].as_array().expect("turns").len(), 2);
+
+    let verified = run_verify_bundle(
+        &offline,
+        &[
+            "--bundle",
+            path(&bundle),
+            "--manifest",
+            path(&manifest),
+            "--json",
+        ],
+    );
+    assert!(
+        verified.status.success(),
+        "manifest verification failed:\n{}",
+        String::from_utf8_lossy(&verified.stderr)
+    );
+    let report: Value = serde_json::from_slice(&verified.stdout).expect("report");
+    assert!(
+        report["manifest"]["problems"]
+            .as_array()
+            .expect("manifest problems")
+            .is_empty()
+    );
+
+    let mut missing = read_json(&bundle);
+    missing["turns"]
+        .as_array_mut()
+        .expect("turns")
+        .pop()
+        .expect("one turn");
+    let missing_path = temp.path.join("missing.json");
+    write_json(&missing_path, &missing);
+    let missing_output = run_verify_bundle(
+        &offline,
+        &[
+            "--bundle",
+            path(&missing_path),
+            "--manifest",
+            path(&manifest),
+            "--json",
+        ],
+    );
+    assert!(!missing_output.status.success());
+    let report: Value = serde_json::from_slice(&missing_output.stdout).expect("report");
+    assert!(
+        report["manifest"]["problems"]
+            .as_array()
+            .expect("manifest problems")
+            .iter()
+            .any(|problem| problem["kind"] == "manifest_turn_missing"),
+        "missing manifest turn must be reported: {}",
+        report["manifest"]["problems"]
+    );
+
+    let mut extra = read_json(&bundle);
+    let mut copy = extra["turns"][0].clone();
+    copy["turn_id"] = Value::String("turn-extra".to_owned());
+    extra["turns"].as_array_mut().expect("turns").push(copy);
+    let extra_path = temp.path.join("extra.json");
+    write_json(&extra_path, &extra);
+    let extra_output = run_verify_bundle(
+        &offline,
+        &[
+            "--bundle",
+            path(&extra_path),
+            "--manifest",
+            path(&manifest),
+            "--json",
+        ],
+    );
+    assert!(!extra_output.status.success());
+    let report: Value = serde_json::from_slice(&extra_output.stdout).expect("report");
+    assert!(
+        report["manifest"]["problems"]
+            .as_array()
+            .expect("manifest problems")
+            .iter()
+            .any(|problem| problem["kind"] == "manifest_turn_extra"),
+        "extra bundle turn must be reported: {}",
+        report["manifest"]["problems"]
+    );
+
+    let turn_manifest = temp.path.join("turn.manifest.json");
+    let invalid = run_export(
+        &config,
+        &[
+            "--turn",
+            "turn-alpha",
+            "--out",
+            path(&temp.path.join("turn.json")),
+            "--manifest",
+            path(&turn_manifest),
+        ],
+    );
+    assert!(
+        !invalid.status.success(),
+        "a turn export must reject --manifest"
+    );
+}
+
+#[test]
+fn export_is_atomic_and_cleans_temporary_files_on_failure() {
+    let temp = TempDir::new("atomic");
+    let database = temp.path.join("events.sqlite");
+    let mut store = EventStore::open(&database).expect("event store should open");
+    seed_closed_turn(&mut store, "turn-alpha", "session-alpha", 1_000);
+    drop(store);
+    let config = write_config(&temp, &database);
+    let directory = temp.path.join("exports");
+    std::fs::create_dir_all(&directory).expect("exports directory");
+    let bundle = directory.join("bundle.json");
+
+    let exported = run_export(&config, &["--all", "--out", path(&bundle)]);
+    assert!(
+        exported.status.success(),
+        "atomic export failed:\n{}",
+        String::from_utf8_lossy(&exported.stderr)
+    );
+    assert!(bundle.is_file());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        assert_eq!(
+            std::fs::metadata(&bundle)
+                .expect("bundle metadata")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+    }
+    assert!(
+        !temporary_files(&directory),
+        "successful export must not leave temporary files"
+    );
+
+    let target_directory = directory.join("target-is-a-directory");
+    std::fs::create_dir_all(&target_directory).expect("target directory");
+    let failed = run_export(&config, &["--all", "--out", path(&target_directory)]);
+    assert!(
+        !failed.status.success(),
+        "writing over a directory must fail"
+    );
+    assert!(target_directory.is_dir());
+    assert!(
+        !temporary_files(&directory),
+        "failed export must clean its temporary file"
+    );
+
+    let manifest_target = directory.join("manifest-is-a-directory");
+    std::fs::create_dir_all(&manifest_target).expect("manifest directory");
+    let manifest_bundle = directory.join("bundle-with-manifest.json");
+    let failed_manifest = run_export(
+        &config,
+        &[
+            "--all",
+            "--out",
+            path(&manifest_bundle),
+            "--manifest",
+            path(&manifest_target),
+        ],
+    );
+    assert!(
+        !failed_manifest.status.success(),
+        "manifest write over a directory must fail"
+    );
+    assert!(manifest_target.is_dir());
+    assert!(
+        !temporary_files(&directory),
+        "failed manifest write must clean its temporary file"
+    );
+}
+
+fn temporary_files(directory: &Path) -> bool {
+    std::fs::read_dir(directory)
+        .expect("read exports directory")
+        .filter_map(Result::ok)
+        .any(|entry| entry.file_name().to_string_lossy().contains(".tmp-"))
+}

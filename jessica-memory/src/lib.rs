@@ -46,6 +46,7 @@
 
 #![deny(missing_docs)]
 
+mod audit;
 mod data_lifecycle;
 mod embedding;
 mod fts_query;
@@ -66,6 +67,10 @@ use jessica_core::types::{AgentEvent, Message, SessionId};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use thiserror::Error;
 
+pub use audit::{
+    MAX_AUDIT_ROWS, TraceAuditClosedMismatch, TraceAuditHeadMismatch, TraceAuditReport,
+    TraceAuditSeq, TraceAuditTombstoneConflict,
+};
 pub use data_lifecycle::{
     DataOperation, DataOperationKind, DataOperationStatus, DataReceipt, DataReceiptStatus,
     DataStore, NewDataOperation, NewDataReceipt,

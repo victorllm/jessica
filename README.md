@@ -1210,6 +1210,51 @@ through `--expect`, to detect that case. The bundle also records only positive
 evidence: an exporter that omits a turn is not proven inconsistent unless the
 expected aggregate or turn set is anchored externally.
 
+## Trace consistency audit and turn-set manifests
+
+`jessica trace audit` is a read-only cross-table check. It never repairs,
+migrates, or writes:
+
+```bash
+jessica --config ~/.jessica/harness.toml trace audit
+jessica --config ~/.jessica/harness.toml trace audit --turn <turn_id> --json
+```
+
+It reports orphan `trace_events` turns without a head, heads without events,
+event/chain sequence mismatches, head `last_seq` or `closed` mismatches, and
+tombstones that still have live rows. The JSON report contains only turn ids,
+sequence numbers, counts, and stable messages; no payload or prompt content.
+Exit code `0` means clean, `1` means findings, and `2` means the store or audit
+command could not be read. A finding is not repaired automatically.
+
+`trace export --all --manifest <path>` also writes a detached
+`jessica.trace.manifest.v1` document containing the sorted live turn ids and
+digests, tombstone metadata, the bundle aggregate, and a
+`jessica.trace.turnset.v1` turn-set digest:
+
+```bash
+jessica --config ~/.jessica/harness.toml trace export --all \
+  --out evidence.json --manifest evidence.manifest.json
+jessica trace verify-bundle --bundle evidence.json \
+  --manifest evidence.manifest.json --json
+```
+
+`verify-bundle --manifest` recomputes the bundle turn set and reports missing,
+extra, or digest-mismatched turns/tombstones, an aggregate mismatch, or a
+turn-set digest mismatch. It accepts v1, v2, and v3 bundles; `--manifest` is
+detached and does not change the bundle format or signatures. It detects
+omission only relative to the manifest you keep outside the bundle; the
+manifest is not itself signed, so protect or record its turn-set digest
+separately. `--manifest` requires `--all`.
+
+Bundles and manifests are published atomically with a same-directory temporary
+file, `fsync`, and `rename`, with mode 0600 on Unix. A failed write removes the
+temporary file rather than leaving a partial final file. If manifest creation
+fails after the bundle was published, the command exits non-zero; re-export to
+produce a matching pair. The audit and manifest do not change `trace verify`,
+`trace digest`, or `trace export --all` enumeration: orphan rows are reported
+only by `trace audit`.
+
 ## Evidence signatures and trust
 
 Ed25519 detached signatures anchor a turn digest, the full-state lifecycle

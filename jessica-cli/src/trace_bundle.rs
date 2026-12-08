@@ -25,6 +25,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::app::CliError;
 use crate::config::HarnessConfig;
+use crate::trace_manifest::{ManifestTombstone, ManifestTurn, TraceManifest};
 use crate::trace_sign::{SignatureEnvelope, SignaturePayload, TrustStore};
 use crate::trace_verify::{
     LegacyIndex, SignatureReport, TraceProblem, TraceSelection, TraceStatus, TraceSummary,
@@ -181,6 +182,20 @@ struct BundleVerifyReport {
     /// Embedded and detached signature results.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     signatures: Vec<SignatureReport>,
+    /// Detached turn-set manifest comparison, when requested.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    manifest: Option<ManifestReport>,
+}
+
+/// Manifest comparison attached to a bundle verification report.
+#[derive(Debug, Clone, Serialize)]
+struct ManifestReport {
+    /// Turn-set digest declared by the manifest.
+    declared_turn_set_digest: String,
+    /// Turn-set digest recomputed from the bundle.
+    computed_turn_set_digest: String,
+    /// Manifest problems.
+    problems: Vec<TraceProblem>,
 }
 
 /// Aggregate-digest state for one bundle.
@@ -199,7 +214,12 @@ struct BundleSummary {
 impl BundleVerifyReport {
     /// Returns whether the bundle and every selected trace are acceptable.
     fn all_verified(&self, allow_open: bool) -> bool {
-        self.bundle.problems.is_empty() && all_verified(&self.turns, allow_open)
+        self.bundle.problems.is_empty()
+            && all_verified(&self.turns, allow_open)
+            && self
+                .manifest
+                .as_ref()
+                .is_none_or(|manifest| manifest.problems.is_empty())
     }
 
     /// Renders the one-line summary used by text output and failures.
@@ -207,6 +227,11 @@ impl BundleVerifyReport {
         let mut summary = self.summary.line();
         if !self.bundle.problems.is_empty() {
             summary.push_str(&format!("; {} bundle problems", self.bundle.problems.len()));
+        }
+        if let Some(manifest) = &self.manifest
+            && !manifest.problems.is_empty()
+        {
+            summary.push_str(&format!("; {} manifest problems", manifest.problems.len()));
         }
         summary
     }
@@ -220,10 +245,13 @@ pub(crate) async fn run_export(
     out: PathBuf,
     allow_open: bool,
     sign: Option<PathBuf>,
+    manifest: Option<PathBuf>,
 ) -> Result<(), CliError> {
     let database = event_store_path(config, root)?;
     let display = out.display().to_string();
+    let manifest_display = manifest.as_ref().map(|path| path.display().to_string());
     let sign_for_write = sign.clone();
+    let manifest_for_write = manifest.clone();
     let (count, tombstones, aggregate) = tokio::task::spawn_blocking(move || {
         write_bundle(
             &database,
@@ -231,6 +259,7 @@ pub(crate) async fn run_export(
             &out,
             allow_open,
             sign_for_write.as_deref(),
+            manifest_for_write.as_deref(),
         )
     })
     .await
@@ -243,6 +272,9 @@ pub(crate) async fn run_export(
     if let Some(key) = sign {
         println!("signed with {}", key.display());
     }
+    if let Some(manifest) = manifest_display {
+        println!("manifest {manifest}");
+    }
     println!("aggregate {aggregate}");
     Ok(())
 }
@@ -254,6 +286,7 @@ fn write_bundle(
     out: &Path,
     allow_open: bool,
     sign_key: Option<&Path>,
+    manifest: Option<&Path>,
 ) -> Result<(usize, usize, String), CliError> {
     let store = EventStore::open_audit(database)?;
     let traces = load_export_traces(&store, selection)?;
@@ -351,6 +384,39 @@ fn write_bundle(
         path: out.to_path_buf(),
         source,
     })?;
+    if let Some(path) = manifest {
+        let manifest_turns = bundle
+            .turns
+            .iter()
+            .map(|turn| ManifestTurn {
+                turn_id: turn.turn_id.clone(),
+                digest: turn.digest.clone(),
+            })
+            .collect();
+        let manifest_tombstones = bundle
+            .tombstones
+            .iter()
+            .map(|tombstone| ManifestTombstone {
+                turn_id: tombstone.turn_id.clone(),
+                kind: tombstone.kind.clone(),
+                original_digest: tombstone.original_digest.clone(),
+            })
+            .collect();
+        let manifest = TraceManifest::new(
+            bundle.aggregate_digest.clone(),
+            crate::trace_sign::now_rfc3339(),
+            manifest_turns,
+            manifest_tombstones,
+        )
+        .map_err(|message| CliError::TraceBundleInvalid { message })?;
+        let bytes = manifest
+            .to_bytes()
+            .map_err(|message| CliError::TraceBundleInvalid { message })?;
+        write_private_output(path, &bytes).map_err(|source| CliError::TraceBundleWrite {
+            path: path.to_path_buf(),
+            source,
+        })?;
+    }
     Ok((
         bundle.turns.len(),
         bundle.tombstones.len(),
@@ -360,24 +426,50 @@ fn write_bundle(
 
 /// Writes an exported evidence file with owner-only permissions on Unix.
 fn write_private_output(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    #[cfg(unix)]
-    {
-        use std::io::Write;
-        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(path)?;
+    use std::io::Write;
+
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let name = path.file_name().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "output path has no file name",
+        )
+    })?;
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    let temp = parent.join(format!(
+        ".{}.tmp-{}-{nanos}",
+        name.to_string_lossy(),
+        std::process::id()
+    ));
+
+    let result = (|| {
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&temp)?;
         file.write_all(bytes)?;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&temp, path)?;
+        if let Ok(directory) = std::fs::File::open(parent) {
+            let _ = directory.sync_all();
+        }
         Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temp);
     }
-    #[cfg(not(unix))]
-    {
-        std::fs::write(path, bytes)
-    }
+    result
 }
 
 /// Loads every selected trace, rejecting structural corruption.
@@ -462,6 +554,7 @@ fn rejection_reason(verification: &TurnVerification, allow_open: bool) -> Option
 }
 
 /// Runs one `trace verify-bundle` invocation without touching an event store.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_verify_bundle(
     bundle: PathBuf,
     json: bool,
@@ -470,6 +563,7 @@ pub(crate) async fn run_verify_bundle(
     signatures: Vec<PathBuf>,
     trust: TrustOptions,
     require_signature: bool,
+    manifest: Option<PathBuf>,
 ) -> Result<(), CliError> {
     let display = bundle.display().to_string();
     let report = tokio::task::spawn_blocking(move || {
@@ -479,6 +573,7 @@ pub(crate) async fn run_verify_bundle(
             &signatures,
             &trust,
             require_signature,
+            manifest.as_deref(),
         )
     })
     .await
@@ -506,6 +601,7 @@ fn build_bundle_report(
     detached_signatures: &[PathBuf],
     trust: &TrustOptions,
     require_signature: bool,
+    manifest: Option<&Path>,
 ) -> Result<BundleVerifyReport, CliError> {
     let bytes = read_bundle(path)?;
     let mut bundle: TraceBundle =
@@ -622,6 +718,99 @@ fn build_bundle_report(
     )?;
     problems.extend(signature_problems);
 
+    let manifest_report = if let Some(path) = manifest {
+        let loaded = TraceManifest::load(path)
+            .map_err(|message| CliError::TraceBundleInvalid { message })?;
+        let turns = bundle
+            .turns
+            .iter()
+            .map(|turn| ManifestTurn {
+                turn_id: turn.turn_id.clone(),
+                digest: turn.digest.clone(),
+            })
+            .collect::<Vec<_>>();
+        let tombstones = bundle
+            .tombstones
+            .iter()
+            .map(|tombstone| ManifestTombstone {
+                turn_id: tombstone.turn_id.clone(),
+                kind: tombstone.kind.clone(),
+                original_digest: tombstone.original_digest.clone(),
+            })
+            .collect::<Vec<_>>();
+        let verification = loaded.verify(&bundle.aggregate_digest, &turns, &tombstones);
+        let mut manifest_problems = Vec::new();
+        if !verification.aggregate_matches {
+            manifest_problems.push(TraceProblem::new(
+                None,
+                "manifest_aggregate_mismatch",
+                format!(
+                    "manifest binds aggregate {} but the bundle declares {}",
+                    loaded.bundle_aggregate_digest, bundle.aggregate_digest
+                ),
+            ));
+        }
+        for turn_id in &verification.missing_turns {
+            manifest_problems.push(TraceProblem::new(
+                None,
+                "manifest_turn_missing",
+                format!("manifest turn `{turn_id}` is missing from the bundle"),
+            ));
+        }
+        for turn_id in &verification.extra_turns {
+            manifest_problems.push(TraceProblem::new(
+                None,
+                "manifest_turn_extra",
+                format!("bundle turn `{turn_id}` is not in the manifest"),
+            ));
+        }
+        for turn_id in &verification.mismatched_turns {
+            manifest_problems.push(TraceProblem::new(
+                None,
+                "manifest_turn_mismatch",
+                format!("manifest and bundle digests differ for turn `{turn_id}`"),
+            ));
+        }
+        for turn_id in &verification.missing_tombstones {
+            manifest_problems.push(TraceProblem::new(
+                None,
+                "manifest_tombstone_missing",
+                format!("manifest tombstone `{turn_id}` is missing from the bundle"),
+            ));
+        }
+        for turn_id in &verification.extra_tombstones {
+            manifest_problems.push(TraceProblem::new(
+                None,
+                "manifest_tombstone_extra",
+                format!("bundle tombstone `{turn_id}` is not in the manifest"),
+            ));
+        }
+        for turn_id in &verification.mismatched_tombstones {
+            manifest_problems.push(TraceProblem::new(
+                None,
+                "manifest_tombstone_mismatch",
+                format!("manifest and bundle tombstone metadata differ for `{turn_id}`"),
+            ));
+        }
+        if !verification.turn_set_matches {
+            manifest_problems.push(TraceProblem::new(
+                None,
+                "manifest_turn_set_mismatch",
+                format!(
+                    "manifest turn-set digest {} does not match the bundle {}",
+                    verification.declared_turn_set_digest, verification.computed_turn_set_digest
+                ),
+            ));
+        }
+        Some(ManifestReport {
+            declared_turn_set_digest: verification.declared_turn_set_digest,
+            computed_turn_set_digest: verification.computed_turn_set_digest,
+            problems: manifest_problems,
+        })
+    } else {
+        None
+    };
+
     let summary = summarize(&turns);
     Ok(BundleVerifyReport {
         report_version: match bundle.bundle_version {
@@ -639,6 +828,7 @@ fn build_bundle_report(
         turns,
         summary,
         signatures: signature_reports,
+        manifest: manifest_report,
     })
 }
 
@@ -932,6 +1122,15 @@ fn print_bundle_text(report: &BundleVerifyReport, path: &str) {
         println!("  signature {} {}", signature.status, signature.key_id);
         if let Some(message) = &signature.message {
             println!("    {message}");
+        }
+    }
+    if let Some(manifest) = &report.manifest {
+        println!(
+            "  manifest turn_set {} computed {}",
+            manifest.declared_turn_set_digest, manifest.computed_turn_set_digest
+        );
+        for problem in &manifest.problems {
+            println!("  [{}] {}", problem.kind, problem.message);
         }
     }
     print_verification_text(&report.turns, report.summary);

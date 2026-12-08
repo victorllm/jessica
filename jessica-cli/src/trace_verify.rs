@@ -92,6 +92,13 @@ pub(crate) enum TraceCommand {
         /// Whether an existing signature file may be overwritten.
         force: bool,
     },
+    /// Audits head/event/chain consistency without repairing anything.
+    Audit {
+        /// Optional single-turn scope.
+        turn: Option<String>,
+        /// Whether to render the report as JSON.
+        json: bool,
+    },
     /// Exports selected verified traces as a portable evidence bundle.
     Export {
         /// Turn selection.
@@ -102,6 +109,8 @@ pub(crate) enum TraceCommand {
         allow_open: bool,
         /// Optional private key for an embedded bundle v3 signature.
         sign: Option<PathBuf>,
+        /// Optional detached turn-set manifest path.
+        manifest: Option<PathBuf>,
     },
     /// Verifies a portable evidence bundle without opening an event store.
     VerifyBundle {
@@ -119,6 +128,8 @@ pub(crate) enum TraceCommand {
         trust: TrustOptions,
         /// Whether at least one valid trusted signature is required.
         require_signature: bool,
+        /// Optional detached turn-set manifest path.
+        manifest: Option<PathBuf>,
     },
     /// Generates an Ed25519 key pair for evidence signatures.
     Keygen {
@@ -240,12 +251,21 @@ pub(crate) async fn run_command(
             crate::trace_sign::run_sign(config, root, selection, include_pruned, &key, out, force)
                 .await
         }
+        TraceCommand::Audit { turn, json } => {
+            crate::trace_audit::run(config, root, turn, json).await
+        }
         TraceCommand::Export {
             selection,
             out,
             allow_open,
             sign,
-        } => crate::trace_bundle::run_export(config, root, selection, out, allow_open, sign).await,
+            manifest,
+        } => {
+            crate::trace_bundle::run_export(
+                config, root, selection, out, allow_open, sign, manifest,
+            )
+            .await
+        }
         TraceCommand::VerifyBundle {
             bundle,
             json,
@@ -254,6 +274,7 @@ pub(crate) async fn run_command(
             signatures,
             trust,
             require_signature,
+            manifest,
         } => {
             crate::trace_bundle::run_verify_bundle(
                 bundle,
@@ -263,6 +284,7 @@ pub(crate) async fn run_command(
                 signatures,
                 trust,
                 require_signature,
+                manifest,
             )
             .await
         }
