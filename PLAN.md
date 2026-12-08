@@ -3700,7 +3700,7 @@ Phase 14 优先级与拆分说明：
 | 17.2 | `jessica trace audit`：只读扫描孤儿 `trace_events`、缺失 head、head 无事件、chain 缺失/多余、head seq/closed 不一致、tombstone 冲突；文本/JSON；不修复 | ☑（2026-12-08） |
 | 17.3 | Turn-set manifest：`trace export --all --manifest <path>` 生成排序清单与 turn-set digest；`verify-bundle --manifest` 检测遗漏/多余 turn；v1/v2/v3 bundle 均可读 | ☑（2026-12-08） |
 | 17.4 | 原子 bundle/manifest 导出：同目录临时文件 + `create_new` + `fsync` + `rename`，0600，失败清理；不留部分验证通过的文件 | ☑（2026-12-08） |
-| 17.5 | 文档、全量验收并发布 v0.19.0 | ☑（2026-12-08，发布准备完成；远端发布待授权） |
+| 17.5 | 文档、全量验收并发布 v0.19.0 | ☑（2026-12-08，已发布） |
 
 范围约束：
 
@@ -3719,7 +3719,7 @@ Phase 14 优先级与拆分说明：
 
 17.4 完成记录（2026-12-08）：`trace_bundle` 的 `write_private_output` 改为同目录临时文件 + `create_new` + `write_all` + `sync_all` + `rename`，Unix 0600，父目录 fsync；失败删除临时文件，bundle 与 manifest 都走同一 helper。新增 bundle e2e：成功导出无临时残留、over-directory 失败清理、manifest 写入失败清理、0600 权限。未改 bundle 格式/版本、冻结 API 或 schema。
 
-17.5 完成记录（2026-12-08，发布准备完成；远端 tag/Release 待授权）：版本升至 `0.19.0`（根 `Cargo.toml` 与 `Cargo.lock`）；`CHANGELOG.md` 新增 v0.19.0；`README.md` 新增 trace audit / turn-set manifest / 原子导出章节；`Arch.md` 第 22 节标记 22.1–22.7 已落地并修正原子发布顺序。验收：`cargo fmt --check` 通过；`cargo clippy --workspace --all-targets -- -D warnings` 通过；`cargo test --workspace --locked` 通过（1345 passed, 0 failed, 2 ignored）；engine 依赖树仅 core/harness/memory/runtime；`governed_turn` 示例通过（12 durable events）；`RUSTDOCFLAGS="-D warnings" cargo doc -p jessica-engine --no-deps` 通过。Release 构建：`cargo build --release --locked -p jessica-cli` 成功（1m02s），`target/release/jessica --version` 输出 `jessica 0.19.0`，本地二进制 sha256 `db1efd2332bc953663dedae58e2a06b707a19f6e6fc72efecd582e24a721b28a`。远端 tag/Release 尚未创建。
+17.5 完成记录（2026-12-08，已发布）：版本升至 `0.19.0`（根 `Cargo.toml` 与 `Cargo.lock`）；`CHANGELOG.md` 新增 v0.19.0；`README.md` 新增 trace audit / turn-set manifest / 原子导出章节；`Arch.md` 第 22 节标记 22.1–22.7 已落地并修正原子发布顺序。验收：`cargo fmt --check` 通过；`cargo clippy --workspace --all-targets -- -D warnings` 通过；`cargo test --workspace --locked` 通过（1345 passed, 0 failed, 2 ignored）；engine 依赖树仅 core/harness/memory/runtime；`governed_turn` 示例通过（12 durable events）；`RUSTDOCFLAGS="-D warnings" cargo doc -p jessica-engine --no-deps` 通过。Release 构建：`cargo build --release --locked -p jessica-cli` 成功（1m02s），`target/release/jessica --version` 输出 `jessica 0.19.0`，本地二进制 sha256 `db1efd2332bc953663dedae58e2a06b707a19f6e6fc72efecd582e24a721b28a`。远端发布（2026-12-08）：PR #71 合并到 main，merge commit `efaccac90640f6b13242bf6efe11caaf61c8533b`；PR CI `47954732562` success（3m57s），main CI `47955389332` success。使用 GitHub API 创建 annotated tag `v0.19.0`（tag object `897c83c1f999fbd7ee1a8aae57be0b8abb524c52`，指向 `efaccac`）；Release workflow `47956019779` success，Release 于 00:46:24 发布。资产：`jessica-linux-x86_64.tar.gz` 12,503,606 bytes，sha256 `0513a5fbbc560ec6da9279c120424d00a7e7c7c859bfcbe2651dd2ab929674a7`；`.sha256` 94 bytes。Release notes 已替换为 CHANGELOG v0.19.0 段落。
 
 ---
 
