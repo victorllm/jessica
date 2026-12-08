@@ -1812,7 +1812,138 @@ jessica data prune --artifacts [--dry-run] [--yes] [--json]
 
 ---
 
-## 22. 结论
+## 22. 审计完整性与负证据（v0.19.0 设计稿）
+
+> 本节是 Task 17.1 的设计产出，仅文档。17.2 起实现 `trace audit`、turn-set manifest 与原子 bundle 导出。目标是在不改 trace schema 4、bundle v1/v2/v3、`jessica-core` / `jessica-engine` 公共 API 的前提下，让“证据集合是否完整”也成为可检查、可外部锚定的事实。
+
+### 22.1 目标与非目标
+
+目标：
+
+- 只读发现 head、trace 事件、chain 之间的不一致，尤其是被 `trace_heads` 漏索引的孤儿事件；
+- 为 `trace export --all` 生成 detached turn-set manifest，使验证者能发现 bundle 遗漏或多出 turn；
+- 让 bundle 与 manifest 的写入原子化，进程崩溃不会留下可被误验证的部分文件。
+
+非目标：
+
+- 不修复孤儿行、不重建 head、不迁移 schema；
+- 不提供 Merkle inclusion/omission proof；manifest 只把“排序后的 turn 集合”锚定到外部记录；
+- 不改变 `trace verify` / `trace digest` / `trace export` 现有枚举语义；`--all` 仍按 head 枚举；
+- 不做脱敏、内容裁剪、自动删除或 receipt retention；
+- 不把 manifest 纳入 bundle v4 或签名 envelope；manifest 是独立锚点，仍可用外部摘要/签名工具保护。
+
+### 22.2 术语与不一致分类
+
+| 术语 | 定义 |
+| --- | --- |
+| live turn | `trace_heads` 中存在的 turn |
+| orphan events | `trace_events` 中出现、但 `trace_heads` 没有对应行的 turn |
+| head without events | `trace_heads` 有行、但 `trace_events` 没有该 turn 的任何事件 |
+| missing chain | `trace_events` 的 `(turn_id, seq)` 没有对应 `trace_chain` 行 |
+| chain without events | `trace_chain` 有行、但 `trace_events` 没有对应事件 |
+| head sequence mismatch | head 的 `last_seq` 不等于该 turn 的最大事件 seq，或 `closed` 与 `turn_ended` 不一致 |
+
+`trace_events` / `trace_chain` 仍是 append-only；审计只读，不触发任何 migration、repair 或 delete trigger。tombstone 是合法删除状态：tombstoned turn 不应同时存在 live head 或 live events；若存在，审计报告 `tombstone_conflict`。
+
+### 22.3 `trace audit`
+
+```text
+jessica --config <path> trace audit [--turn <turn_id>] [--json]
+```
+
+- 默认扫描全库；`--turn` 只报告该 turn 相关的 head/events/chain 不一致，但仍会检查该 turn 是否被 tombstone。
+- 打开方式与 `trace verify` 一致：`EventStore::open_audit`，只读；存在 pending WAL 时使用 v0.16 的 in-memory audit snapshot。审计绝不创建、迁移或 checkpoint 数据库。
+- 查询按 turn 聚合：
+  - 所有 `trace_heads` 的 turn；
+  - `SELECT DISTINCT turn_id FROM trace_events`；
+  - `SELECT DISTINCT turn_id FROM trace_chain`；
+  - 每个 turn 的 `MAX(seq)`、事件数、chain 数、head `last_seq`/`closed`；
+  - `trace_tombstones` 的 turn。
+- 输出按 turn id 排序；每个 finding 包含 kind、turn id、可选 seq 范围、计数和稳定消息；不包含 payload、prompt、工具参数或文件内容。
+- JSON 报告 `report_version: 1`，包含 `summary`（heads、live、orphan_event_turns、head_without_events、missing_chain_rows、chain_without_events、head_mismatches、tombstone_conflicts）与 `findings[]`。
+- 退出码：`0` 无不一致；`1` 发现不一致；`2` 操作错误（存储不可读、schema 过期、参数错误）。`--json` 不改变退出码。
+- 审计结果不能用于自动修复；发现孤儿行后由用户决定是否单开修复 Task。
+
+### 22.4 Turn-set manifest
+
+`jessica.trace.turnset.v1` digest 的 canonical 输入：
+
+```text
+"jessica.trace.turnset.v1" || 0x00
+  || u32_be(live_count)
+  || for each live turn in ascending turn_id:
+       field(turn_id) || field(digest)
+  || u32_be(tombstone_count)
+  || for each tombstone in ascending turn_id:
+       field(turn_id) || field(kind) || field(original_digest)
+```
+
+`field(value) = u32_be(len(value)) || value`，所有字符串为 UTF-8；digest 为 64 lowercase hex。manifest 文件（`jessica.trace.manifest.v1`，0600）：
+
+```json
+{
+  "schema_version": 1,
+  "format": "jessica.trace.manifest.v1",
+  "created_at": "RFC3339",
+  "selection": "all",
+  "bundle_aggregate_digest": "…",
+  "turns": [{"turn_id": "…", "digest": "…"}],
+  "tombstones": [{"turn_id": "…", "kind": "pruned", "original_digest": "…"}],
+  "turn_set_digest": "…"
+}
+```
+
+- 只包含 turn id、digest、tombstone 元数据和时间；不包含 trace payload、legacy 行或内容。
+- `trace export --all --manifest <path>` 在写 bundle 的同时写 manifest；manifest 的 `bundle_aggregate_digest` 必须等于本次 bundle 的 aggregate，`turn_set_digest` 覆盖 live turns 与 tombstones。
+- `--manifest` 只允许与 `--all` 组合；`--turn` 继续使用现有 `--expect`/digest 锚定。
+- 旧 bundle（v1/v2/v3）仍可读；manifest 是 detached 文件，不改变 bundle 格式或版本。签名 bundle v3 的签名不覆盖 manifest；需要时由外部记录 `turn_set_digest` 或用独立签名工具保护 manifest。
+- `verify-bundle --manifest <path>`：
+  - 解析并校验 manifest schema/format、排序、重复 turn、digest 形状；
+  - 重算 bundle 的 turn set，报告 missing/extra turn id；
+  - 校验 bundle aggregate 等于 manifest 的 `bundle_aggregate_digest`；
+  - 重算 `turn_set_digest` 并与 manifest 比较；
+  - 任何不一致使 bundle verification 失败并退出非 0；manifest 格式错误属于操作错误 `2`，集合不一致属于验证失败 `1`。
+
+### 22.5 原子导出
+
+bundle 与 manifest 都使用同目录临时文件：
+
+1. 目标目录必须存在；临时名 `.<name>.tmp-<pid>-<nanos>` 使用 `create_new`，Unix mode 0600；
+2. 写入全部字节，`sync_all`，关闭；
+3. `rename` 覆盖目标；失败删除临时文件；
+4. Unix 上对父目录 `fsync`，保证 rename 持久；
+5. 目标路径若为 symlink，rename 会用文件替换链接本身，不写入链接目标；文档说明导出会替换路径。
+
+现有 bundle 的“已有文件被替换”语义不变；失败时不得留下最终路径的部分文件。manifest 与 bundle 的写入顺序：先写 manifest 临时文件，再写 bundle 临时文件，最后依次 rename；若第二步失败，manifest 不发布。两者不是跨文件事务，但每个文件自身原子；文档说明极端崩溃下可能只留下其中一个，重新导出即可。
+
+### 22.6 兼容性与安全
+
+- trace schema 4、事件库 schema 4、bundle v1/v2/v3、签名 envelope 均不变；不新增第三方 crate；不修改冻结公共 API。
+- `trace audit` 只读，使用 audit 路径，不写 WAL；`--json` 报告不含内容。
+- manifest 只含摘要与元数据；0060 权限沿用证据文件规则。
+- `trace export` 的 stdout 摘要保持不变；新增 `manifest <path>` 一行（仅在使用 `--manifest` 时）。
+- 旧 trace 的孤儿行不会被自动修复；审计只让它可见。
+
+### 22.7 测试矩阵
+
+- raw SQLite 构造：只有 events 的 orphan turn；只有 head 的 turn；缺 chain 行；chain 多出行；head last_seq 不一致；closed 与 turn_ended 不一致；tombstone 与 live head/events 冲突。
+- `trace audit` 文本/JSON、`--turn`、退出码 0/1/2、pending WAL snapshot、只读不迁移。
+- manifest round-trip：排序、重复 turn 拒绝、digest 形状、bundle aggregate 绑定。
+- 遗漏/额外 turn：删除 bundle 中一个 turn、插入额外 turn，`verify-bundle --manifest` 均报告具体 turn id。
+- 旧 bundle v1/v2/v3 + manifest 验证；签名 v3 bundle 不影响 manifest 校验。
+- 原子写：写入中途失败/rename 失败注入，最终路径不存在或保持旧内容，临时文件清理；权限 0600。
+- 文档与 CLI usage。
+
+### 22.8 v0.20.0 候选
+
+- Merkle inclusion/omission proof 或 expected turn-set 服务端对照；
+- manifest 纳入 bundle v4 与签名 envelope；
+- trace/bundle 敏感字段报告与脱敏导出；
+- data lifecycle 收尾（artifact ownership、ACP lock、operation resume）继续作为候选。
+
+---
+
+## 23. 结论
 
 Jessica 的架构可以概括为五层同心边界：
 

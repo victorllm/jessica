@@ -3690,6 +3690,31 @@ Phase 14 优先级与拆分说明：
 
 ---
 
+## Phase 17（v0.19.0）：审计完整性与负证据（2026-12-08 规划）
+
+主题：在不改 trace schema 4、bundle v1/v2/v3 与冻结公共 API 的前提下，让证据集合的完整性可检查、可外部锚定。`trace verify` / `trace digest` / `trace export --all` 继续按 head 枚举；新增只读 `trace audit` 与 detached turn-set manifest，不修复、不迁移、不自动删除。
+
+| Task | 内容 | 状态 |
+| --- | --- | --- |
+| 17.1 | 设计与契约：孤儿行分类、head/trace/chain 一致性、`jessica.trace.turnset.v1` digest、manifest 文件、bundle 原子写、CLI/退出码；仅文档 | ☑（2026-12-08） |
+| 17.2 | `jessica trace audit`：只读扫描孤儿 `trace_events`、缺失 head、head 无事件、chain 缺失/多余、head seq/closed 不一致、tombstone 冲突；文本/JSON；不修复 | ☐ |
+| 17.3 | Turn-set manifest：`trace export --all --manifest <path>` 生成排序清单与 turn-set digest；`verify-bundle --manifest` 检测遗漏/多余 turn；v1/v2/v3 bundle 均可读 | ☐ |
+| 17.4 | 原子 bundle/manifest 导出：同目录临时文件 + `create_new` + `fsync` + `rename`，0600，失败清理；不留部分验证通过的文件 | ☐ |
+| 17.5 | 文档、全量验收并发布 v0.19.0 | ☐ |
+
+范围约束：
+
+- 不新增第三方 crate；不修改 `jessica-core` / `jessica-engine` 公共 API；trace schema 4、事件库 schema 4、bundle v1/v2/v3 不变。
+- manifest 是 detached 文件，不进入 bundle v4 或签名 envelope；不提供 Merkle inclusion/omission proof。
+- `trace audit` 只读，使用 audit 路径与 pending-WAL snapshot；发现孤儿行不自动修复。
+- 不改变 `trace verify` / `trace digest` / `trace export --all` 现有枚举语义；孤儿行不会因审计而进入 `--all`。
+- 不做脱敏、内容裁剪、receipt retention 或自动删除。
+- v0.20.0 候选：Merkle/expected turn-set 对照、manifest 纳入签名 bundle、敏感字段报告、data lifecycle 收尾。
+
+17.1 完成记录（2026-12-08）：`Arch.md` 新增第 22 节「审计完整性与负证据（v0.19.0 设计稿）」，定义 head/trace/chain 不一致分类、`trace audit` 只读语义与退出码、`jessica.trace.turnset.v1` canonical digest、`jessica.trace.manifest.v1` 文件、`trace export --all --manifest` / `verify-bundle --manifest` 语义、原子导出顺序、安全边界与测试矩阵。未修改代码、`Cargo.toml`、schema 或冻结 API；17.2 起实现。
+
+---
+
 Claude Code 执行纪律（写入 CLAUDE.md 末尾）
 
 1. 一次会话只做一个 Task，完成后主动运行该 Task 的所有验收命令，把结果贴出来。
