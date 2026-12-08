@@ -3,6 +3,44 @@
 Notable changes to Jessica. Older release notes are published on GitHub
 Releases.
 
+## v0.19.0 — 2026-12-08
+
+Theme: audit completeness and negative evidence.
+
+### Added
+
+- `jessica trace audit [--turn <id>] [--json]` is a read-only cross-table
+  audit. It reports orphan `trace_events` turns without a head, heads without
+  events, event/chain sequence mismatches, head `last_seq` or `closed`
+  mismatches, and tombstones that still have live rows. Exit code `0` is clean,
+  `1` means findings, `2` means the audit could not read the store.
+- `trace export --all --manifest <path>` writes a detached
+  `jessica.trace.manifest.v1` document with sorted live turn ids/digests,
+  tombstone metadata, the bundle aggregate, and a
+  `jessica.trace.turnset.v1` turn-set digest.
+- `verify-bundle --manifest <path>` recomputes the bundle turn set and reports
+  missing, extra, or mismatched turns/tombstones, aggregate mismatch, or
+  turn-set mismatch. It accepts v1, v2, and v3 bundles; the manifest is
+  detached and does not change the bundle format or signatures.
+
+### Changed
+
+- Bundle and manifest exports are published atomically through a same-directory
+  temporary file, `fsync`, and `rename`, with mode 0600 on Unix. Failures remove
+  the temporary file and never leave a partial final file.
+- `trace audit` and the manifest do not change `trace verify`, `trace digest`,
+  or `trace export --all` enumeration. Orphan rows remain visible only through
+  the audit.
+
+### Compatibility
+
+- No `jessica-core` or `jessica-engine` public API changes. Trace schema 4,
+  event-store schema 4, bundle v1/v2/v3, and signature envelopes are unchanged.
+  No third-party crate was added.
+- The manifest is not signed; omission is detected only relative to the
+  externally kept manifest or its turn-set digest. Merkle inclusion/omission
+  proofs and redaction remain future work.
+
 ## v0.18.0 — 2026-12-08
 
 Theme: auditable cross-store data lifecycle.

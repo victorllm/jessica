@@ -1,6 +1,6 @@
 # Jessica 架构（当前实现）
 
-> 状态快照：2026-12-07，对应 workspace 版本 `0.18.0`。
+> 状态快照：2026-12-07，对应 workspace 版本 `0.19.0`。
 >
 > 除第 13 节末尾明确标注为“设计（尚未实现）”的子节外，本文只描述**已经落地并可验收**的架构，不描述未来计划。`README.md` 面向使用与行为说明，`PLAN.md` 面向任务与进度，本文面向代码结构与运行时数据流。若三者冲突，以代码与验收测试为准。
 
@@ -76,7 +76,7 @@ Jessica 是一个确定性 Rust Agent 运行时，核心目标不是让模型“
 
 ## 3. Workspace 与依赖方向
 
-Workspace 使用 `resolver = "2"`，版本单一来源为根 `Cargo.toml` 的 `[workspace.package] version = "0.18.0"`。
+Workspace 使用 `resolver = "2"`，版本单一来源为根 `Cargo.toml` 的 `[workspace.package] version = "0.19.0"`。
 
 | Crate | 角色 | 允许的内部依赖 | 关键实现依赖 |
 | --- | --- | --- | --- |
@@ -1812,9 +1812,9 @@ jessica data prune --artifacts [--dry-run] [--yes] [--json]
 
 ---
 
-## 22. 审计完整性与负证据（v0.19.0 设计稿）
+## 22. 审计完整性与负证据（v0.19.0）
 
-> 本节是 Task 17.1 的设计产出，仅文档。17.2 起实现 `trace audit`、turn-set manifest 与原子 bundle 导出。目标是在不改 trace schema 4、bundle v1/v2/v3、`jessica-core` / `jessica-engine` 公共 API 的前提下，让“证据集合是否完整”也成为可检查、可外部锚定的事实。
+> 22.1–22.7 已于 v0.19.0 落地（`trace audit`、detached turn-set manifest、原子 bundle/manifest 导出与测试）；22.8 是 v0.20.0 候选。目标是在不改 trace schema 4、bundle v1/v2/v3、`jessica-core` / `jessica-engine` 公共 API 的前提下，让“证据集合是否完整”也成为可检查、可外部锚定的事实。
 
 ### 22.1 目标与非目标
 
@@ -1914,13 +1914,13 @@ bundle 与 manifest 都使用同目录临时文件：
 4. Unix 上对父目录 `fsync`，保证 rename 持久；
 5. 目标路径若为 symlink，rename 会用文件替换链接本身，不写入链接目标；文档说明导出会替换路径。
 
-现有 bundle 的“已有文件被替换”语义不变；失败时不得留下最终路径的部分文件。manifest 与 bundle 的写入顺序：先写 manifest 临时文件，再写 bundle 临时文件，最后依次 rename；若第二步失败，manifest 不发布。两者不是跨文件事务，但每个文件自身原子；文档说明极端崩溃下可能只留下其中一个，重新导出即可。
+现有 bundle 的“已有文件被替换”语义不变；失败时不得留下最终路径的部分文件。实现先发布 bundle，再发布 manifest；两者各自原子，但不是跨文件事务。manifest 失败时命令非 0，bundle 可能已发布；重新导出即可得到匹配的一对。极端崩溃下可能只留下其中一个文件，不会留下部分写入的文件。
 
 ### 22.6 兼容性与安全
 
 - trace schema 4、事件库 schema 4、bundle v1/v2/v3、签名 envelope 均不变；不新增第三方 crate；不修改冻结公共 API。
 - `trace audit` 只读，使用 audit 路径，不写 WAL；`--json` 报告不含内容。
-- manifest 只含摘要与元数据；0060 权限沿用证据文件规则。
+- manifest 只含摘要与元数据；0600 权限沿用证据文件规则。
 - `trace export` 的 stdout 摘要保持不变；新增 `manifest <path>` 一行（仅在使用 `--manifest` 时）。
 - 旧 trace 的孤儿行不会被自动修复；审计只让它可见。
 
