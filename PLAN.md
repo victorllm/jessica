@@ -3733,7 +3733,7 @@ Phase 14 优先级与拆分说明：
 | 18.2 | `CommandRunner` 注入：`BashTool` 改造、`call_id`、退出码/合并输出归一化 | ☑（2026-12-09） |
 | 18.3 | `AcpTerminalCommandRunner`：create/wait/output/kill/release、capability、terminal content | ☑（2026-12-09） |
 | 18.4 | `TerminalRegistry` 与生命周期：cancel、timeout、close、delete、shutdown、传输失败 | ☑（2026-12-09） |
-| 18.5 | 配置/路由/默认值：`[tools.command]`、`auto/local/acp`、install.sh、子 Agent 本地化 | ☐ |
+| 18.5 | 配置/路由/默认值：`[tools.command]`、`auto/local/acp`、install.sh、子 Agent 本地化 | ☑（2026-12-09） |
 | 18.6 | 测试与文档：fake ACP client、Paseo 手工验收、README/Arch/PLAN/CHANGELOG | ☐ |
 | 18.7 | 发布 v0.20.0 | ☐ |
 
@@ -3760,6 +3760,8 @@ Phase 14 优先级与拆分说明：
 18.3 完成记录（2026-12-09，实际耗时约 50 分钟）：新增 `jessica-cli/src/acp_terminal.rs`，实现 `AcpTerminalCommandRunner`：`terminal/create`（command/args/cwd/env/outputByteLimit）、`wait_for_exit`（timeout + prompt cancel）、`terminal/output`、`terminal/kill`、`terminal/release`；创建后通过 FIFO writer 发送 `ToolCallContent::Terminal`；`CommandError` 新增 `Unavailable`/`Remote` 并更新 `exec` 渲染；`AcpService` 在 `initialize` 记录 `clientCapabilities.terminal`，`execute_prompt` 在能力为真时为 `TurnScope` 注入 ACP runner。`TurnScope`/`build_engine`/`CliToolProvider` 增加可选命令 runner，`bash`/`exec` 可路由而 Git 工具保持本地。测试：acp_terminal 3 个单测（敏感 env 过滤、exit code 归一化），全量 1350 passed, 0 failed, 2 ignored。未修改冻结 API/schema，未新增 crate；取消/关闭清理留给 18.4。
 
 18.4 完成记录（2026-12-09，实际耗时约 35 分钟）：新增 `TerminalRegistry`，按 ACP session 记录 active terminal、限制并发（当前固定 4，18.5 接配置），`shutdown` 逐个 `terminal/kill` + `terminal/release` 并清理集合；`AcpSession` 增加 `terminals: OnceLock<Arc<TerminalRegistry>>`、`attach_terminals`/`terminals`/`shutdown_terminals`，`cancel_lifetime` 触发 best-effort `spawn_shutdown`；`session/new`、`session/load`、`session/resume` 在客户端能力为真时绑定 registry；`session/close`/`delete` 在 prompt drain 后等待 terminal shutdown；runner 在 create 后注册、wait/output/release 后注销，超时/取消先 kill 再 release。全量 1350 passed, 0 failed, 2 ignored；未修改冻结 API/schema，未新增 crate。
+
+18.5 完成记录（2026-12-09，实际耗时约 30 分钟）：`jessica-cli` 新增 `CommandBackend`（`auto`/`local`/`acp`，配置默认 `local`）与 `[tools.command]`（`backend`、`max_terminals_per_session`，默认 4），加载期拒绝 0 终端和未知字段；`execute_prompt` 按配置选择 ACP runner、本地 runner 或 `UnavailableCommandRunner`（`acp` 但客户端不支持时结构化失败）；ACP session registry 使用配置上限；`install.sh` 新装模板启用 `[tools.bash]` 并设置 `backend = "auto"`，已有配置不重写；子 Agent 仍使用本地 `BashTool`/`HarnessCommandRunner`。测试：config 2 个（默认/解析、0 与未知值拒绝），全量 1352 passed, 0 failed, 2 ignored。未修改冻结 API/schema，未新增 crate。
 
 ---
 

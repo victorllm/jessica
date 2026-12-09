@@ -372,6 +372,19 @@ fn synthetic_status(exit_code: Option<i32>, signal: Option<&str>) -> ExitStatus 
     }
 }
 
+/// Command runner used when `backend = "acp"` is configured but the client
+/// did not advertise the terminal capability.
+pub(crate) struct UnavailableCommandRunner;
+
+#[async_trait]
+impl CommandRunner for UnavailableCommandRunner {
+    async fn run(&self, _request: CommandRequest) -> Result<CommandOutput, CommandError> {
+        Err(CommandError::Unavailable {
+            message: "the ACP client does not support terminal execution".to_owned(),
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

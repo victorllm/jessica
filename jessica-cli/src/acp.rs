@@ -94,10 +94,10 @@ use crate::acp_session::{
     AcpSession, AcpSessionRegistry, HistoryLimits, PromptGuard, SessionError, prompt_text,
 };
 use crate::acp_store::{AcpLoadError, AcpPersistence, AcpSessionIndex};
-use crate::acp_terminal::{AcpTerminalCommandRunner, TerminalRegistry};
+use crate::acp_terminal::{AcpTerminalCommandRunner, TerminalRegistry, UnavailableCommandRunner};
 use crate::app::{CliError, CliRuntime, TurnOutcome, TurnRequest, TurnScope};
 use crate::approval::approval_request_input;
-use crate::config::HarnessConfig;
+use crate::config::{CommandBackend, HarnessConfig};
 use crate::governance::{ToolPermissionDecision, ToolPermissionGate};
 use crate::hot_reload::ConfigWatcher;
 use crate::mcp::{MAX_MCP_SERVERS_PER_SESSION, McpError, McpSession, StdioServerConfig};
@@ -554,7 +554,7 @@ impl AcpService {
             session.attach_terminals(TerminalRegistry::new(
                 connection,
                 AcpSessionId::new(session.id()),
-                4,
+                self.config.tools.command.max_terminals_per_session,
             ));
         }
         if !mcp_configs.is_empty() {
@@ -649,7 +649,7 @@ impl AcpService {
             session.attach_terminals(TerminalRegistry::new(
                 connection.clone(),
                 AcpSessionId::new(session.id()),
-                4,
+                self.config.tools.command.max_terminals_per_session,
             ));
         }
 
@@ -867,7 +867,7 @@ impl AcpService {
             session.attach_terminals(TerminalRegistry::new(
                 connection,
                 AcpSessionId::new(session.id()),
-                4,
+                self.config.tools.command.max_terminals_per_session,
             ));
         }
         tracing::debug!(session_id = session.id(), "acp session resumed");
@@ -1499,22 +1499,40 @@ async fn execute_prompt(service: &AcpService, request: PromptExecutionRequest) -
         Ok(runtime) => runtime,
         Err(()) => return PromptExecution::failure(),
     };
+    let command_backend = runtime.config_snapshot().tools.command.backend;
     let scope = match TurnScope::new(cwd, token.clone()).await {
         Ok(scope) => scope,
         Err(_) => return PromptExecution::failure(),
     };
-    let runner = match (client_terminal, connection, session_id, updates, terminals) {
-        (true, Some(connection), Some(session_id), Some(updates), Some(terminals)) => {
-            let runner: Arc<dyn CommandRunner> = AcpTerminalCommandRunner::new(
-                connection,
-                session_id,
-                token.clone(),
-                updates,
-                terminals,
-            );
-            Some(runner)
+    let runner: Option<Arc<dyn CommandRunner>> = match command_backend {
+        CommandBackend::Local => None,
+        CommandBackend::Auto => match (client_terminal, connection, session_id, updates, terminals)
+        {
+            (true, Some(connection), Some(session_id), Some(updates), Some(terminals)) => {
+                Some(AcpTerminalCommandRunner::new(
+                    connection,
+                    session_id,
+                    token.clone(),
+                    updates,
+                    terminals,
+                ))
+            }
+            _ => None,
+        },
+        CommandBackend::Acp => {
+            match (client_terminal, connection, session_id, updates, terminals) {
+                (true, Some(connection), Some(session_id), Some(updates), Some(terminals)) => {
+                    Some(AcpTerminalCommandRunner::new(
+                        connection,
+                        session_id,
+                        token.clone(),
+                        updates,
+                        terminals,
+                    ))
+                }
+                _ => Some(Arc::new(UnavailableCommandRunner)),
+            }
         }
-        _ => None,
     };
     let scope = match runner {
         Some(runner) => scope.with_command_runner(runner),

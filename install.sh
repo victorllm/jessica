@@ -580,13 +580,20 @@ path = "$home_toml/memory.db"
 enabled = false
 path = "$home_toml/skills.db"
 
-# The built-in tool allowlist is bash, read_file, and write_file. Native bash
-# is hidden until explicitly enabled here; the allowlist alone is not enough:
-#
-# [tools.bash]
-# enabled = true
-# sandbox = "process"
-#
+# The built-in tool allowlist is bash, read_file, and write_file. New installs
+# enable native bash behind the normal policy and approval checks. The "safe"
+# profile still excludes it.
+[tools.bash]
+enabled = true
+sandbox = "process"
+
+# "auto" uses the ACP client terminal when the client advertises terminal
+# support, and the local supervisor otherwise. Use "local" for strict local
+# environment isolation; "acp" requires the client capability.
+[tools.command]
+backend = "auto"
+max_terminals_per_session = 4
+
 # To restrict the allowlist, uncomment and edit:
 #
 # [policy]

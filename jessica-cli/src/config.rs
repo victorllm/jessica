@@ -323,6 +323,40 @@ impl BashToolConfig {
     }
 }
 
+/// Backend used for native `bash` and `exec` commands.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CommandBackend {
+    /// Use the ACP client terminal when it advertises `terminal`; otherwise
+    /// use the local supervisor.
+    #[default]
+    Auto,
+    /// Always execute in the Jessica process under the local supervisor.
+    Local,
+    /// Require the ACP client terminal. A client without the capability
+    /// receives a structured tool error instead of a silent fallback.
+    Acp,
+}
+
+/// Command backend and terminal limits.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct CommandToolConfig {
+    /// Backend used for `bash` and `exec`.
+    pub backend: CommandBackend,
+    /// Maximum concurrent client terminals per ACP session.
+    pub max_terminals_per_session: usize,
+}
+
+impl Default for CommandToolConfig {
+    fn default() -> Self {
+        Self {
+            backend: CommandBackend::Local,
+            max_terminals_per_session: 4,
+        }
+    }
+}
+
 /// Configuration for the native `list_dir` tool.
 ///
 /// The ignored names are matched against entries at the listed directory level.
@@ -612,6 +646,8 @@ pub struct ToolsConfig {
     pub edit_file: ToolLimitConfig,
     /// Enable gate and optional limits for the native `bash` tool.
     pub bash: BashToolConfig,
+    /// Backend and terminal limits for `bash` and `exec`.
+    pub command: CommandToolConfig,
     /// Ignore list and limits for the native `list_dir` tool.
     pub list_dir: ListDirToolConfig,
     /// Ignore list, search bounds, and limits for the native `grep` tool.
@@ -643,6 +679,7 @@ impl Default for ToolsConfig {
             apply_patch: ToolLimitConfig::default(),
             edit_file: ToolLimitConfig::default(),
             bash: BashToolConfig::default(),
+            command: CommandToolConfig::default(),
             list_dir: ListDirToolConfig::default(),
             grep: GrepToolConfig::default(),
             git_status: ToolLimitConfig::default(),
@@ -847,6 +884,11 @@ impl ToolsConfig {
             global_timeout_ms,
             Some(bash_cap_ms),
         )?;
+        if self.command.max_terminals_per_session == 0 {
+            return Err(invalid(
+                "tools.command.max_terminals_per_session must be at least 1",
+            ));
+        }
         validate_tool_limits(
             "tools.list_dir",
             &self.list_dir.limits(),
@@ -2424,6 +2466,39 @@ mod tests {
             2048,
             "without a tighter guard the configured cap applies"
         );
+    }
+
+    #[test]
+    fn command_backend_defaults_to_local_and_parses_explicit_values() {
+        let default = HarnessConfig::default();
+        assert_eq!(default.tools.command.backend, CommandBackend::Local);
+        assert_eq!(default.tools.command.max_terminals_per_session, 4);
+
+        let config = HarnessConfig::from_toml_str(
+            "[tools.command]\nbackend = \"auto\"\nmax_terminals_per_session = 2\n",
+        )
+        .expect("the command backend table must parse");
+        assert_eq!(config.tools.command.backend, CommandBackend::Auto);
+        assert_eq!(config.tools.command.max_terminals_per_session, 2);
+
+        let acp = HarnessConfig::from_toml_str("[tools.command]\nbackend = \"acp\"\n")
+            .expect("the acp backend must parse");
+        assert_eq!(acp.tools.command.backend, CommandBackend::Acp);
+    }
+
+    #[test]
+    fn command_backend_rejects_zero_terminals_and_unknown_values() {
+        let zero = HarnessConfig::from_toml_str("[tools.command]\nmax_terminals_per_session = 0\n")
+            .expect_err("zero terminals must be rejected");
+        assert!(zero.to_string().contains("max_terminals_per_session"));
+
+        let unknown = HarnessConfig::from_toml_str("[tools.command]\nbackend = \"remote\"\n")
+            .expect_err("unknown backends must be rejected");
+        assert!(unknown.to_string().contains("backend"));
+
+        let unknown_field = HarnessConfig::from_toml_str("[tools.command]\ntrust = true\n")
+            .expect_err("unknown fields must be rejected");
+        assert!(unknown_field.to_string().contains("trust"));
     }
 
     #[test]
