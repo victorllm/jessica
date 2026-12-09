@@ -94,7 +94,7 @@ use crate::acp_session::{
     AcpSession, AcpSessionRegistry, HistoryLimits, PromptGuard, SessionError, prompt_text,
 };
 use crate::acp_store::{AcpLoadError, AcpPersistence, AcpSessionIndex};
-use crate::acp_terminal::AcpTerminalCommandRunner;
+use crate::acp_terminal::{AcpTerminalCommandRunner, TerminalRegistry};
 use crate::app::{CliError, CliRuntime, TurnOutcome, TurnRequest, TurnScope};
 use crate::approval::approval_request_input;
 use crate::config::HarnessConfig;
@@ -177,11 +177,12 @@ pub(crate) async fn run(
             agent_client_protocol::on_receive_request!(),
         )
         .on_receive_request(
-            async move |request: NewSessionRequest, responder, _connection| {
-                match new_session_service.new_session(request).await {
-                    Ok(response) => responder.respond(response),
-                    Err(error) => responder.respond_with_error(error),
-                }
+            async move |request: NewSessionRequest, responder, connection| match new_session_service
+                .new_session(request, Some(connection))
+                .await
+            {
+                Ok(response) => responder.respond(response),
+                Err(error) => responder.respond_with_error(error),
             },
             agent_client_protocol::on_receive_request!(),
         )
@@ -212,8 +213,11 @@ pub(crate) async fn run(
             agent_client_protocol::on_receive_request!(),
         )
         .on_receive_request(
-            async move |request: ResumeSessionRequest, responder, _connection| {
-                match resume_session_service.resume_session(request).await {
+            async move |request: ResumeSessionRequest, responder, connection| {
+                match resume_session_service
+                    .resume_session(request, connection)
+                    .await
+                {
                     Ok(response) => responder.respond(response),
                     Err(error) => responder.respond_with_error(error),
                 }
@@ -519,7 +523,11 @@ impl AcpService {
     }
 
     /// Implements `session/new`.
-    async fn new_session(&self, request: NewSessionRequest) -> Result<NewSessionResponse, Error> {
+    async fn new_session(
+        &self,
+        request: NewSessionRequest,
+        connection: Option<ConnectionTo<Client>>,
+    ) -> Result<NewSessionResponse, Error> {
         if self.is_closing() {
             return Err(shutting_down_error());
         }
@@ -540,6 +548,15 @@ impl AcpService {
             .create(request.cwd)
             .await
             .map_err(session_error)?;
+        if self.client_supports_terminal()
+            && let Some(connection) = connection
+        {
+            session.attach_terminals(TerminalRegistry::new(
+                connection,
+                AcpSessionId::new(session.id()),
+                4,
+            ));
+        }
         if !mcp_configs.is_empty() {
             // Start MCP before returning session/new so the client never sees
             // a session whose declared servers failed silently. Any already
@@ -628,6 +645,13 @@ impl AcpService {
             Ok(session) => session,
             Err(error) => return responder.respond_with_error(session_error(error)),
         };
+        if self.client_supports_terminal() {
+            session.attach_terminals(TerminalRegistry::new(
+                connection.clone(),
+                AcpSessionId::new(session.id()),
+                4,
+            ));
+        }
 
         for update in history_updates(session.cwd(), &replay_history) {
             let notification =
@@ -779,6 +803,7 @@ impl AcpService {
                     "acp deleted session drain timed out"
                 );
             }
+            session.shutdown_terminals().await;
         }
         if !deleted && !was_live {
             return Err(session_not_found(&request.session_id));
@@ -795,6 +820,7 @@ impl AcpService {
     async fn resume_session(
         &self,
         request: ResumeSessionRequest,
+        connection: ConnectionTo<Client>,
     ) -> Result<ResumeSessionResponse, Error> {
         if self.is_closing() {
             return Err(shutting_down_error());
@@ -837,6 +863,13 @@ impl AcpService {
             .restore(session_id.clone(), index.cwd().to_path_buf(), history)
             .await
             .map_err(session_error)?;
+        if self.client_supports_terminal() {
+            session.attach_terminals(TerminalRegistry::new(
+                connection,
+                AcpSessionId::new(session.id()),
+                4,
+            ));
+        }
         tracing::debug!(session_id = session.id(), "acp session resumed");
         Ok(ResumeSessionResponse::new())
     }
@@ -863,6 +896,7 @@ impl AcpService {
                     "acp closed session drain timed out"
                 );
             }
+            session.shutdown_terminals().await;
             tracing::debug!(session_id = %session_id, "acp session closed");
             return Ok(CloseSessionResponse::new());
         }
@@ -1284,6 +1318,7 @@ async fn run_prompt_worker(
     } = prepared;
     let session_id = session.id().to_owned();
     let cwd = session.cwd().to_path_buf();
+    let terminals = session.terminals();
     drop(session);
 
     let observations = Arc::new(PromptObservations::default());
@@ -1324,6 +1359,7 @@ async fn run_prompt_worker(
             updates: Some(updates.clone()),
             session_id: Some(acp_session_id),
             client_terminal: service.client_supports_terminal(),
+            terminals,
         },
     )
     .await;
@@ -1437,6 +1473,8 @@ struct PromptExecutionRequest {
     session_id: Option<AcpSessionId>,
     /// Whether the client advertised the `terminal` capability.
     client_terminal: bool,
+    /// Session-owned terminal registry.
+    terminals: Option<Arc<TerminalRegistry>>,
 }
 
 /// Runs the agent loop and maps its terminal state.
@@ -1455,6 +1493,7 @@ async fn execute_prompt(service: &AcpService, request: PromptExecutionRequest) -
         updates,
         session_id,
         client_terminal,
+        terminals,
     } = request;
     let runtime = match service.runtime().await {
         Ok(runtime) => runtime,
@@ -1464,10 +1503,15 @@ async fn execute_prompt(service: &AcpService, request: PromptExecutionRequest) -
         Ok(scope) => scope,
         Err(_) => return PromptExecution::failure(),
     };
-    let runner = match (client_terminal, connection, session_id, updates) {
-        (true, Some(connection), Some(session_id), Some(updates)) => {
-            let runner: Arc<dyn CommandRunner> =
-                AcpTerminalCommandRunner::new(connection, session_id, token.clone(), updates);
+    let runner = match (client_terminal, connection, session_id, updates, terminals) {
+        (true, Some(connection), Some(session_id), Some(updates), Some(terminals)) => {
+            let runner: Arc<dyn CommandRunner> = AcpTerminalCommandRunner::new(
+                connection,
+                session_id,
+                token.clone(),
+                updates,
+                terminals,
+            );
             Some(runner)
         }
         _ => None,
@@ -2408,6 +2452,7 @@ mod tests {
                 updates: None,
                 session_id: None,
                 client_terminal: false,
+                terminals: None,
             },
         )
         .await;
@@ -2639,7 +2684,7 @@ mod tests {
         assert_eq!(error.code, ErrorCode::INTERNAL_ERROR);
         assert_eq!(error.message, "agent is shutting down");
         let new_session_error = service
-            .new_session(NewSessionRequest::new(root))
+            .new_session(NewSessionRequest::new(root), None)
             .await
             .expect_err("shutdown must reject session creation");
         assert_eq!(new_session_error.code, ErrorCode::INTERNAL_ERROR);
@@ -2723,7 +2768,7 @@ mod tests {
             with_prompt,
         ] {
             let error = service
-                .new_session(request)
+                .new_session(request, None)
                 .await
                 .expect_err("unsupported session field must be rejected");
             assert_eq!(error.code, ErrorCode::INVALID_PARAMS);

@@ -6,8 +6,9 @@
 //! output, and releases the terminal. ACP v1 has no stdin method, so commands
 //! are non-interactive.
 
+use std::collections::HashSet;
 use std::process::ExitStatus;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use agent_client_protocol::Client;
 use agent_client_protocol::v1::ConnectionTo;
@@ -56,6 +57,81 @@ const SENSITIVE_ENV_PREFIXES: &[&str] = &[
     "DYLD_",
 ];
 
+/// Tracks the terminals owned by one ACP session.
+pub(crate) struct TerminalRegistry {
+    /// Agent-to-client connection used to reclaim terminals.
+    connection: ConnectionTo<Client>,
+    /// ACP session that owns the terminals.
+    session_id: AcpSessionId,
+    /// Maximum concurrent terminals.
+    max_terminals: usize,
+    /// Terminals created by this session and not yet released.
+    active: Mutex<HashSet<TerminalId>>,
+}
+
+impl TerminalRegistry {
+    /// Creates a registry for one ACP session.
+    pub(crate) fn new(
+        connection: ConnectionTo<Client>,
+        session_id: AcpSessionId,
+        max_terminals: usize,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            connection,
+            session_id,
+            max_terminals: max_terminals.max(1),
+            active: Mutex::new(HashSet::new()),
+        })
+    }
+
+    /// Registers a created terminal without exceeding the session bound.
+    pub(crate) fn register(&self, terminal_id: &TerminalId) -> Result<(), CommandError> {
+        let mut active = self.active.lock().unwrap_or_else(PoisonError::into_inner);
+        if active.len() >= self.max_terminals {
+            return Err(CommandError::Unavailable {
+                message: format!(
+                    "session terminal limit reached (maximum {})",
+                    self.max_terminals
+                ),
+            });
+        }
+        active.insert(terminal_id.clone());
+        Ok(())
+    }
+
+    /// Removes a terminal from the session registry.
+    pub(crate) fn unregister(&self, terminal_id: &TerminalId) {
+        self.active
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(terminal_id);
+    }
+
+    /// Kills and releases every terminal still owned by the session.
+    pub(crate) async fn shutdown(&self) {
+        let terminals: Vec<TerminalId> = self
+            .active
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .cloned()
+            .collect();
+        for terminal_id in terminals {
+            let kill = KillTerminalRequest::new(self.session_id.clone(), terminal_id.clone());
+            let _ = self.connection.send_request(kill).block_task().await;
+            let release = ReleaseTerminalRequest::new(self.session_id.clone(), terminal_id.clone());
+            let _ = self.connection.send_request(release).block_task().await;
+            self.unregister(&terminal_id);
+        }
+    }
+
+    /// Spawns a best-effort shutdown from a synchronous session path.
+    pub(crate) fn spawn_shutdown(self: &Arc<Self>) {
+        let registry = Arc::clone(self);
+        tokio::spawn(async move { registry.shutdown().await });
+    }
+}
+
 /// Runs command requests through the ACP client's `terminal/*` methods.
 pub(crate) struct AcpTerminalCommandRunner {
     /// Agent-to-client connection used for terminal requests.
@@ -66,6 +142,8 @@ pub(crate) struct AcpTerminalCommandRunner {
     cancel: CancellationToken,
     /// FIFO writer used for terminal tool-call content.
     updates: mpsc::UnboundedSender<WriterMessage>,
+    /// Session-owned terminal registry.
+    registry: Arc<TerminalRegistry>,
 }
 
 impl AcpTerminalCommandRunner {
@@ -75,12 +153,14 @@ impl AcpTerminalCommandRunner {
         session_id: AcpSessionId,
         cancel: CancellationToken,
         updates: mpsc::UnboundedSender<WriterMessage>,
+        registry: Arc<TerminalRegistry>,
     ) -> Arc<Self> {
         Arc::new(Self {
             connection,
             session_id,
             cancel,
             updates,
+            registry,
         })
     }
 
@@ -184,6 +264,7 @@ impl AcpTerminalCommandRunner {
     async fn release(&self, terminal_id: &TerminalId) {
         let release = ReleaseTerminalRequest::new(self.session_id.clone(), terminal_id.clone());
         let _ = self.connection.send_request(release).block_task().await;
+        self.registry.unregister(terminal_id);
     }
 }
 
@@ -191,6 +272,10 @@ impl AcpTerminalCommandRunner {
 impl CommandRunner for AcpTerminalCommandRunner {
     async fn run(&self, request: CommandRequest) -> Result<CommandOutput, CommandError> {
         let terminal_id = self.create_terminal(&request).await?;
+        if let Err(error) = self.registry.register(&terminal_id) {
+            self.release(&terminal_id).await;
+            return Err(error);
+        }
         if let Some(call_id) = request.call_id.as_deref() {
             self.publish_terminal(call_id, &terminal_id);
         }
