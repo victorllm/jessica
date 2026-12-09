@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use jessica_core::tool::{Tool, ToolSchema};
-use jessica_core::types::ToolResult;
+use jessica_core::types::{ToolCall, ToolResult};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -124,6 +124,18 @@ impl Tool for ExecTool {
     }
 
     async fn execute(&self, args: Value) -> ToolResult {
+        self.execute_with_id(args, None).await
+    }
+
+    async fn execute_with_call(&self, call: &ToolCall) -> ToolResult {
+        self.execute_with_id(call.arguments.clone(), Some(call.id.clone()))
+            .await
+    }
+}
+
+impl ExecTool {
+    /// Executes one request, optionally carrying the originating call id.
+    async fn execute_with_id(&self, args: Value, call_id: Option<String>) -> ToolResult {
         let args: ExecArgs = match serde_json::from_value(args) {
             Ok(args) => args,
             Err(error) => return failure(format!("invalid exec arguments: {error}")),
@@ -169,6 +181,7 @@ impl Tool for ExecTool {
             env_allowlist: self.env_allowlist.clone(),
             timeout,
             output_limit: self.output_limit,
+            call_id,
         };
         let result = self.runner.run(request).await;
         let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -182,7 +195,7 @@ impl Tool for ExecTool {
 
 /// Renders a completed command as structured JSON.
 fn render_output(output: &CommandOutput, duration_ms: u64, timeout: Duration) -> String {
-    let exit_code = output.status.code();
+    let exit_code = output.exit_code.or_else(|| output.status.code());
     let status = if exit_code.is_some() {
         "exited"
     } else {
@@ -192,6 +205,8 @@ fn render_output(output: &CommandOutput, duration_ms: u64, timeout: Duration) ->
         "status": status,
         "tool": "exec",
         "exit_code": exit_code,
+        "signal": output.signal.as_deref(),
+        "merged": output.merged,
         "duration_ms": duration_ms,
         "timeout_ms": u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
         "stdout": String::from_utf8_lossy(&output.stdout.bytes),
@@ -235,6 +250,9 @@ mod tests {
     fn completed(code: i32, stdout: &[u8], stderr: &[u8]) -> CommandOutput {
         CommandOutput {
             status: exit_status(code),
+            exit_code: Some(code),
+            signal: None,
+            merged: false,
             stdout: stream(stdout),
             stderr: stream(stderr),
         }
@@ -248,6 +266,21 @@ mod tests {
         let concrete = Arc::new(RecordingRunner::repeating(completed(0, b"", b"")));
         let runner: Arc<dyn CommandRunner> = concrete.clone();
         (concrete, tool_with(runner, Duration::from_secs(2)))
+    }
+
+    #[tokio::test]
+    async fn execute_with_call_forwards_the_call_id() {
+        let (runner, tool) = recording();
+        let call = ToolCall::new("call-exec", "exec", json!({"program": "true"}));
+
+        let result = tool.execute_with_call(&call).await;
+
+        assert!(!result.is_error, "unexpected failure: {}", result.content);
+        assert_eq!(
+            runner.requests()[0].call_id.as_deref(),
+            Some("call-exec"),
+            "the ACP backend needs the originating call id"
+        );
     }
 
     #[tokio::test]

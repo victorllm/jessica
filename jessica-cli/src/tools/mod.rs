@@ -125,7 +125,8 @@ pub(crate) fn native_candidates(root: &Path, config: &HarnessConfig) -> Vec<Cata
         BashTool::with_limits(bash_timeout, supervisor.max_output_bytes)
             .with_content_limit(supervisor.max_output_bytes)
             .with_env_allowlist(supervisor.env_allowlist)
-            .with_current_dir(root.to_path_buf()),
+            .with_current_dir(root.to_path_buf())
+            .with_runner(Arc::clone(&runner)),
     );
     vec![
         CatalogCandidate::from_tool(read, ToolSource::Native),
