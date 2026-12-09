@@ -1319,6 +1319,7 @@ async fn run_prompt_worker(
     let session_id = session.id().to_owned();
     let cwd = session.cwd().to_path_buf();
     let terminals = session.terminals();
+    let terminal_registry = terminals.clone();
     drop(session);
 
     let observations = Arc::new(PromptObservations::default());
@@ -1363,6 +1364,13 @@ async fn run_prompt_worker(
         },
     )
     .await;
+
+    // A tool future can be dropped between creating a terminal and releasing
+    // it. Reclaim anything the runner did not release before closing the
+    // prompt, so cancellation cannot leak a client process.
+    if let Some(terminals) = terminal_registry {
+        terminals.shutdown().await;
+    }
 
     // A cancelled or failed turn can stop between a tool start and its result.
     // Close every remainder before the barrier so no client sees a tool stuck
