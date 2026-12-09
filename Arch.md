@@ -1,6 +1,6 @@
 # Jessica 架构（当前实现）
 
-> 状态快照：2026-12-07，对应 workspace 版本 `0.19.0`。
+> 状态快照：2026-12-09，对应 workspace 版本 `0.20.0`。
 >
 > 除第 13 节末尾明确标注为“设计（尚未实现）”的子节外，本文只描述**已经落地并可验收**的架构，不描述未来计划。`README.md` 面向使用与行为说明，`PLAN.md` 面向任务与进度，本文面向代码结构与运行时数据流。若三者冲突，以代码与验收测试为准。
 
@@ -76,7 +76,7 @@ Jessica 是一个确定性 Rust Agent 运行时，核心目标不是让模型“
 
 ## 3. Workspace 与依赖方向
 
-Workspace 使用 `resolver = "2"`，版本单一来源为根 `Cargo.toml` 的 `[workspace.package] version = "0.19.0"`。
+Workspace 使用 `resolver = "2"`，版本单一来源为根 `Cargo.toml` 的 `[workspace.package] version = "0.20.0"`。
 
 | Crate | 角色 | 允许的内部依赖 | 关键实现依赖 |
 | --- | --- | --- | --- |
@@ -1814,7 +1814,7 @@ jessica data prune --artifacts [--dry-run] [--yes] [--json]
 
 ## 22. 审计完整性与负证据（v0.19.0）
 
-> 22.1–22.7 已于 v0.19.0 落地（`trace audit`、detached turn-set manifest、原子 bundle/manifest 导出与测试）；22.8 是 v0.20.0 候选。目标是在不改 trace schema 4、bundle v1/v2/v3、`jessica-core` / `jessica-engine` 公共 API 的前提下，让“证据集合是否完整”也成为可检查、可外部锚定的事实。
+> 22.1–22.7 已于 v0.19.0 落地（`trace audit`、detached turn-set manifest、原子 bundle/manifest 导出与测试）；22.8 是后续候选，不进入 v0.20.0。目标是在不改 trace schema 4、bundle v1/v2/v3、`jessica-core` / `jessica-engine` 公共 API 的前提下，让“证据集合是否完整”也成为可检查、可外部锚定的事实。
 
 ### 22.1 目标与非目标
 
@@ -1934,7 +1934,9 @@ bundle 与 manifest 都使用同目录临时文件：
 - 原子写：写入中途失败/rename 失败注入，最终路径不存在或保持旧内容，临时文件清理；权限 0600。
 - 文档与 CLI usage。
 
-### 22.8 v0.20.0 候选
+### 22.8 后续候选
+
+以下候选不进入 v0.20.0（v0.20.0 的主题是 Agent 命令执行，见第 23 节）：
 
 - Merkle inclusion/omission proof 或 expected turn-set 服务端对照；
 - manifest 纳入 bundle v4 与签名 envelope；
@@ -1943,7 +1945,218 @@ bundle 与 manifest 都使用同目录临时文件：
 
 ---
 
-## 23. 结论
+## 23. Agent 命令执行（v0.20.0）
+
+> 23.1–23.9 已于 v0.20.0 落地：本地/ACP 双后端、`[tools.command]` 路由、`ToolCallContent::Terminal`、session 级终端清理与 ACP E2E。23.10 是后续候选。
+
+### 23.1 目标与非目标
+
+目标：
+
+- 让 `bash` / `exec` 在合适的 profile 与新安装配置下可用，仍受 allowlist、approval、timeout、输出上限和结果管理约束；
+- 在 ACP 客户端声明 `terminal` 能力时，把命令交给客户端终端执行，使命令在 Paseo 的 tool call 中可见；
+- 客户端不支持时回退本地；`backend = "acp"` 不支持时结构化失败，不静默改变执行位置；
+- cancel、timeout、`session/close`、`session/delete`、进程 shutdown 都 kill + release 终端；
+- 不修改冻结公共 API，不改变 trace schema，不新增第三方 crate。
+
+非目标：
+
+- 交互式 PTY / stdin 输入（ACP v1 `terminal/*` 没有写入 stdin 的方法）；
+- 后台终端、跨 turn 重连、终端持久化；
+- process group / rlimits（仍属 Deferred）；
+- HTTP/SSE MCP、ACP v2、client `fs/*`；
+- 斜杠命令系统（包括 `/compact`）。
+
+### 23.2 架构
+
+```text
+模型
+  └─ bash / exec（schema、policy、approval、trace 不变）
+       └─ CommandRunner
+            ├─ LocalCommandRunner
+            │    └─ jessica-harness supervisor
+            │       （清空环境、allowlist、timeout、输出上限）
+            └─ AcpTerminalCommandRunner
+                 └─ terminal/create / wait_for_exit / output / kill / release
+```
+
+`jessica-tools` 的 `CommandRunner` 仍是唯一执行契约。新增/调整：
+
+- `CommandRequest` 增加 `call_id: Option<String>`，让 ACP 后端把终端挂到正确的 tool call；
+- `BashTool` 不再直接持有 `tokio::process::Command`，改为可注入 `Arc<dyn CommandRunner>`；默认路径保留给独立测试；
+- `BashTool` / `ExecTool` 实现 `Tool::execute_with_call`，把 call id 传入 `CommandRequest`；
+- `CommandOutput` 增加归一化退出信息：`exit_code: Option<i32>`、`signal: Option<String>`、`merged: bool`；本地 runner 继续携带 `ExitStatus`；
+- 结果格式保持现有 `bash` 文本与 `exec` JSON 形状；ACP 合并流在结果中标记。
+
+### 23.3 路由与配置
+
+```toml
+[tools.bash]
+enabled = true
+sandbox = "process"
+
+[tools.command]
+backend = "auto"            # auto | local | acp
+max_terminals_per_session = 4
+```
+
+语义：
+
+- `auto`：ACP 客户端声明 `terminal`，且当前工具是 `bash` / `exec` → ACP 终端；否则本地；
+- `local`：始终在 Jessica 进程内执行；
+- `acp`：强制 ACP 终端；客户端不支持时返回结构化工具错误，不回退；
+- `bash` 的 `enabled` 门控仍然有效；`exec` 仍需加入 `policy.allowed_tools`；
+- `backend` 可热加载，下一 turn 生效；ACP 能力在 `initialize` 时固定；
+- 子 Agent 一律使用本地后端，不继承 ACP 终端路由。
+
+默认值：
+
+- 代码默认 `backend = "local"`，保持向后兼容；
+- 新安装生成的 `harness.toml` 使用 `backend = "auto"` 并启用 `[tools.bash]`；
+- 已有配置不重写；
+- `safe` preset 仍只暴露只读工具；`exec` 不加入默认 allowlist。
+
+### 23.4 本地后端
+
+本地命令继续由 `jessica-harness` supervisor 执行：
+
+- `bash` 使用 `bash -c <command>`，`stdin = null`，`kill_on_drop = true`；
+- `exec` 直接启动 program + args，不经 shell；
+- 环境先清空，再按 allowlist 传入；
+- `cwd` canonical，限制在 turn workspace root；
+- timeout、stdout/stderr 上限、结果大小上限由现有预算控制；
+- 非零退出是“命令已执行但失败”，不是 spawn 错误。
+
+已知边界：本地 `kill_on_drop` 只保证直接子进程被终止；孙进程可能存活，process group/rlimits 仍属 Deferred，本版本不声称完整进程树清理。
+
+### 23.5 ACP 终端后端
+
+Paseo 的 ACP client 已声明：
+
+```js
+BASE_ACP_CLIENT_CAPABILITIES = {
+  fs: { readTextFile: false, writeTextFile: false },
+  terminal: true,
+}
+```
+
+并实现 `terminal/create`、`terminal/output`、`waitForTerminalExit`、`killTerminal`、`releaseTerminal`；终端进程是 Agent 进程的 sibling，继承 Paseo 的 launch env，而不是 Jessica 的运行时 env。
+
+Jessica 侧新增 `AcpTerminalCommandRunner`：
+
+1. `terminal/create`：
+   - `command`：`bash` 或 `exec.program`；
+   - `args`：`["-c", command]` 或 `exec.args`；
+   - `cwd`：canonical turn root；
+   - `env`：allowlist 中的变量与值；
+   - `outputByteLimit`：`max_output_bytes`；
+2. 发送 `tool_call_update`，content 为 `ToolCallContent::Terminal(terminal_id)`；
+3. `terminal/wait_for_exit`，同时 select 超时与 cancel token；
+4. `terminal/output` 取最终输出、`truncated`、`exitStatus`；
+5. `terminal/release`；
+6. 映射为 `CommandOutput`；超时/取消先 `terminal/kill` 再 release。
+
+`TerminalRegistry` 按 ACP session 维护终端：
+
+- 每 session 默认最多 4 个并发终端；
+- `session/cancel`、`session/close`、`session/delete`、进程 shutdown 遍历并 kill + release；
+- 传输失败时清理尽力而为，记录 `tracing::warn`，不 panic；
+- 终端 id 是客户端临时标识，不写入 trace。
+
+限制：
+
+- ACP v1 terminal 没有 stdin，交互式命令会挂起直到 timeout；文档明确；
+- 输出由客户端合并 stdout/stderr，并从开头截断；结果标记 `merged` / `truncated`；
+- `exitStatus.exitCode` 为 `null` 时记录 signal；无法还原为本地 `ExitStatus` 时使用归一化 `exit_code`；
+- 命令超时、客户端错误、未知 terminal 都返回结构化 `ToolResult` 错误。
+
+### 23.6 终端可见性
+
+创建终端后发送：
+
+```rust
+ToolCallUpdateFields::new()
+    .status(ToolCallStatus::InProgress)
+    .content(vec![ToolCallContent::Terminal(Terminal::new(terminal_id))])
+```
+
+Paseo 把 `terminalId` 映射到自己的终端面板，用户能看到实时输出。该更新必须：
+
+- 在 `ToolCallStarted` 之后；
+- 在 `terminal/release` 之前；
+- 与现有 update writer 的 FIFO 顺序一致；
+- 不替代最终 `ToolCallFinished` 的文本结果。
+
+### 23.7 安全与信任边界
+
+本地后端：
+
+- 清空环境，只传 allowlist；
+- `cwd` canonical，拒绝 workspace 外路径；
+- timeout、输出上限、结果大小上限；
+- approval + policy v2；
+- `bash` 命令字符串不解析；`exec` 的 program/args 可供 policy 匹配。
+
+ACP 终端后端：
+
+- 命令由客户端执行，Jessica 不能保证客户端的环境隔离；
+- Paseo 的终端继承 Paseo launch env，而不是 Jessica 运行时 env；
+- 如果 Paseo launch env 包含凭据，命令可以看到；
+- 因此 `backend = "local"` 是严格隔离选项；`auto` / `acp` 明确接受客户端信任边界；
+- `bash` / `exec` 的审批仍在终端创建前完成；拒绝或取消时不会创建终端；
+- 终端输出受 `outputByteLimit` 限制；token id 不写入 trace；
+- 不在日志、错误或 trace 中记录环境变量值或客户端凭据。
+
+### 23.8 证据与兼容性
+
+- 不新增 trace 事件；trace schema 4 不变；
+- 不改变 `jessica-core` / `jessica-engine` 公共 API；
+- 工具调用参数与结果已经记录 command/args/output，足以审计；
+- `tool_call_update` 中的 terminal 内容只属于 ACP 协议，不进入事件库；
+- `trace verify`、`trace verify --replay`、bundle、signature、audit 不回归；
+- 不新增第三方 crate；ACP v1 的 `terminal/*` 由现有 `agent-client-protocol` crate 提供。
+
+### 23.9 测试矩阵
+
+本地：
+
+- `bash` 未启用：不可见，调用无副作用；
+- 启用：stdout/stderr、非零退出、timeout、输出上限；
+- env 过滤与 cwd 逃逸；
+- policy deny / approval deny；
+- `exec` argv 不经 shell；
+- trace verify/replay 不回归。
+
+ACP（fake client）：
+
+- `initialize` 声明 `terminal: true`；
+- `terminal/create` 的 command/args/cwd/env/outputByteLimit 正确；
+- 收到 `ToolCallContent::Terminal`；
+- wait → output → release 顺序正确；
+- cancel / timeout → kill + release；
+- close / delete / shutdown 清理全部终端；
+- `terminal: false`：`auto` 回退本地，`acp` 返回错误；
+- 客户端错误、未知 terminal、输出截断；
+- 子 Agent 使用本地后端；
+- 多 session 并发终端互不干扰。
+
+Paseo：
+
+- 命令终端可见、审批可拒绝、cancel 可终止；
+- 退出码与输出截断；
+- 检查 env 中是否出现不应出现的凭据，记录实际结果。
+
+### 23.10 后续候选
+
+- process group / rlimits；
+- PTY / stdin 输入（需要 ACP 协议或客户端扩展）；
+- 后台终端与跨 turn 重连；
+- 终端输出流式进入模型（需要 tool progress 事件）；
+- 斜杠命令系统（独立主题）。
+
+---
+
+## 24. 结论
 
 Jessica 的架构可以概括为五层同心边界：
 

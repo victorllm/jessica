@@ -25,13 +25,30 @@ impl CommandRunner for HarnessCommandRunner {
             .with_output_limit(request.output_limit);
         match run_supervised(&spec, request.timeout).await {
             Ok(output) => Ok(CommandOutput {
+                exit_code: output.status.code(),
+                signal: signal_name(&output.status),
                 status: output.status,
+                merged: false,
                 stdout: convert_stream(output.stdout),
                 stderr: convert_stream(output.stderr),
             }),
             Err(error) => Err(convert_error(error)),
         }
     }
+}
+
+/// Returns the terminating signal number when the platform exposes one.
+#[cfg(unix)]
+fn signal_name(status: &std::process::ExitStatus) -> Option<String> {
+    use std::os::unix::process::ExitStatusExt;
+    status.signal().map(|signal| signal.to_string())
+}
+
+/// Returns no signal information on platforms without Unix signals.
+#[cfg(not(unix))]
+fn signal_name(status: &std::process::ExitStatus) -> Option<String> {
+    let _ = status;
+    None
 }
 
 /// Converts one captured supervisor stream.
@@ -74,6 +91,7 @@ mod tests {
             env_allowlist: Vec::new(),
             timeout,
             output_limit: 4096,
+            call_id: None,
         }
     }
 

@@ -31,6 +31,12 @@ pub struct CommandRequest {
     pub timeout: Duration,
     /// Maximum captured bytes per output stream.
     pub output_limit: usize,
+    /// Originating tool-call identifier, when the host has one.
+    ///
+    /// Local runners ignore this field. A runner that executes through an ACP
+    /// client terminal uses it to attach the terminal to the matching tool
+    /// call update.
+    pub call_id: Option<String>,
 }
 
 /// One captured output stream.
@@ -50,7 +56,18 @@ pub struct CommandStream {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommandOutput {
     /// Exit status of the command.
+    ///
+    /// Local runners always provide a real [`ExitStatus`]. Remote runners that
+    /// cannot reconstruct one use [`ExitStatus::from_raw`] when possible and
+    /// rely on [`Self::exit_code`] or [`Self::signal`] for the authoritative
+    /// result.
     pub status: ExitStatus,
+    /// Numeric exit code, when the command exited normally.
+    pub exit_code: Option<i32>,
+    /// Signal name, when the command was terminated by a signal.
+    pub signal: Option<String>,
+    /// Whether `stdout` contains a merged stdout/stderr stream.
+    pub merged: bool,
     /// Captured standard output.
     pub stdout: CommandStream,
     /// Captured standard error.
@@ -94,6 +111,18 @@ pub enum CommandError {
         /// Operating-system error.
         #[source]
         source: std::io::Error,
+    },
+    /// The selected execution backend is not available for this turn.
+    #[error("command execution is unavailable: {message}")]
+    Unavailable {
+        /// Content-free explanation.
+        message: String,
+    },
+    /// A remote execution backend failed outside the local process contract.
+    #[error("command execution failed: {message}")]
+    Remote {
+        /// Content-free explanation.
+        message: String,
     },
 }
 

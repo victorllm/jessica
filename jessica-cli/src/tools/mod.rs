@@ -50,8 +50,21 @@ pub(crate) enum ToolsCommand {
 /// The bash candidate is always constructed so inspection can explain its
 /// state, but the catalog hides it unless `tools.bash.enabled` is true.
 pub(crate) fn native_candidates(root: &Path, config: &HarnessConfig) -> Vec<CatalogCandidate> {
+    native_candidates_with_runner(root, config, None)
+}
+
+/// Builds native candidates with an optional command backend.
+///
+/// `command_runner` applies only to `bash` and `exec`; read-only Git tools keep
+/// the supervised local runner. Inspection and non-ACP turns pass `None`.
+pub(crate) fn native_candidates_with_runner(
+    root: &Path,
+    config: &HarnessConfig,
+    command_runner: Option<Arc<dyn CommandRunner>>,
+) -> Vec<CatalogCandidate> {
     let supervisor = config.resolved_supervisor();
-    let runner: Arc<dyn CommandRunner> = Arc::new(HarnessCommandRunner);
+    let local_runner: Arc<dyn CommandRunner> = Arc::new(HarnessCommandRunner);
+    let command_runner = command_runner.unwrap_or_else(|| Arc::clone(&local_runner));
     let bash_timeout = config
         .tools
         .timeout_for("bash", config.budget.tool_timeout());
@@ -96,7 +109,7 @@ pub(crate) fn native_candidates(root: &Path, config: &HarnessConfig) -> Vec<Cata
         GitTool::new(
             root.to_path_buf(),
             GitOperation::Status,
-            Arc::clone(&runner),
+            Arc::clone(&local_runner),
             git_status_timeout,
             supervisor.max_output_bytes,
         )
@@ -106,7 +119,7 @@ pub(crate) fn native_candidates(root: &Path, config: &HarnessConfig) -> Vec<Cata
         GitTool::new(
             root.to_path_buf(),
             GitOperation::Diff,
-            Arc::clone(&runner),
+            Arc::clone(&local_runner),
             git_diff_timeout,
             supervisor.max_output_bytes,
         )
@@ -115,7 +128,7 @@ pub(crate) fn native_candidates(root: &Path, config: &HarnessConfig) -> Vec<Cata
     let exec: Arc<dyn Tool> = Arc::new(
         ExecTool::new(
             root.to_path_buf(),
-            Arc::clone(&runner),
+            Arc::clone(&command_runner),
             exec_timeout,
             supervisor.max_output_bytes,
         )
@@ -125,7 +138,8 @@ pub(crate) fn native_candidates(root: &Path, config: &HarnessConfig) -> Vec<Cata
         BashTool::with_limits(bash_timeout, supervisor.max_output_bytes)
             .with_content_limit(supervisor.max_output_bytes)
             .with_env_allowlist(supervisor.env_allowlist)
-            .with_current_dir(root.to_path_buf()),
+            .with_current_dir(root.to_path_buf())
+            .with_runner(Arc::clone(&command_runner)),
     );
     vec![
         CatalogCandidate::from_tool(read, ToolSource::Native),

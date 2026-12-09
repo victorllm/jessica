@@ -28,6 +28,7 @@ use jessica_engine::{
 };
 use jessica_harness::{CommandSensor, TurnSignals};
 use jessica_runtime::DelegationLimits;
+use jessica_tools::CommandRunner;
 
 use crate::acceptance_check::CommandAcceptanceCheck;
 use crate::app::LoadedWasmTool;
@@ -62,6 +63,7 @@ pub(crate) fn build_engine(
     extra_tools: &[CatalogCandidate],
     permission_gate: Option<Arc<dyn CliToolPermissionGate>>,
     allow_delegation: bool,
+    command_runner: Option<Arc<dyn CommandRunner>>,
 ) -> Result<Engine, EngineError> {
     let delegation = delegation_limits(&config, allow_delegation);
     let result_config = config
@@ -113,6 +115,7 @@ pub(crate) fn build_engine(
         config: Arc::clone(&config),
         wasm_tools: Arc::clone(wasm_tools),
         extra_tools: extra_tools.to_vec(),
+        command_runner,
     });
     let mut builder = EngineBuilder::new()
         .provider(provider)
@@ -271,12 +274,18 @@ struct CliToolProvider {
     wasm_tools: Arc<Vec<LoadedWasmTool>>,
     /// ACP MCP tools discovered for this session.
     extra_tools: Vec<CatalogCandidate>,
+    /// Optional command backend for `bash` and `exec`.
+    command_runner: Option<Arc<dyn CommandRunner>>,
 }
 
 #[async_trait]
 impl ToolProvider for CliToolProvider {
     async fn provide(&self, context: &ToolContext<'_>) -> Result<EngineToolCatalog, EngineError> {
-        let mut candidates = crate::tools::native_candidates(context.workspace_root, &self.config);
+        let mut candidates = crate::tools::native_candidates_with_runner(
+            context.workspace_root,
+            &self.config,
+            self.command_runner.clone(),
+        );
         candidates.extend(self.wasm_tools.iter().map(|loaded| {
             CatalogCandidate::from_tool(Arc::clone(&loaded.tool), ToolSource::Wasm)
                 .with_metadata(loaded.metadata.clone())

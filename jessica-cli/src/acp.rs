@@ -80,6 +80,7 @@ use agent_client_protocol::{
 use async_trait::async_trait;
 use jessica_core::types::{AgentEvent, BudgetKind, Message, SessionEndReason, SessionId, ToolCall};
 use jessica_engine::UpdateSink;
+use jessica_tools::CommandRunner;
 use serde_json::json;
 use tokio::sync::{Notify, OnceCell, mpsc, oneshot, watch};
 use tokio::time::timeout;
@@ -93,9 +94,10 @@ use crate::acp_session::{
     AcpSession, AcpSessionRegistry, HistoryLimits, PromptGuard, SessionError, prompt_text,
 };
 use crate::acp_store::{AcpLoadError, AcpPersistence, AcpSessionIndex};
+use crate::acp_terminal::{AcpTerminalCommandRunner, TerminalRegistry, UnavailableCommandRunner};
 use crate::app::{CliError, CliRuntime, TurnOutcome, TurnRequest, TurnScope};
 use crate::approval::approval_request_input;
-use crate::config::HarnessConfig;
+use crate::config::{CommandBackend, HarnessConfig};
 use crate::governance::{ToolPermissionDecision, ToolPermissionGate};
 use crate::hot_reload::ConfigWatcher;
 use crate::mcp::{MAX_MCP_SERVERS_PER_SESSION, McpError, McpSession, StdioServerConfig};
@@ -175,11 +177,12 @@ pub(crate) async fn run(
             agent_client_protocol::on_receive_request!(),
         )
         .on_receive_request(
-            async move |request: NewSessionRequest, responder, _connection| {
-                match new_session_service.new_session(request).await {
-                    Ok(response) => responder.respond(response),
-                    Err(error) => responder.respond_with_error(error),
-                }
+            async move |request: NewSessionRequest, responder, connection| match new_session_service
+                .new_session(request, Some(connection))
+                .await
+            {
+                Ok(response) => responder.respond(response),
+                Err(error) => responder.respond_with_error(error),
             },
             agent_client_protocol::on_receive_request!(),
         )
@@ -210,8 +213,11 @@ pub(crate) async fn run(
             agent_client_protocol::on_receive_request!(),
         )
         .on_receive_request(
-            async move |request: ResumeSessionRequest, responder, _connection| {
-                match resume_session_service.resume_session(request).await {
+            async move |request: ResumeSessionRequest, responder, connection| {
+                match resume_session_service
+                    .resume_session(request, connection)
+                    .await
+                {
                     Ok(response) => responder.respond(response),
                     Err(error) => responder.respond_with_error(error),
                 }
@@ -322,6 +328,11 @@ struct AcpService {
     /// Defaults to false. A notice must never be sent unless this is set by a
     /// completed `initialize` request.
     client_notices: AtomicBool,
+    /// Whether the initialized client advertised all `terminal/*` methods.
+    ///
+    /// Defaults to false. ACP terminal execution is never attempted unless
+    /// this flag is set.
+    client_terminal: AtomicBool,
     /// Cancelled when a protocol write fails because the client disconnected.
     transport_failure: CancellationToken,
     /// Provider, recorder, wasm, memory, and skills, assembled on first prompt.
@@ -369,6 +380,7 @@ impl AcpService {
             registry,
             prompts: Arc::new(PromptTracker::new()),
             client_notices: AtomicBool::new(false),
+            client_terminal: AtomicBool::new(false),
             transport_failure: CancellationToken::new(),
             runtime: OnceCell::new(),
         }
@@ -457,12 +469,19 @@ impl AcpService {
         }
         self.client_notices
             .store(client_supports_notices(request), Ordering::SeqCst);
+        self.client_terminal
+            .store(request.client_capabilities.terminal, Ordering::SeqCst);
         responder.respond(initialize_response(request, self.persistence.is_some()))
     }
 
     /// Returns whether the client advertised `session.notices`.
     fn client_supports_notices(&self) -> bool {
         self.client_notices.load(Ordering::SeqCst)
+    }
+
+    /// Returns whether the initialized client advertised `terminal`.
+    fn client_supports_terminal(&self) -> bool {
+        self.client_terminal.load(Ordering::SeqCst)
     }
 
     /// Returns the shared runtime, assembling it exactly once.
@@ -504,7 +523,11 @@ impl AcpService {
     }
 
     /// Implements `session/new`.
-    async fn new_session(&self, request: NewSessionRequest) -> Result<NewSessionResponse, Error> {
+    async fn new_session(
+        &self,
+        request: NewSessionRequest,
+        connection: Option<ConnectionTo<Client>>,
+    ) -> Result<NewSessionResponse, Error> {
         if self.is_closing() {
             return Err(shutting_down_error());
         }
@@ -525,6 +548,15 @@ impl AcpService {
             .create(request.cwd)
             .await
             .map_err(session_error)?;
+        if self.client_supports_terminal()
+            && let Some(connection) = connection
+        {
+            session.attach_terminals(TerminalRegistry::new(
+                connection,
+                AcpSessionId::new(session.id()),
+                self.config.tools.command.max_terminals_per_session,
+            ));
+        }
         if !mcp_configs.is_empty() {
             // Start MCP before returning session/new so the client never sees
             // a session whose declared servers failed silently. Any already
@@ -613,6 +645,13 @@ impl AcpService {
             Ok(session) => session,
             Err(error) => return responder.respond_with_error(session_error(error)),
         };
+        if self.client_supports_terminal() {
+            session.attach_terminals(TerminalRegistry::new(
+                connection.clone(),
+                AcpSessionId::new(session.id()),
+                self.config.tools.command.max_terminals_per_session,
+            ));
+        }
 
         for update in history_updates(session.cwd(), &replay_history) {
             let notification =
@@ -764,6 +803,7 @@ impl AcpService {
                     "acp deleted session drain timed out"
                 );
             }
+            session.shutdown_terminals().await;
         }
         if !deleted && !was_live {
             return Err(session_not_found(&request.session_id));
@@ -780,6 +820,7 @@ impl AcpService {
     async fn resume_session(
         &self,
         request: ResumeSessionRequest,
+        connection: ConnectionTo<Client>,
     ) -> Result<ResumeSessionResponse, Error> {
         if self.is_closing() {
             return Err(shutting_down_error());
@@ -822,6 +863,13 @@ impl AcpService {
             .restore(session_id.clone(), index.cwd().to_path_buf(), history)
             .await
             .map_err(session_error)?;
+        if self.client_supports_terminal() {
+            session.attach_terminals(TerminalRegistry::new(
+                connection,
+                AcpSessionId::new(session.id()),
+                self.config.tools.command.max_terminals_per_session,
+            ));
+        }
         tracing::debug!(session_id = session.id(), "acp session resumed");
         Ok(ResumeSessionResponse::new())
     }
@@ -848,6 +896,7 @@ impl AcpService {
                     "acp closed session drain timed out"
                 );
             }
+            session.shutdown_terminals().await;
             tracing::debug!(session_id = %session_id, "acp session closed");
             return Ok(CloseSessionResponse::new());
         }
@@ -1229,6 +1278,7 @@ async fn handle_prompt(
     };
 
     let (updates, receiver) = mpsc::unbounded_channel();
+    let worker_connection = connection.clone();
     let writer_connection = connection.clone();
     let writer_service = Arc::clone(&service);
     if connection
@@ -1239,7 +1289,9 @@ async fn handle_prompt(
         return responder.respond_with_error(internal_prompt_error());
     }
 
-    let worker = async move { run_prompt_worker(service, prepared, responder, updates).await };
+    let worker = async move {
+        run_prompt_worker(service, prepared, responder, updates, worker_connection).await
+    };
     match connection.spawn(worker) {
         Ok(()) => Ok(()),
         // The responder's drop guard sends the automatic internal error.
@@ -1253,6 +1305,7 @@ async fn run_prompt_worker(
     prepared: PreparedPrompt,
     responder: agent_client_protocol::v1::Responder<PromptResponse>,
     updates: mpsc::UnboundedSender<WriterMessage>,
+    connection: ConnectionTo<Client>,
 ) -> Result<(), Error> {
     let PreparedPrompt {
         session,
@@ -1265,6 +1318,7 @@ async fn run_prompt_worker(
     } = prepared;
     let session_id = session.id().to_owned();
     let cwd = session.cwd().to_path_buf();
+    let terminals = session.terminals();
     drop(session);
 
     let observations = Arc::new(PromptObservations::default());
@@ -1281,7 +1335,7 @@ async fn run_prompt_worker(
         updates: updates.clone(),
     });
     let permission_gate: Arc<dyn ToolPermissionGate> = Arc::new(AcpPermissionGate {
-        session_id: acp_session_id,
+        session_id: acp_session_id.clone(),
         mapper,
         root: cwd.clone(),
         updates: updates.clone(),
@@ -1301,6 +1355,11 @@ async fn run_prompt_worker(
             observations: Arc::clone(&observations),
             extra_tools: mcp_tools,
             permission_gate: Some(permission_gate),
+            connection: Some(connection),
+            updates: Some(updates.clone()),
+            session_id: Some(acp_session_id),
+            client_terminal: service.client_supports_terminal(),
+            terminals,
         },
     )
     .await;
@@ -1406,6 +1465,16 @@ struct PromptExecutionRequest {
     ///
     /// `None` keeps policy-only behavior for direct in-process test turns.
     permission_gate: Option<Arc<dyn ToolPermissionGate>>,
+    /// Agent-to-client connection used by the ACP terminal backend.
+    connection: Option<ConnectionTo<Client>>,
+    /// FIFO update writer used for terminal tool-call content.
+    updates: Option<mpsc::UnboundedSender<WriterMessage>>,
+    /// ACP session that owns any terminal.
+    session_id: Option<AcpSessionId>,
+    /// Whether the client advertised the `terminal` capability.
+    client_terminal: bool,
+    /// Session-owned terminal registry.
+    terminals: Option<Arc<TerminalRegistry>>,
 }
 
 /// Runs the agent loop and maps its terminal state.
@@ -1420,14 +1489,54 @@ async fn execute_prompt(service: &AcpService, request: PromptExecutionRequest) -
         observations,
         extra_tools,
         permission_gate,
+        connection,
+        updates,
+        session_id,
+        client_terminal,
+        terminals,
     } = request;
     let runtime = match service.runtime().await {
         Ok(runtime) => runtime,
         Err(()) => return PromptExecution::failure(),
     };
+    let command_backend = runtime.config_snapshot().tools.command.backend;
     let scope = match TurnScope::new(cwd, token.clone()).await {
         Ok(scope) => scope,
         Err(_) => return PromptExecution::failure(),
+    };
+    let runner: Option<Arc<dyn CommandRunner>> = match command_backend {
+        CommandBackend::Local => None,
+        CommandBackend::Auto => match (client_terminal, connection, session_id, updates, terminals)
+        {
+            (true, Some(connection), Some(session_id), Some(updates), Some(terminals)) => {
+                Some(AcpTerminalCommandRunner::new(
+                    connection,
+                    session_id,
+                    token.clone(),
+                    updates,
+                    terminals,
+                ))
+            }
+            _ => None,
+        },
+        CommandBackend::Acp => {
+            match (client_terminal, connection, session_id, updates, terminals) {
+                (true, Some(connection), Some(session_id), Some(updates), Some(terminals)) => {
+                    Some(AcpTerminalCommandRunner::new(
+                        connection,
+                        session_id,
+                        token.clone(),
+                        updates,
+                        terminals,
+                    ))
+                }
+                _ => Some(Arc::new(UnavailableCommandRunner)),
+            }
+        }
+    };
+    let scope = match runner {
+        Some(runner) => scope.with_command_runner(runner),
+        None => scope,
     };
     let outcome = match runtime
         .run_turn_request(TurnRequest {
@@ -1914,7 +2023,7 @@ fn permission_options() -> Vec<PermissionOption> {
 }
 
 /// Messages consumed by the dedicated protocol write task.
-enum WriterMessage {
+pub(crate) enum WriterMessage {
     /// One session update notification.
     Update(Box<SessionNotification>),
     /// One client permission request, answered through `reply`.
@@ -1932,7 +2041,7 @@ enum WriterMessage {
 
 /// Result of delivering one permission request.
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum PermissionReply {
+pub(crate) enum PermissionReply {
     /// The client answered with this outcome.
     Outcome(RequestPermissionOutcome),
     /// The request was cancelled before an answer arrived.
@@ -2357,6 +2466,11 @@ mod tests {
                 observations,
                 extra_tools: Vec::new(),
                 permission_gate: None,
+                connection: None,
+                updates: None,
+                session_id: None,
+                client_terminal: false,
+                terminals: None,
             },
         )
         .await;
@@ -2588,7 +2702,7 @@ mod tests {
         assert_eq!(error.code, ErrorCode::INTERNAL_ERROR);
         assert_eq!(error.message, "agent is shutting down");
         let new_session_error = service
-            .new_session(NewSessionRequest::new(root))
+            .new_session(NewSessionRequest::new(root), None)
             .await
             .expect_err("shutdown must reject session creation");
         assert_eq!(new_session_error.code, ErrorCode::INTERNAL_ERROR);
@@ -2672,7 +2786,7 @@ mod tests {
             with_prompt,
         ] {
             let error = service
-                .new_session(request)
+                .new_session(request, None)
                 .await
                 .expect_err("unsupported session field must be rejected");
             assert_eq!(error.code, ErrorCode::INVALID_PARAMS);

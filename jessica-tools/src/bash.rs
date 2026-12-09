@@ -2,16 +2,18 @@
 
 use std::path::PathBuf;
 use std::process::Stdio;
+use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
 use jessica_core::tool::{Tool, ToolSchema};
-use jessica_core::types::ToolResult;
+use jessica_core::types::{ToolCall, ToolResult};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::{Child, Command};
 
+use crate::command::{CommandError, CommandOutput as RunnerOutput, CommandRequest, CommandRunner};
 use crate::{failure, success};
 
 /// Default wall-clock timeout for one command.
@@ -78,6 +80,7 @@ pub struct BashTool {
     content_limit: Option<usize>,
     env_allowlist: Vec<String>,
     current_dir: Option<PathBuf>,
+    runner: Option<Arc<dyn CommandRunner>>,
 }
 
 impl BashTool {
@@ -99,6 +102,7 @@ impl BashTool {
             content_limit: None,
             env_allowlist: Vec::new(),
             current_dir: None,
+            runner: None,
         }
     }
 
@@ -135,6 +139,16 @@ impl BashTool {
         self.current_dir = Some(dir.into());
         self
     }
+
+    /// Injects the command runner used for execution.
+    ///
+    /// Without a runner the tool keeps its original direct-spawn behavior.
+    /// The CLI injects the supervised runner so `bash` and `exec` share the
+    /// same environment, timeout, and output policy.
+    pub fn with_runner(mut self, runner: Arc<dyn CommandRunner>) -> Self {
+        self.runner = Some(runner);
+        self
+    }
 }
 
 impl Default for BashTool {
@@ -145,6 +159,7 @@ impl Default for BashTool {
             content_limit: Some(DEFAULT_OUTPUT_LIMIT),
             env_allowlist: Vec::new(),
             current_dir: None,
+            runner: None,
         }
     }
 }
@@ -188,26 +203,99 @@ impl Tool for BashTool {
     }
 
     async fn execute(&self, args: Value) -> ToolResult {
+        self.execute_with_id(args, None).await
+    }
+
+    async fn execute_with_call(&self, call: &ToolCall) -> ToolResult {
+        self.execute_with_id(call.arguments.clone(), Some(call.id.clone()))
+            .await
+    }
+}
+
+impl BashTool {
+    /// Executes one request, optionally carrying the originating call id.
+    async fn execute_with_id(&self, args: Value, call_id: Option<String>) -> ToolResult {
         let args: BashArgs = match serde_json::from_value(args) {
             Ok(args) => args,
             Err(error) => return failure(format!("invalid bash arguments: {error}")),
         };
 
-        let mut command = Command::new("bash");
-        command
+        match &self.runner {
+            Some(runner) => self.run_with_runner(runner, &args.command, call_id).await,
+            None => self.run_direct(&args.command).await,
+        }
+    }
+
+    /// Runs through an injected [`CommandRunner`].
+    async fn run_with_runner(
+        &self,
+        runner: &Arc<dyn CommandRunner>,
+        command: &str,
+        call_id: Option<String>,
+    ) -> ToolResult {
+        let cwd = match &self.current_dir {
+            Some(dir) => dir.clone(),
+            None => match std::env::current_dir() {
+                Ok(dir) => dir,
+                Err(error) => {
+                    return failure(format!("failed to resolve the current directory: {error}"));
+                }
+            },
+        };
+        let request = CommandRequest {
+            program: "bash".to_owned(),
+            args: vec!["-c".to_owned(), command.to_owned()],
+            cwd,
+            env_allowlist: self.env_allowlist.clone(),
+            timeout: self.timeout,
+            output_limit: self.output_limit,
+            call_id,
+        };
+
+        match runner.run(request).await {
+            Err(CommandError::Timeout { .. }) => failure(format!(
+                "command timed out after {} seconds",
+                self.timeout.as_secs_f64()
+            )),
+            Err(error) => failure(format!("failed to run command: {error}")),
+            Ok(output) => {
+                let rendered = render_runner_output(&output);
+                let rendered = match self.content_limit {
+                    Some(limit) => {
+                        let source_total = output
+                            .stdout
+                            .total_bytes
+                            .saturating_add(output.stderr.total_bytes);
+                        cap_content(&rendered, limit, source_total)
+                    }
+                    None => rendered,
+                };
+                if output.exit_code == Some(0) {
+                    success(rendered)
+                } else {
+                    failure(rendered)
+                }
+            }
+        }
+    }
+
+    /// Original direct-spawn path used when no runner is injected.
+    async fn run_direct(&self, command: &str) -> ToolResult {
+        let mut command_builder = Command::new("bash");
+        command_builder
             .arg("-c")
-            .arg(&args.command)
+            .arg(command)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true)
             .env_clear();
-        apply_environment(&mut command, &self.env_allowlist);
+        apply_environment(&mut command_builder, &self.env_allowlist);
         if let Some(dir) = &self.current_dir {
-            command.current_dir(dir);
+            command_builder.current_dir(dir);
         }
 
-        let child = match command.spawn() {
+        let child = match command_builder.spawn() {
             Ok(child) => child,
             Err(error) => return failure(format!("failed to spawn bash: {error}")),
         };
@@ -339,6 +427,46 @@ fn render(output: &CommandOutput) -> String {
             "\n[stderr truncated at {} bytes: {} bytes total]",
             output.stderr.len(),
             output.stderr_total
+        ));
+    }
+
+    rendered
+}
+
+/// Renders a runner-produced result in the existing bash text shape.
+fn render_runner_output(output: &RunnerOutput) -> String {
+    let mut rendered = String::new();
+
+    match output.exit_code {
+        Some(code) => rendered.push_str(&format!("exit code: {code}\n")),
+        None => match &output.signal {
+            Some(signal) => {
+                rendered.push_str(&format!("exit code: terminated by signal {signal}\n"))
+            }
+            None => rendered.push_str("exit code: terminated by signal\n"),
+        },
+    }
+
+    rendered.push_str("stdout:\n");
+    rendered.push_str(&String::from_utf8_lossy(&output.stdout.bytes));
+    if output.stdout.truncated {
+        rendered.push_str(&format!(
+            "\n[stdout truncated at {} bytes: {} bytes total]",
+            output.stdout.bytes.len(),
+            output.stdout.total_bytes
+        ));
+    }
+    if output.merged {
+        rendered.push_str("\n[stdout and stderr merged by the execution backend]");
+    }
+
+    rendered.push_str("\nstderr:\n");
+    rendered.push_str(&String::from_utf8_lossy(&output.stderr.bytes));
+    if output.stderr.truncated {
+        rendered.push_str(&format!(
+            "\n[stderr truncated at {} bytes: {} bytes total]",
+            output.stderr.bytes.len(),
+            output.stderr.total_bytes
         ));
     }
 
@@ -482,6 +610,37 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.path);
         }
+    }
+
+    #[tokio::test]
+    async fn an_injected_runner_receives_bash_c_and_the_call_id() {
+        use crate::test_support::{RecordingRunner, exit_status, stream};
+
+        let temp = TempDir::new("injected-runner");
+        let output = RunnerOutput {
+            status: exit_status(0),
+            exit_code: Some(0),
+            signal: None,
+            merged: false,
+            stdout: stream(b"ok"),
+            stderr: stream(b""),
+        };
+        let runner = Arc::new(RecordingRunner::repeating(output));
+        let tool = BashTool::with_limits(Duration::from_secs(5), 4096)
+            .with_current_dir(temp.path())
+            .with_runner(Arc::clone(&runner) as Arc<dyn CommandRunner>);
+        let call = ToolCall::new("call-bash", "bash", json!({"command": "printf ok"}));
+
+        let result = tool.execute_with_call(&call).await;
+
+        assert!(!result.is_error, "unexpected failure: {}", result.content);
+        assert!(result.content.contains("ok"));
+        let requests = runner.requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].program, "bash");
+        assert_eq!(requests[0].args, ["-c", "printf ok"]);
+        assert_eq!(requests[0].cwd, temp.path());
+        assert_eq!(requests[0].call_id.as_deref(), Some("call-bash"));
     }
 
     #[tokio::test]

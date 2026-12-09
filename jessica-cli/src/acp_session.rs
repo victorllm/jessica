@@ -17,6 +17,7 @@ use thiserror::Error;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
+use crate::acp_terminal::TerminalRegistry;
 use crate::mcp::McpSession;
 use crate::tools::CatalogCandidate;
 
@@ -135,6 +136,8 @@ pub(crate) struct AcpSession {
     /// active prompt, while close, delete, transport failure, and process
     /// shutdown cancel the lifetime and reclaim every child.
     mcp: OnceLock<Arc<McpSession>>,
+    /// Client terminals created for this session.
+    terminals: OnceLock<Arc<TerminalRegistry>>,
 }
 
 impl AcpSession {
@@ -201,6 +204,9 @@ impl AcpSession {
             return false;
         };
         control.cancel();
+        if let Some(terminals) = self.terminals.get() {
+            terminals.spawn_shutdown();
+        }
         true
     }
 
@@ -211,6 +217,26 @@ impl AcpSession {
     pub(crate) fn cancel_lifetime(&self) {
         self.lifetime.cancel();
         self.shutdown_mcp();
+        if let Some(terminals) = self.terminals.get() {
+            terminals.spawn_shutdown();
+        }
+    }
+
+    /// Attaches the terminal registry created for this session.
+    pub(crate) fn attach_terminals(&self, terminals: Arc<TerminalRegistry>) {
+        let _ = self.terminals.set(terminals);
+    }
+
+    /// Returns the terminal registry, when the client supports terminals.
+    pub(crate) fn terminals(&self) -> Option<Arc<TerminalRegistry>> {
+        self.terminals.get().cloned()
+    }
+
+    /// Kills and releases every terminal owned by this session.
+    pub(crate) async fn shutdown_terminals(&self) {
+        if let Some(terminals) = self.terminals.get() {
+            terminals.shutdown().await;
+        }
     }
 
     /// Attaches MCP servers discovered while handling `session/new`.
@@ -509,6 +535,7 @@ impl AcpSessionRegistry {
             activity: watch::channel(()).0,
             lifetime: self.lifetime_parent.child_token(),
             mcp: OnceLock::new(),
+            terminals: OnceLock::new(),
         });
         sessions.insert(id, Arc::clone(&session));
         Ok(session)

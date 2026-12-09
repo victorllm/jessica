@@ -154,6 +154,7 @@ impl Tool for GitTool {
             env_allowlist: self.env_allowlist.clone(),
             timeout: self.timeout,
             output_limit: self.output_limit,
+            call_id: None,
         };
         match self.runner.run(request).await {
             Ok(output) => render(self.operation, &root, &output),
@@ -236,6 +237,9 @@ mod tests {
     fn completed(code: i32, stdout: &[u8], stderr: &[u8]) -> CommandOutput {
         CommandOutput {
             status: exit_status(code),
+            exit_code: Some(code),
+            signal: None,
+            merged: false,
             stdout: stream(stdout),
             stderr: stream(stderr),
         }
@@ -389,6 +393,9 @@ mod tests {
         let temp = TempDir::new("git-truncated");
         let output = CommandOutput {
             status: exit_status(0),
+            exit_code: Some(0),
+            signal: None,
+            merged: false,
             stdout: CommandStream {
                 bytes: b"?? a\n".to_vec(),
                 truncated: true,

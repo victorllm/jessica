@@ -3709,7 +3709,7 @@ Phase 14 优先级与拆分说明：
 - `trace audit` 只读，使用 audit 路径与 pending-WAL snapshot；发现孤儿行不自动修复。
 - 不改变 `trace verify` / `trace digest` / `trace export --all` 现有枚举语义；孤儿行不会因审计而进入 `--all`。
 - 不做脱敏、内容裁剪、receipt retention 或自动删除。
-- v0.20.0 候选：Merkle/expected turn-set 对照、manifest 纳入签名 bundle、敏感字段报告、data lifecycle 收尾。
+- 后续候选（不进入 v0.20.0）：Merkle/expected turn-set 对照、manifest 纳入签名 bundle、敏感字段报告、data lifecycle 收尾。
 
 17.1 完成记录（2026-12-08）：`Arch.md` 新增第 22 节「审计完整性与负证据（v0.19.0 设计稿）」，定义 head/trace/chain 不一致分类、`trace audit` 只读语义与退出码、`jessica.trace.turnset.v1` canonical digest、`jessica.trace.manifest.v1` 文件、`trace export --all --manifest` / `verify-bundle --manifest` 语义、原子导出顺序、安全边界与测试矩阵。未修改代码、`Cargo.toml`、schema 或冻结 API；17.2 起实现。
 
@@ -3720,6 +3720,52 @@ Phase 14 优先级与拆分说明：
 17.4 完成记录（2026-12-08）：`trace_bundle` 的 `write_private_output` 改为同目录临时文件 + `create_new` + `write_all` + `sync_all` + `rename`，Unix 0600，父目录 fsync；失败删除临时文件，bundle 与 manifest 都走同一 helper。新增 bundle e2e：成功导出无临时残留、over-directory 失败清理、manifest 写入失败清理、0600 权限。未改 bundle 格式/版本、冻结 API 或 schema。
 
 17.5 完成记录（2026-12-08，已发布）：版本升至 `0.19.0`（根 `Cargo.toml` 与 `Cargo.lock`）；`CHANGELOG.md` 新增 v0.19.0；`README.md` 新增 trace audit / turn-set manifest / 原子导出章节；`Arch.md` 第 22 节标记 22.1–22.7 已落地并修正原子发布顺序。验收：`cargo fmt --check` 通过；`cargo clippy --workspace --all-targets -- -D warnings` 通过；`cargo test --workspace --locked` 通过（1345 passed, 0 failed, 2 ignored）；engine 依赖树仅 core/harness/memory/runtime；`governed_turn` 示例通过（12 durable events）；`RUSTDOCFLAGS="-D warnings" cargo doc -p jessica-engine --no-deps` 通过。Release 构建：`cargo build --release --locked -p jessica-cli` 成功（1m02s），`target/release/jessica --version` 输出 `jessica 0.19.0`，本地二进制 sha256 `db1efd2332bc953663dedae58e2a06b707a19f6e6fc72efecd582e24a721b28a`。远端发布（2026-12-08）：PR #71 合并到 main，merge commit `efaccac90640f6b13242bf6efe11caaf61c8533b`；PR CI `47954732562` success（3m57s），main CI `47955389332` success。使用 GitHub API 创建 annotated tag `v0.19.0`（tag object `897c83c1f999fbd7ee1a8aae57be0b8abb524c52`，指向 `efaccac`）；Release workflow `47956019779` success，Release 于 00:46:24 发布。资产：`jessica-linux-x86_64.tar.gz` 12,503,606 bytes，sha256 `0513a5fbbc560ec6da9279c120424d00a7e7c7c859bfcbe2651dd2ab929674a7`；`.sha256` 94 bytes。Release notes 已替换为 CHANGELOG v0.19.0 段落。
+
+---
+
+## Phase 18（v0.20.0）：Agent 命令执行能力（2026-12-09 规划）
+
+主题：在不修改 `jessica-core` / `jessica-engine` 公共 API、trace schema 4、事件库 schema 4 与 ACP v1 服务端方法的前提下，让 `bash` / `exec` 在本地 supervisor 与 ACP 客户端终端之间可路由，并把命令执行变成受治理、可见、可取消、可审计的能力。Paseo 的 ACP client 已声明 `terminal: true`，实现 `terminal/create|output|wait_for_exit|kill|release`，并支持 `ToolCallContent::Terminal`；本版本不重复实现客户端终端，只接入该能力。
+
+| Task | 内容 | 状态 |
+| --- | --- | --- |
+| 18.1 | 设计与契约：默认 backend、bash 默认值、env 信任边界、Paseo 能力确认、terminal content、测试矩阵；仅文档 | ☑（2026-12-09） |
+| 18.2 | `CommandRunner` 注入：`BashTool` 改造、`call_id`、退出码/合并输出归一化 | ☑（2026-12-09） |
+| 18.3 | `AcpTerminalCommandRunner`：create/wait/output/kill/release、capability、terminal content | ☑（2026-12-09） |
+| 18.4 | `TerminalRegistry` 与生命周期：cancel、timeout、close、delete、shutdown、传输失败 | ☑（2026-12-09） |
+| 18.5 | 配置/路由/默认值：`[tools.command]`、`auto/local/acp`、install.sh、子 Agent 本地化 | ☑（2026-12-09） |
+| 18.6 | 测试与文档：fake ACP client、Paseo 手工验收、README/Arch/PLAN/CHANGELOG | ☑（2026-12-09） |
+| 18.7 | 发布 v0.20.0 | ☑（2026-12-09） |
+
+范围约束：
+
+- 不修改 `jessica-core` / `jessica-engine` 公共 API；不新增第三方 crate；trace schema 4、事件库 schema 4、bundle v1/v2/v3 不变。
+- 不做交互式 PTY/stdin；不做后台终端、跨 turn 重连、终端持久化；不做 process group/rlimits；不做 HTTP/SSE MCP；不做斜杠命令。
+- ACP 终端只在客户端声明 `terminal` 能力时启用；`backend = "acp"` 不支持时结构化失败，`auto` 回退本地。
+- 子 Agent 一律使用本地后端，不把命令转发到 ACP 终端。
+- ACP 终端由客户端执行，环境隔离由客户端负责；`backend = "local"` 是严格隔离选项。
+
+决策（2026-12-09 用户确认）：
+
+1. 代码默认 `backend = "local"`；新安装生成的 `harness.toml` 使用 `backend = "auto"`，已有配置不重写。
+2. 新安装默认启用 `[tools.bash] enabled = true`；`safe` preset 仍不暴露 `bash`；`exec` 不加入默认 allowlist。
+3. ACP 终端 env 信任边界按“客户端执行、客户端环境由客户端负责”文档化；严格隔离使用 `backend = "local"`。
+4. 本版本不实现 process group/rlimits，继续留在 Deferred。
+5. 终端内容使用 `ToolCallContent::Terminal` 附加到 tool call；`max_terminals_per_session = 4`。
+
+18.1 完成记录（2026-12-09，实际耗时约 20 分钟）：`Arch.md` 新增第 23 节「Agent 命令执行（v0.20.0 设计稿）」，定义 `CommandRunner` 路由、`AcpTerminalCommandRunner` 的 `terminal/*` 生命周期、`ToolCallContent::Terminal`、`[tools.command]` 配置、env 信任边界、默认值与测试矩阵。已确认 Paseo ACP client 的 `BASE_ACP_CLIENT_CAPABILITIES.terminal = true`，并实现 `terminal/create`、`terminal/output`、`waitForTerminalExit`、`killTerminal`、`releaseTerminal`；其终端是 Agent 进程的 sibling，继承 Paseo launch env，而不是 Jessica 运行时 env。未修改代码、schema 或冻结 API；18.2 起实现。验收：`cargo fmt --check` 通过；`cargo clippy --workspace --all-targets -- -D warnings` 通过；`cargo test --workspace` 通过（1345 passed, 0 failed, 2 ignored）。
+
+18.2 完成记录（2026-12-09，实际耗时约 35 分钟）：`CommandRequest` 新增 `call_id: Option<String>`；`CommandOutput` 新增 `exit_code`/`signal`/`merged` 归一化字段；`HarnessCommandRunner` 填充本地退出信息；`BashTool` 新增可注入 `Arc<dyn CommandRunner>` 的 `with_runner`，保留无 runner 时的原直接 spawn 路径，并实现 `execute_with_call`；`ExecTool` 通过 `execute_with_call` 传递 call id；CLI `native_candidates` 把 `HarnessCommandRunner` 注入 `bash` 与 `exec`。测试：jessica-tools 新增 2 个行为测试（bash 注入 runner 的 `bash -c`/cwd/call_id；exec 的 call_id 透传），全量 1347 passed, 0 failed, 2 ignored。未修改冻结 API/schema，未新增 crate。
+
+18.3 完成记录（2026-12-09，实际耗时约 50 分钟）：新增 `jessica-cli/src/acp_terminal.rs`，实现 `AcpTerminalCommandRunner`：`terminal/create`（command/args/cwd/env/outputByteLimit）、`wait_for_exit`（timeout + prompt cancel）、`terminal/output`、`terminal/kill`、`terminal/release`；创建后通过 FIFO writer 发送 `ToolCallContent::Terminal`；`CommandError` 新增 `Unavailable`/`Remote` 并更新 `exec` 渲染；`AcpService` 在 `initialize` 记录 `clientCapabilities.terminal`，`execute_prompt` 在能力为真时为 `TurnScope` 注入 ACP runner。`TurnScope`/`build_engine`/`CliToolProvider` 增加可选命令 runner，`bash`/`exec` 可路由而 Git 工具保持本地。测试：acp_terminal 3 个单测（敏感 env 过滤、exit code 归一化），全量 1350 passed, 0 failed, 2 ignored。未修改冻结 API/schema，未新增 crate；取消/关闭清理留给 18.4。
+
+18.4 完成记录（2026-12-09，实际耗时约 35 分钟）：新增 `TerminalRegistry`，按 ACP session 记录 active terminal、限制并发（当前固定 4，18.5 接配置），`shutdown` 逐个 `terminal/kill` + `terminal/release` 并清理集合；`AcpSession` 增加 `terminals: OnceLock<Arc<TerminalRegistry>>`、`attach_terminals`/`terminals`/`shutdown_terminals`，`cancel_lifetime` 触发 best-effort `spawn_shutdown`；`session/new`、`session/load`、`session/resume` 在客户端能力为真时绑定 registry；`session/close`/`delete` 在 prompt drain 后等待 terminal shutdown；runner 在 create 后注册、wait/output/release 后注销，超时/取消先 kill 再 release。全量 1350 passed, 0 failed, 2 ignored；未修改冻结 API/schema，未新增 crate。
+
+18.5 完成记录（2026-12-09，实际耗时约 30 分钟）：`jessica-cli` 新增 `CommandBackend`（`auto`/`local`/`acp`，配置默认 `local`）与 `[tools.command]`（`backend`、`max_terminals_per_session`，默认 4），加载期拒绝 0 终端和未知字段；`execute_prompt` 按配置选择 ACP runner、本地 runner 或 `UnavailableCommandRunner`（`acp` 但客户端不支持时结构化失败）；ACP session registry 使用配置上限；`install.sh` 新装模板启用 `[tools.bash]` 并设置 `backend = "auto"`，已有配置不重写；子 Agent 仍使用本地 `BashTool`/`HarnessCommandRunner`。测试：config 2 个（默认/解析、0 与未知值拒绝），全量 1352 passed, 0 failed, 2 ignored。未修改冻结 API/schema，未新增 crate。
+
+18.6 完成记录（2026-12-09，实际耗时约 50 分钟）：ACP stdio fake client 增加 terminal 请求处理、pending wait 模式与 terminal 请求记录；新增 4 个真实进程 E2E：ACP 终端成功路径（断言 create/wait/output/release 顺序、`ToolCallContent::Terminal`、tool 结果含客户端输出）、`backend = "local"` 不创建客户端终端、`backend = "acp"` 且客户端无能力时结构化失败、取消时 kill + release。期间修复 prompt cancel 未触发终端清理：`AcpSession::cancel_prompt` 现在 spawn `TerminalRegistry::shutdown`。README 新增 Command execution 章节并更新 ACP 限制；Arch 第 23 节标记 23.1–23.9 已落地。测试：全量 1356 passed, 0 failed, 2 ignored。Paseo 手工验收在 18.7 部署后执行；未修改冻结 API/schema，未新增 crate。
+
+18.7 完成记录（2026-12-09）：版本升至 `0.20.0`（根 `Cargo.toml` 与 `Cargo.lock`）；`CHANGELOG.md` 新增 v0.20.0；`Arch.md` 状态快照更新为 0.20.0 并标记第 23 节落地。验收：`cargo fmt --check` 通过；`cargo clippy --workspace --all-targets -- -D warnings` 通过；`cargo test --workspace --locked` 通过（1356 passed, 0 failed, 2 ignored）；engine 依赖树仅 core/harness/memory/runtime；`governed_turn` 示例通过；engine docs 通过。Release 构建：`cargo build --release --locked -p jessica-cli` 成功，`target/release/jessica --version` 输出 `jessica 0.20.0`，sha256 `1dacad4308fd567a60a07a7f935dedc911c1c7742813be4d8e08a4f1f39f33e7`。本地部署：`install.sh --binary target/release/jessica --paseo --no-paseo-reload --no-paseo-verify` 安装到 `~/.local/bin/jessica`；`paseo provider diagnostic jessica` 显示 `Status: Ready`、launcher `jessica 0.20.0`。Paseo 手工验收：创建 Jessica agent，批准 `execute` 权限，`bash` 命令 `printf jessica-terminal-smoke` 以 ACP 终端执行，日志显示 `detail.type = "shell"`、`stdout: jessica-terminal-smoke`、`merged` 标记；`trace verify --all` 全库 22 turns 均 ok（新 turn `turn-1716009-1796822556370137044-0` digest `b5520795df64980d83ef7267e99f3a11d4518c22294352c9f4e820592e5e941f`）。远端发布细节待 PR/CI/tag/Release 完成后追加。
 
 ---
 
