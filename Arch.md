@@ -1945,7 +1945,9 @@ bundle 与 manifest 都使用同目录临时文件：
 
 ---
 
-## 23. Agent 命令执行（v0.20.0 设计稿）
+## 23. Agent 命令执行（v0.20.0）
+
+> 23.1–23.9 已于 v0.20.0 落地：本地/ACP 双后端、`[tools.command]` 路由、`ToolCallContent::Terminal`、session 级终端清理与 ACP E2E。23.10 是后续候选。
 
 ### 23.1 目标与非目标
 

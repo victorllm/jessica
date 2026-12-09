@@ -53,6 +53,15 @@ enum PermissionMode {
     Manual,
 }
 
+/// How the fake client answers `terminal/wait_for_exit`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TerminalWaitMode {
+    /// Return an exit status immediately.
+    Immediate,
+    /// Leave the wait pending until the agent kills the terminal.
+    Pending,
+}
+
 /// One answer the client may send to a permission request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PermissionAnswer {
@@ -87,6 +96,10 @@ struct AcpProcess {
     permission_mode: PermissionMode,
     /// Every permission request observed, in arrival order.
     permission_requests: Vec<Value>,
+    /// Every client-terminal request observed, in arrival order.
+    terminal_requests: Vec<Value>,
+    /// How `terminal/wait_for_exit` is answered.
+    terminal_wait_mode: TerminalWaitMode,
 }
 
 impl AcpProcess {
@@ -128,6 +141,8 @@ impl AcpProcess {
             stderr,
             permission_mode: PermissionMode::AllowOnce,
             permission_requests: Vec::new(),
+            terminal_requests: Vec::new(),
+            terminal_wait_mode: TerminalWaitMode::Immediate,
         }
     }
 
@@ -139,6 +154,16 @@ impl AcpProcess {
     /// Returns every permission request observed so far.
     fn permission_requests(&self) -> &[Value] {
         &self.permission_requests
+    }
+
+    /// Returns every client-terminal request observed so far.
+    fn terminal_requests(&self) -> &[Value] {
+        &self.terminal_requests
+    }
+
+    /// Leaves terminal waits pending until the agent kills the terminal.
+    fn delay_terminal_wait(&mut self) {
+        self.terminal_wait_mode = TerminalWaitMode::Pending;
     }
 
     /// Sends one JSON-RPC message as a single newline-terminated line.
@@ -190,7 +215,18 @@ impl AcpProcess {
             let Ok(message) = serde_json::from_str::<Value>(&line) else {
                 return line;
             };
-            if message.get("method").and_then(Value::as_str) != Some("session/request_permission") {
+            let method = message.get("method").and_then(Value::as_str);
+            if method.is_some_and(|method| method.starts_with("terminal/")) {
+                self.terminal_requests.push(message.clone());
+                if method == Some("terminal/wait_for_exit")
+                    && self.terminal_wait_mode == TerminalWaitMode::Pending
+                {
+                    continue;
+                }
+                self.respond_terminal(&message).await;
+                continue;
+            }
+            if method != Some("session/request_permission") {
                 return line;
             }
             self.permission_requests.push(message.clone());
@@ -202,6 +238,35 @@ impl AcpProcess {
             };
             self.respond_permission(&message, answer).await;
         }
+    }
+
+    /// Answers a client-terminal request with a deterministic fake terminal.
+    async fn respond_terminal(&mut self, request: &Value) {
+        let id = request
+            .get("id")
+            .cloned()
+            .expect("terminal requests must carry an id");
+        let method = request
+            .get("method")
+            .and_then(Value::as_str)
+            .expect("terminal requests must name a method");
+        let result = match method {
+            "terminal/create" => json!({"terminalId": "term-1"}),
+            "terminal/wait_for_exit" => json!({"exitCode": 0, "signal": null}),
+            "terminal/output" => json!({
+                "output": "terminal-output\n",
+                "truncated": false,
+                "exitStatus": {"exitCode": 0},
+            }),
+            "terminal/kill" | "terminal/release" => json!({}),
+            other => panic!("unexpected terminal method: {other}"),
+        };
+        self.send(json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": result,
+        }))
+        .await;
     }
 
     /// Sends one answer for a permission request, echoing its JSON-RPC id.
@@ -5044,4 +5109,286 @@ async fn acp_session_new_rejects_http_mcp_and_keeps_running() {
 
     acp.close_stdin();
     assert_eq!(acp.wait().await.code(), Some(0));
+}
+
+#[tokio::test]
+async fn acp_runs_bash_through_the_client_terminal_when_advertised() {
+    let workspace = TempDir::new("terminal-command");
+    let config = workspace.path.join("harness.toml");
+    std::fs::write(
+        &config,
+        "[budget]\nmax_rounds = 8\nmax_tokens = 100000\n\n\
+         [policy]\nallowed_tools = [\"bash\"]\n\n\
+         [tools.bash]\nenabled = true\n\n\
+         [tools.command]\nbackend = \"acp\"\n",
+    )
+    .expect("harness configuration must be written");
+    let provider = MockProvider::start(vec![
+        tool_calls_response(&[("call_terminal", "bash", json!({"command": "printf hi"}))]),
+        text_response("terminal command finished"),
+    ]);
+    let mut acp = AcpProcess::spawn_in(
+        Some(&workspace.path),
+        &[
+            ("OPENAI_API_KEY", "test-key".to_owned()),
+            ("OPENAI_BASE_URL", provider.url()),
+            ("OPENAI_MODEL", "test-model".to_owned()),
+        ],
+        &["--config", config.to_str().expect("utf-8 config path")],
+    )
+    .await;
+    handshake_with_capabilities(&mut acp, json!({"terminal": true})).await;
+    let session = create_session(&mut acp, 2, &workspace.path).await;
+
+    let (updates, response) = prompt_until_response(
+        &mut acp,
+        3,
+        &session,
+        json!([{"type": "text", "text": "run the terminal command"}]),
+    )
+    .await;
+
+    assert_eq!(
+        response["result"]["stopReason"], "end_turn",
+        "the terminal command must complete the prompt: {response}"
+    );
+    let requests = acp.terminal_requests();
+    let methods: Vec<&str> = requests
+        .iter()
+        .filter_map(|request| request["method"].as_str())
+        .collect();
+    assert_eq!(
+        methods,
+        [
+            "terminal/create",
+            "terminal/wait_for_exit",
+            "terminal/output",
+            "terminal/release"
+        ],
+        "the ACP terminal lifecycle must run in order: {requests:?}"
+    );
+    let create = &requests[0]["params"];
+    assert_eq!(create["command"], "bash");
+    assert_eq!(create["args"], json!(["-c", "printf hi"]));
+    assert_eq!(
+        create["cwd"],
+        json!(workspace.path.to_str().expect("utf-8 workspace"))
+    );
+    assert!(
+        create.get("outputByteLimit").is_some(),
+        "the backend must bound terminal output: {create}"
+    );
+
+    let terminal_content = updates
+        .iter()
+        .find(|update| {
+            update["content"]
+                .as_array()
+                .is_some_and(|content| content.iter().any(|item| item["type"] == "terminal"))
+        })
+        .unwrap_or_else(|| panic!("the terminal must be attached to the tool call: {updates:?}"));
+    assert_eq!(
+        terminal_content["content"][0]["terminalId"], "term-1",
+        "the tool call must embed the created terminal"
+    );
+    let finished = updates
+        .iter()
+        .find(|update| update["status"] == "completed" && update["toolCallId"] == "call_terminal")
+        .unwrap_or_else(|| panic!("the terminal command must complete: {updates:?}"));
+    assert!(
+        finished["content"][0]["content"]["text"]
+            .as_str()
+            .is_some_and(|text| text.contains("terminal-output")),
+        "the model must receive the client terminal output: {finished}"
+    );
+}
+
+#[tokio::test]
+async fn acp_local_backend_keeps_commands_in_the_agent_process() {
+    let workspace = TempDir::new("terminal-local");
+    let config = workspace.path.join("harness.toml");
+    std::fs::write(
+        &config,
+        "[budget]\nmax_rounds = 8\nmax_tokens = 100000\n\n\
+         [policy]\nallowed_tools = [\"bash\"]\n\n\
+         [tools.bash]\nenabled = true\n\n\
+         [tools.command]\nbackend = \"local\"\n",
+    )
+    .expect("harness configuration must be written");
+    let provider = MockProvider::start(vec![
+        tool_calls_response(&[(
+            "call_local",
+            "bash",
+            json!({"command": "printf local > local.txt"}),
+        )]),
+        text_response("local command finished"),
+    ]);
+    let mut acp = AcpProcess::spawn_in(
+        Some(&workspace.path),
+        &[
+            ("OPENAI_API_KEY", "test-key".to_owned()),
+            ("OPENAI_BASE_URL", provider.url()),
+            ("OPENAI_MODEL", "test-model".to_owned()),
+        ],
+        &["--config", config.to_str().expect("utf-8 config path")],
+    )
+    .await;
+    handshake_with_capabilities(&mut acp, json!({"terminal": true})).await;
+    let session = create_session(&mut acp, 2, &workspace.path).await;
+
+    let (_, response) = prompt_until_response(
+        &mut acp,
+        3,
+        &session,
+        json!([{"type": "text", "text": "run locally"}]),
+    )
+    .await;
+
+    assert_eq!(response["result"]["stopReason"], "end_turn");
+    assert!(
+        workspace.path.join("local.txt").exists(),
+        "the local backend must execute in Jessica's workspace"
+    );
+    assert!(
+        acp.terminal_requests().is_empty(),
+        "backend = local must not create a client terminal"
+    );
+}
+
+#[tokio::test]
+async fn acp_acp_backend_fails_closed_without_the_terminal_capability() {
+    let workspace = TempDir::new("terminal-unavailable");
+    let config = workspace.path.join("harness.toml");
+    std::fs::write(
+        &config,
+        "[budget]\nmax_rounds = 8\nmax_tokens = 100000\n\n\
+         [policy]\nallowed_tools = [\"bash\"]\n\n\
+         [tools.bash]\nenabled = true\n\n\
+         [tools.command]\nbackend = \"acp\"\n",
+    )
+    .expect("harness configuration must be written");
+    let provider = MockProvider::start(vec![
+        tool_calls_response(&[("call_no_terminal", "bash", json!({"command": "printf hi"}))]),
+        text_response("terminal unavailable"),
+    ]);
+    let mut acp = AcpProcess::spawn_in(
+        Some(&workspace.path),
+        &[
+            ("OPENAI_API_KEY", "test-key".to_owned()),
+            ("OPENAI_BASE_URL", provider.url()),
+            ("OPENAI_MODEL", "test-model".to_owned()),
+        ],
+        &["--config", config.to_str().expect("utf-8 config path")],
+    )
+    .await;
+    handshake(&mut acp).await;
+    let session = create_session(&mut acp, 2, &workspace.path).await;
+
+    let (updates, response) = prompt_until_response(
+        &mut acp,
+        3,
+        &session,
+        json!([{"type": "text", "text": "try the terminal"}]),
+    )
+    .await;
+
+    assert_eq!(response["result"]["stopReason"], "end_turn");
+    let failed = updates
+        .iter()
+        .find(|update| update["status"] == "failed" && update["toolCallId"] == "call_no_terminal")
+        .unwrap_or_else(|| panic!("the unavailable backend must fail the tool: {updates:?}"));
+    assert!(
+        failed["content"][0]["content"]["text"]
+            .as_str()
+            .is_some_and(|text| text.contains("does not support terminal")),
+        "the model must see why execution failed: {failed}"
+    );
+    assert!(
+        acp.terminal_requests().is_empty(),
+        "a client without the capability must not receive terminal requests"
+    );
+}
+
+/// Reads protocol messages until the fake client has seen a terminal request.
+async fn wait_for_terminal_request(acp: &mut AcpProcess, method: &str) {
+    loop {
+        let _ = acp.recv_line().await;
+        if acp
+            .terminal_requests()
+            .iter()
+            .any(|request| request["method"] == method)
+        {
+            return;
+        }
+    }
+}
+
+#[tokio::test]
+async fn acp_cancel_kills_and_releases_a_pending_client_terminal() {
+    let workspace = TempDir::new("terminal-cancel");
+    let config = workspace.path.join("harness.toml");
+    std::fs::write(
+        &config,
+        "[budget]\nmax_rounds = 8\nmax_tokens = 100000\n\n\
+         [policy]\nallowed_tools = [\"bash\"]\n\n\
+         [tools.bash]\nenabled = true\n\n\
+         [tools.command]\nbackend = \"acp\"\n",
+    )
+    .expect("harness configuration must be written");
+    let provider = MockProvider::start(vec![tool_calls_response(&[(
+        "call_sleep",
+        "bash",
+        json!({"command": "sleep 30"}),
+    )])]);
+    let mut acp = AcpProcess::spawn_in(
+        Some(&workspace.path),
+        &[
+            ("OPENAI_API_KEY", "test-key".to_owned()),
+            ("OPENAI_BASE_URL", provider.url()),
+            ("OPENAI_MODEL", "test-model".to_owned()),
+        ],
+        &["--config", config.to_str().expect("utf-8 config path")],
+    )
+    .await;
+    handshake_with_capabilities(&mut acp, json!({"terminal": true})).await;
+    let session = create_session(&mut acp, 2, &workspace.path).await;
+    acp.delay_terminal_wait();
+
+    acp.send(json!({
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "session/prompt",
+        "params": {
+            "sessionId": session,
+            "prompt": [{"type": "text", "text": "start then cancel"}],
+        },
+    }))
+    .await;
+    collect_update_of_kind(&mut acp, &session, "tool_call").await;
+    wait_for_terminal_request(&mut acp, "terminal/create").await;
+    acp.send(json!({
+        "jsonrpc": "2.0",
+        "method": "session/cancel",
+        "params": {"sessionId": session},
+    }))
+    .await;
+
+    let (_, response) = collect_until_response(&mut acp, 3, &session).await;
+    assert_eq!(
+        response["result"]["stopReason"], "cancelled",
+        "cancelling the prompt must cancel the terminal command: {response}"
+    );
+    let methods: Vec<&str> = acp
+        .terminal_requests()
+        .iter()
+        .filter_map(|request| request["method"].as_str())
+        .collect();
+    assert!(
+        methods.contains(&"terminal/kill"),
+        "cancellation must kill the pending terminal: {methods:?}"
+    );
+    assert!(
+        methods.contains(&"terminal/release"),
+        "cancellation must release the pending terminal: {methods:?}"
+    );
 }

@@ -3734,7 +3734,7 @@ Phase 14 优先级与拆分说明：
 | 18.3 | `AcpTerminalCommandRunner`：create/wait/output/kill/release、capability、terminal content | ☑（2026-12-09） |
 | 18.4 | `TerminalRegistry` 与生命周期：cancel、timeout、close、delete、shutdown、传输失败 | ☑（2026-12-09） |
 | 18.5 | 配置/路由/默认值：`[tools.command]`、`auto/local/acp`、install.sh、子 Agent 本地化 | ☑（2026-12-09） |
-| 18.6 | 测试与文档：fake ACP client、Paseo 手工验收、README/Arch/PLAN/CHANGELOG | ☐ |
+| 18.6 | 测试与文档：fake ACP client、Paseo 手工验收、README/Arch/PLAN/CHANGELOG | ☑（2026-12-09） |
 | 18.7 | 发布 v0.20.0 | ☐ |
 
 范围约束：
@@ -3762,6 +3762,8 @@ Phase 14 优先级与拆分说明：
 18.4 完成记录（2026-12-09，实际耗时约 35 分钟）：新增 `TerminalRegistry`，按 ACP session 记录 active terminal、限制并发（当前固定 4，18.5 接配置），`shutdown` 逐个 `terminal/kill` + `terminal/release` 并清理集合；`AcpSession` 增加 `terminals: OnceLock<Arc<TerminalRegistry>>`、`attach_terminals`/`terminals`/`shutdown_terminals`，`cancel_lifetime` 触发 best-effort `spawn_shutdown`；`session/new`、`session/load`、`session/resume` 在客户端能力为真时绑定 registry；`session/close`/`delete` 在 prompt drain 后等待 terminal shutdown；runner 在 create 后注册、wait/output/release 后注销，超时/取消先 kill 再 release。全量 1350 passed, 0 failed, 2 ignored；未修改冻结 API/schema，未新增 crate。
 
 18.5 完成记录（2026-12-09，实际耗时约 30 分钟）：`jessica-cli` 新增 `CommandBackend`（`auto`/`local`/`acp`，配置默认 `local`）与 `[tools.command]`（`backend`、`max_terminals_per_session`，默认 4），加载期拒绝 0 终端和未知字段；`execute_prompt` 按配置选择 ACP runner、本地 runner 或 `UnavailableCommandRunner`（`acp` 但客户端不支持时结构化失败）；ACP session registry 使用配置上限；`install.sh` 新装模板启用 `[tools.bash]` 并设置 `backend = "auto"`，已有配置不重写；子 Agent 仍使用本地 `BashTool`/`HarnessCommandRunner`。测试：config 2 个（默认/解析、0 与未知值拒绝），全量 1352 passed, 0 failed, 2 ignored。未修改冻结 API/schema，未新增 crate。
+
+18.6 完成记录（2026-12-09，实际耗时约 50 分钟）：ACP stdio fake client 增加 terminal 请求处理、pending wait 模式与 terminal 请求记录；新增 4 个真实进程 E2E：ACP 终端成功路径（断言 create/wait/output/release 顺序、`ToolCallContent::Terminal`、tool 结果含客户端输出）、`backend = "local"` 不创建客户端终端、`backend = "acp"` 且客户端无能力时结构化失败、取消时 kill + release。期间修复 prompt cancel 未触发终端清理：`AcpSession::cancel_prompt` 现在 spawn `TerminalRegistry::shutdown`。README 新增 Command execution 章节并更新 ACP 限制；Arch 第 23 节标记 23.1–23.9 已落地。测试：全量 1356 passed, 0 failed, 2 ignored。Paseo 手工验收在 18.7 部署后执行；未修改冻结 API/schema，未新增 crate。
 
 ---
 
