@@ -1,5 +1,28 @@
 # Changelog
 
+## v0.20.1 — 2026-12-09
+
+Theme: command-execution cleanup patch.
+
+### Fixed
+
+- A prompt that is cancelled while a client terminal is being created could
+  leave the terminal unreleased: the tool future may be dropped before the
+  runner observes cancellation. `run_prompt_worker` now reclaims any registered
+  terminal after every prompt execution, and the ACP cancellation test waits
+  for the terminal to reach its wait state before cancelling. This closes the
+  race without changing the terminal protocol or tool result shape.
+- Removed redundant concurrent terminal-shutdown paths while a prompt was
+  cancelling, which could issue several `terminal/kill` requests for one
+  terminal.
+
+### Compatibility
+
+- No `jessica-core` / `jessica-engine` public API changes. Trace schema 4,
+  event-store schema 4, bundle v1/v2/v3, and signature envelopes are unchanged.
+  No third-party crate was added.
+- Acceptance: 1356 passed, 0 failed, 2 ignored.
+
 ## v0.20.0 — 2026-12-09
 
 Theme: governed agent command execution.
