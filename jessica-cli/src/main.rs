@@ -5,6 +5,7 @@ mod acp;
 mod acp_events;
 mod acp_session;
 mod acp_store;
+mod acp_terminal;
 mod app;
 mod approval;
 mod config;

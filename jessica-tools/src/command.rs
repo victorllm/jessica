@@ -112,6 +112,18 @@ pub enum CommandError {
         #[source]
         source: std::io::Error,
     },
+    /// The selected execution backend is not available for this turn.
+    #[error("command execution is unavailable: {message}")]
+    Unavailable {
+        /// Content-free explanation.
+        message: String,
+    },
+    /// A remote execution backend failed outside the local process contract.
+    #[error("command execution failed: {message}")]
+    Remote {
+        /// Content-free explanation.
+        message: String,
+    },
 }
 
 /// Executes a [`CommandRequest`] under host supervision.

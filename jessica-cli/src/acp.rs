@@ -80,6 +80,7 @@ use agent_client_protocol::{
 use async_trait::async_trait;
 use jessica_core::types::{AgentEvent, BudgetKind, Message, SessionEndReason, SessionId, ToolCall};
 use jessica_engine::UpdateSink;
+use jessica_tools::CommandRunner;
 use serde_json::json;
 use tokio::sync::{Notify, OnceCell, mpsc, oneshot, watch};
 use tokio::time::timeout;
@@ -93,6 +94,7 @@ use crate::acp_session::{
     AcpSession, AcpSessionRegistry, HistoryLimits, PromptGuard, SessionError, prompt_text,
 };
 use crate::acp_store::{AcpLoadError, AcpPersistence, AcpSessionIndex};
+use crate::acp_terminal::AcpTerminalCommandRunner;
 use crate::app::{CliError, CliRuntime, TurnOutcome, TurnRequest, TurnScope};
 use crate::approval::approval_request_input;
 use crate::config::HarnessConfig;
@@ -322,6 +324,11 @@ struct AcpService {
     /// Defaults to false. A notice must never be sent unless this is set by a
     /// completed `initialize` request.
     client_notices: AtomicBool,
+    /// Whether the initialized client advertised all `terminal/*` methods.
+    ///
+    /// Defaults to false. ACP terminal execution is never attempted unless
+    /// this flag is set.
+    client_terminal: AtomicBool,
     /// Cancelled when a protocol write fails because the client disconnected.
     transport_failure: CancellationToken,
     /// Provider, recorder, wasm, memory, and skills, assembled on first prompt.
@@ -369,6 +376,7 @@ impl AcpService {
             registry,
             prompts: Arc::new(PromptTracker::new()),
             client_notices: AtomicBool::new(false),
+            client_terminal: AtomicBool::new(false),
             transport_failure: CancellationToken::new(),
             runtime: OnceCell::new(),
         }
@@ -457,12 +465,19 @@ impl AcpService {
         }
         self.client_notices
             .store(client_supports_notices(request), Ordering::SeqCst);
+        self.client_terminal
+            .store(request.client_capabilities.terminal, Ordering::SeqCst);
         responder.respond(initialize_response(request, self.persistence.is_some()))
     }
 
     /// Returns whether the client advertised `session.notices`.
     fn client_supports_notices(&self) -> bool {
         self.client_notices.load(Ordering::SeqCst)
+    }
+
+    /// Returns whether the initialized client advertised `terminal`.
+    fn client_supports_terminal(&self) -> bool {
+        self.client_terminal.load(Ordering::SeqCst)
     }
 
     /// Returns the shared runtime, assembling it exactly once.
@@ -1229,6 +1244,7 @@ async fn handle_prompt(
     };
 
     let (updates, receiver) = mpsc::unbounded_channel();
+    let worker_connection = connection.clone();
     let writer_connection = connection.clone();
     let writer_service = Arc::clone(&service);
     if connection
@@ -1239,7 +1255,9 @@ async fn handle_prompt(
         return responder.respond_with_error(internal_prompt_error());
     }
 
-    let worker = async move { run_prompt_worker(service, prepared, responder, updates).await };
+    let worker = async move {
+        run_prompt_worker(service, prepared, responder, updates, worker_connection).await
+    };
     match connection.spawn(worker) {
         Ok(()) => Ok(()),
         // The responder's drop guard sends the automatic internal error.
@@ -1253,6 +1271,7 @@ async fn run_prompt_worker(
     prepared: PreparedPrompt,
     responder: agent_client_protocol::v1::Responder<PromptResponse>,
     updates: mpsc::UnboundedSender<WriterMessage>,
+    connection: ConnectionTo<Client>,
 ) -> Result<(), Error> {
     let PreparedPrompt {
         session,
@@ -1281,7 +1300,7 @@ async fn run_prompt_worker(
         updates: updates.clone(),
     });
     let permission_gate: Arc<dyn ToolPermissionGate> = Arc::new(AcpPermissionGate {
-        session_id: acp_session_id,
+        session_id: acp_session_id.clone(),
         mapper,
         root: cwd.clone(),
         updates: updates.clone(),
@@ -1301,6 +1320,10 @@ async fn run_prompt_worker(
             observations: Arc::clone(&observations),
             extra_tools: mcp_tools,
             permission_gate: Some(permission_gate),
+            connection: Some(connection),
+            updates: Some(updates.clone()),
+            session_id: Some(acp_session_id),
+            client_terminal: service.client_supports_terminal(),
         },
     )
     .await;
@@ -1406,6 +1429,14 @@ struct PromptExecutionRequest {
     ///
     /// `None` keeps policy-only behavior for direct in-process test turns.
     permission_gate: Option<Arc<dyn ToolPermissionGate>>,
+    /// Agent-to-client connection used by the ACP terminal backend.
+    connection: Option<ConnectionTo<Client>>,
+    /// FIFO update writer used for terminal tool-call content.
+    updates: Option<mpsc::UnboundedSender<WriterMessage>>,
+    /// ACP session that owns any terminal.
+    session_id: Option<AcpSessionId>,
+    /// Whether the client advertised the `terminal` capability.
+    client_terminal: bool,
 }
 
 /// Runs the agent loop and maps its terminal state.
@@ -1420,6 +1451,10 @@ async fn execute_prompt(service: &AcpService, request: PromptExecutionRequest) -
         observations,
         extra_tools,
         permission_gate,
+        connection,
+        updates,
+        session_id,
+        client_terminal,
     } = request;
     let runtime = match service.runtime().await {
         Ok(runtime) => runtime,
@@ -1428,6 +1463,18 @@ async fn execute_prompt(service: &AcpService, request: PromptExecutionRequest) -
     let scope = match TurnScope::new(cwd, token.clone()).await {
         Ok(scope) => scope,
         Err(_) => return PromptExecution::failure(),
+    };
+    let runner = match (client_terminal, connection, session_id, updates) {
+        (true, Some(connection), Some(session_id), Some(updates)) => {
+            let runner: Arc<dyn CommandRunner> =
+                AcpTerminalCommandRunner::new(connection, session_id, token.clone(), updates);
+            Some(runner)
+        }
+        _ => None,
+    };
+    let scope = match runner {
+        Some(runner) => scope.with_command_runner(runner),
+        None => scope,
     };
     let outcome = match runtime
         .run_turn_request(TurnRequest {
@@ -1914,7 +1961,7 @@ fn permission_options() -> Vec<PermissionOption> {
 }
 
 /// Messages consumed by the dedicated protocol write task.
-enum WriterMessage {
+pub(crate) enum WriterMessage {
     /// One session update notification.
     Update(Box<SessionNotification>),
     /// One client permission request, answered through `reply`.
@@ -1932,7 +1979,7 @@ enum WriterMessage {
 
 /// Result of delivering one permission request.
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum PermissionReply {
+pub(crate) enum PermissionReply {
     /// The client answered with this outcome.
     Outcome(RequestPermissionOutcome),
     /// The request was cancelled before an answer arrived.
@@ -2357,6 +2404,10 @@ mod tests {
                 observations,
                 extra_tools: Vec::new(),
                 permission_gate: None,
+                connection: None,
+                updates: None,
+                session_id: None,
+                client_terminal: false,
             },
         )
         .await;

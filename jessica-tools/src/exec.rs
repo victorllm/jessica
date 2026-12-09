@@ -225,6 +225,8 @@ fn render_error(error: &CommandError, duration_ms: u64) -> String {
         CommandError::Spawn { .. } => "spawn_error",
         CommandError::Timeout { .. } => "timeout",
         CommandError::Read { .. } | CommandError::Wait { .. } => "io_error",
+        CommandError::Unavailable { .. } => "unavailable",
+        CommandError::Remote { .. } => "remote_error",
     };
     json!({
         "status": status,

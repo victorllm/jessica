@@ -10,7 +10,7 @@ use jessica_core::types::{Message, SessionEndReason, SessionId};
 use jessica_engine::replay::ReplayError;
 use jessica_engine::{EventRecorder, PolicyError, RecorderError, UpdateSink};
 use jessica_runtime::{DelegationError, recover_session};
-use jessica_tools::WasmTool;
+use jessica_tools::{CommandRunner, WasmTool};
 use thiserror::Error;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
@@ -37,6 +37,8 @@ pub(crate) struct TurnScope {
     root: PathBuf,
     /// Token whose cancellation ends this turn.
     cancel_parent: CancellationToken,
+    /// Optional command backend for `bash` and `exec`.
+    command_runner: Option<Arc<dyn CommandRunner>>,
 }
 
 impl TurnScope {
@@ -60,7 +62,23 @@ impl TurnScope {
         Ok(Self {
             root,
             cancel_parent,
+            command_runner: None,
         })
+    }
+
+    /// Injects the command backend used by `bash` and `exec`.
+    ///
+    /// The CLI and resume paths leave this unset and use the local supervised
+    /// runner. ACP sets an ACP-terminal runner when the client advertises the
+    /// `terminal` capability.
+    pub(crate) fn with_command_runner(mut self, runner: Arc<dyn CommandRunner>) -> Self {
+        self.command_runner = Some(runner);
+        self
+    }
+
+    /// Returns the optional command backend for this turn.
+    pub(crate) fn command_runner(&self) -> Option<Arc<dyn CommandRunner>> {
+        self.command_runner.clone()
     }
 
     /// Returns the canonical workspace root.
@@ -202,7 +220,7 @@ impl CliRuntime {
     /// acceptance) all read from this same snapshot. The watcher may publish a
     /// newer snapshot while the turn runs; that value is observed only by the
     /// next turn.
-    fn config_snapshot(&self) -> Arc<HarnessConfig> {
+    pub(crate) fn config_snapshot(&self) -> Arc<HarnessConfig> {
         self.config.borrow().clone()
     }
 
@@ -276,6 +294,7 @@ impl CliRuntime {
             &extra_tools,
             permission_gate,
             true,
+            scope.command_runner(),
         )?;
 
         let mut engine_request = jessica_engine::TurnRequest::new(user_input)
@@ -341,6 +360,7 @@ impl CliRuntime {
             &[],
             None,
             false,
+            None,
         )?;
         let request = jessica_engine::TurnRequest::new(String::new())
             .with_workspace_root(scope.root().to_path_buf())
