@@ -204,9 +204,6 @@ impl AcpSession {
             return false;
         };
         control.cancel();
-        if let Some(terminals) = self.terminals.get() {
-            terminals.spawn_shutdown();
-        }
         true
     }
 

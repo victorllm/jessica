@@ -240,6 +240,44 @@ impl AcpProcess {
         }
     }
 
+    /// Reads messages until the fake client has seen and answered one
+    /// terminal request, including a pending `terminal/wait_for_exit`.
+    async fn wait_for_terminal(&mut self, method: &str) {
+        loop {
+            let line = self.read_protocol_line().await;
+            let message = parse_message(&line);
+            let Some(incoming) = message.get("method").and_then(Value::as_str) else {
+                continue;
+            };
+            if incoming.starts_with("terminal/") {
+                self.terminal_requests.push(message.clone());
+                if incoming == "terminal/wait_for_exit"
+                    && self.terminal_wait_mode == TerminalWaitMode::Pending
+                {
+                    if method == incoming {
+                        return;
+                    }
+                    continue;
+                }
+                self.respond_terminal(&message).await;
+                if incoming == method {
+                    return;
+                }
+                continue;
+            }
+            if incoming == "session/request_permission" {
+                self.permission_requests.push(message.clone());
+                let answer = match self.permission_mode {
+                    PermissionMode::Manual => continue,
+                    PermissionMode::AllowOnce => PermissionAnswer::AllowOnce,
+                    PermissionMode::RejectOnce => PermissionAnswer::RejectOnce,
+                    PermissionMode::Cancelled => PermissionAnswer::Cancelled,
+                };
+                self.respond_permission(&message, answer).await;
+            }
+        }
+    }
+
     /// Answers a client-terminal request with a deterministic fake terminal.
     async fn respond_terminal(&mut self, request: &Value) {
         let id = request
@@ -5309,20 +5347,6 @@ async fn acp_acp_backend_fails_closed_without_the_terminal_capability() {
     );
 }
 
-/// Reads protocol messages until the fake client has seen a terminal request.
-async fn wait_for_terminal_request(acp: &mut AcpProcess, method: &str) {
-    loop {
-        let _ = acp.recv_line().await;
-        if acp
-            .terminal_requests()
-            .iter()
-            .any(|request| request["method"] == method)
-        {
-            return;
-        }
-    }
-}
-
 #[tokio::test]
 async fn acp_cancel_kills_and_releases_a_pending_client_terminal() {
     let workspace = TempDir::new("terminal-cancel");
@@ -5365,7 +5389,7 @@ async fn acp_cancel_kills_and_releases_a_pending_client_terminal() {
     }))
     .await;
     collect_update_of_kind(&mut acp, &session, "tool_call").await;
-    wait_for_terminal_request(&mut acp, "terminal/create").await;
+    acp.wait_for_terminal("terminal/wait_for_exit").await;
     acp.send(json!({
         "jsonrpc": "2.0",
         "method": "session/cancel",
