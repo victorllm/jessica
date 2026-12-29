@@ -14,6 +14,7 @@
 
 mod anthropic;
 mod config;
+mod metrics;
 mod provider;
 mod reliability;
 mod request;
@@ -24,6 +25,7 @@ pub use anthropic::{
     AnthropicConfig, AnthropicProvider, DEFAULT_ANTHROPIC_BASE_URL, DEFAULT_ANTHROPIC_MODEL,
 };
 pub use config::{ApiConfigError, DEFAULT_BASE_URL, DEFAULT_MODEL, OpenAiConfig};
+pub use metrics::ProviderMetrics;
 pub use provider::OpenAiProvider;
 pub use reliability::{
     ClassifiedProvider, ClassifiedStream, DEFAULT_BURST, DEFAULT_CIRCUIT_COOLDOWN_MS,

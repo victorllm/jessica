@@ -26,7 +26,8 @@ use jessica_engine::{
     ToolEntry, ToolExecutionConfig, ToolPermissionDecision, ToolPermissionGate, ToolProvider,
     ToolResultManager, ToolSelector, TracePolicy,
 };
-use jessica_harness::{CommandSensor, TurnSignals};
+use jessica_harness::{CommandMetrics, CommandSensor, TurnSignals};
+use jessica_observability::metrics::MetricsRegistry;
 use jessica_runtime::DelegationLimits;
 use jessica_tools::CommandRunner;
 
@@ -36,7 +37,10 @@ use crate::governance::ToolPermissionGate as CliToolPermissionGate;
 use crate::memory::MemoryAssembly;
 use crate::runtime::LoadedWasmTool;
 use crate::skills::SkillsAssembly;
-use crate::tools::{CatalogCandidate, CatalogError, ToolCatalog, ToolSource};
+use crate::tools::{
+    CatalogCandidate, CatalogError, HarnessCommandRunner, ObservedCommandRunner, ToolCatalog,
+    ToolSource,
+};
 use jessica_config::{
     ApprovalConfig as CliApprovalConfig, ApprovalMode as CliApprovalMode, HarnessConfig,
     PolicyConfig as CliPolicyConfig, RuleAction as CliRuleAction, ToolProfile,
@@ -64,6 +68,38 @@ pub fn build_engine(
     permission_gate: Option<Arc<dyn CliToolPermissionGate>>,
     allow_delegation: bool,
     command_runner: Option<Arc<dyn CommandRunner>>,
+) -> Result<Engine, EngineError> {
+    build_engine_with_metrics(
+        provider,
+        config,
+        root,
+        recorder,
+        wasm_tools,
+        memory,
+        skills,
+        extra_tools,
+        permission_gate,
+        allow_delegation,
+        command_runner,
+        None,
+    )
+}
+
+/// Builds a per-turn engine with optional process-level metrics handles.
+#[allow(clippy::too_many_arguments)]
+pub fn build_engine_with_metrics(
+    provider: Arc<dyn LlmProvider>,
+    config: Arc<HarnessConfig>,
+    root: &Path,
+    recorder: Option<&Arc<EventRecorder>>,
+    wasm_tools: &Arc<Vec<LoadedWasmTool>>,
+    memory: Option<&Arc<MemoryAssembly>>,
+    skills: Option<&Arc<SkillsAssembly>>,
+    extra_tools: &[CatalogCandidate],
+    permission_gate: Option<Arc<dyn CliToolPermissionGate>>,
+    allow_delegation: bool,
+    command_runner: Option<Arc<dyn CommandRunner>>,
+    metrics: Option<&MetricsRegistry>,
 ) -> Result<Engine, EngineError> {
     let delegation = delegation_limits(&config, allow_delegation);
     let result_config =
@@ -110,11 +146,21 @@ pub fn build_engine(
             engine_config.with_acceptance(Some(AcceptanceConfig::new(acceptance.max_retries)));
     }
 
+    let command_metrics = metrics.map(CommandMetrics::from_registry);
+    let base_runner: Arc<dyn CommandRunner> =
+        command_runner.unwrap_or_else(|| Arc::new(HarnessCommandRunner) as Arc<dyn CommandRunner>);
+    let observed_runner: Arc<dyn CommandRunner> = match &command_metrics {
+        Some(command_metrics) => Arc::new(ObservedCommandRunner::new(
+            base_runner,
+            command_metrics.clone(),
+        )),
+        None => base_runner,
+    };
     let tool_provider = Arc::new(CliToolProvider {
         config: Arc::clone(&config),
         wasm_tools: Arc::clone(wasm_tools),
         extra_tools: extra_tools.to_vec(),
-        command_runner,
+        command_runner: Some(Arc::clone(&observed_runner)),
     });
     let mut builder = EngineBuilder::new()
         .provider(provider)
@@ -122,7 +168,11 @@ pub fn build_engine(
         .config(engine_config)
         .result_manager(Arc::clone(&result_manager))
         .console(Arc::new(CliConsole))
-        .sensors(build_sensors(root, &config))
+        .sensors(build_sensors_with_metrics(
+            root,
+            &config,
+            command_metrics.as_ref(),
+        ))
         .system_prompt(Arc::new(CliSystemPrompt {
             root: root.to_path_buf(),
             config: Arc::clone(&config),
@@ -132,6 +182,9 @@ pub fn build_engine(
         // mode or an `ask` rule then fails closed when the tool executes,
         // which is the pre-v2 behavior this adapter preserves.
         .allow_missing_approval_gate();
+    if let Some(metrics) = metrics {
+        builder = builder.metrics((*metrics).clone());
+    }
 
     if let Some(recorder) = recorder {
         builder = builder
@@ -147,11 +200,10 @@ pub fn build_engine(
         builder = builder.ask_gate(gate);
     }
     if delegation.is_some() {
-        let factory: Arc<dyn ChildToolFactory> = Arc::new(NativeChildToolFactory::new(
-            root.to_path_buf(),
-            &config,
-            Arc::clone(&result_manager),
-        ));
+        let factory: Arc<dyn ChildToolFactory> = Arc::new(
+            NativeChildToolFactory::new(root.to_path_buf(), &config, Arc::clone(&result_manager))
+                .with_command_runner(Arc::clone(&observed_runner)),
+        );
         builder = builder.child_tool_factory(factory);
     }
     if let Some(memory) = memory {
@@ -164,7 +216,7 @@ pub fn build_engine(
             inner: Arc::clone(skills),
         }));
     }
-    if let Some(check) = acceptance_check(root, &config) {
+    if let Some(check) = acceptance_check(root, &config, command_metrics.as_ref()) {
         builder = builder.acceptance_check(check);
     }
 
@@ -186,29 +238,47 @@ fn delegation_limits(config: &HarnessConfig, allow_delegation: bool) -> Option<D
 
 /// Builds the post-tool sensor list for one turn.
 pub fn build_sensors(root: &Path, config: &HarnessConfig) -> Vec<Arc<dyn Sensor>> {
+    build_sensors_with_metrics(root, config, None)
+}
+
+fn build_sensors_with_metrics(
+    root: &Path,
+    config: &HarnessConfig,
+    command_metrics: Option<&CommandMetrics>,
+) -> Vec<Arc<dyn Sensor>> {
     let Some(sensor) = &config.sensor else {
         return Vec::new();
     };
     let supervisor = config.resolved_supervisor();
-    let command = CommandSensor::new(&sensor.name, &sensor.command)
+    let mut command = CommandSensor::new(&sensor.name, &sensor.command)
         .args(sensor.args.clone())
         .with_current_dir(resolve_dir(root, sensor.working_dir.as_deref()))
         .with_timeout(supervisor.sensor_timeout)
         .with_output_limit(supervisor.max_output_bytes)
         .with_env_allowlist(supervisor.env_allowlist);
+    if let Some(metrics) = command_metrics {
+        command = command.with_metrics(metrics.clone());
+    }
     vec![Arc::new(command) as Arc<dyn Sensor>]
 }
 
 /// Builds the configured acceptance check for one workspace.
-fn acceptance_check(root: &Path, config: &HarnessConfig) -> Option<Arc<dyn AcceptanceCheck>> {
+fn acceptance_check(
+    root: &Path,
+    config: &HarnessConfig,
+    command_metrics: Option<&CommandMetrics>,
+) -> Option<Arc<dyn AcceptanceCheck>> {
     let acceptance = config.acceptance.as_ref()?;
-    let check = CommandAcceptanceCheck::new(
+    let mut check = CommandAcceptanceCheck::new(
         acceptance.name.clone(),
         acceptance.command.clone(),
         acceptance.args.clone(),
         resolve_dir(root, acceptance.working_dir.as_deref()),
     )
     .with_supervisor(&config.resolved_supervisor());
+    if let Some(metrics) = command_metrics {
+        check = check.with_metrics(metrics.clone());
+    }
     Some(Arc::new(check) as Arc<dyn AcceptanceCheck>)
 }
 

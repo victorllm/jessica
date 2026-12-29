@@ -8,8 +8,8 @@ use async_trait::async_trait;
 use jessica_core::sensor::{Sensor, SensorContext, SensorResult};
 
 use crate::supervisor::{
-    CapturedStream, CommandSpec, DEFAULT_COMMAND_TIMEOUT, DEFAULT_OUTPUT_LIMIT, SupervisedOutput,
-    cap_rendered_output, cap_rendered_output_with_total, run_supervised,
+    CapturedStream, CommandMetrics, CommandSpec, DEFAULT_COMMAND_TIMEOUT, DEFAULT_OUTPUT_LIMIT,
+    SupervisedOutput, cap_rendered_output, cap_rendered_output_with_total, run_supervised,
 };
 
 /// One sensor's named result within a [`SensorReport`].
@@ -106,6 +106,7 @@ pub struct CommandSensor {
     env_allowlist: Vec<String>,
     timeout: Duration,
     output_limit: usize,
+    metrics: Option<CommandMetrics>,
 }
 
 impl CommandSensor {
@@ -122,6 +123,7 @@ impl CommandSensor {
             env_allowlist: Vec::new(),
             timeout: DEFAULT_COMMAND_TIMEOUT,
             output_limit: DEFAULT_OUTPUT_LIMIT,
+            metrics: None,
         }
     }
 
@@ -161,6 +163,12 @@ impl CommandSensor {
         self
     }
 
+    /// Attaches command execution metrics.
+    pub fn with_metrics(mut self, metrics: CommandMetrics) -> Self {
+        self.metrics = Some(metrics);
+        self
+    }
+
     /// Adds environment variable names on top of the supervisor defaults.
     ///
     /// Credential-bearing names are always filtered, even when listed here.
@@ -189,7 +197,12 @@ impl Sensor for CommandSensor {
             output_limit: self.output_limit,
         };
 
-        let output = match run_supervised(&spec, self.timeout).await {
+        let started = std::time::Instant::now();
+        let result = run_supervised(&spec, self.timeout).await;
+        if let Some(metrics) = &self.metrics {
+            metrics.record_result(&result, started.elapsed());
+        }
+        let output = match result {
             Ok(output) => output,
             Err(error) => {
                 let message = format!("command sensor `{}` failed: {error}", self.name);

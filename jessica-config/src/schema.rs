@@ -134,6 +134,8 @@ const DEFAULT_ACP_MAX_HISTORY_BYTES: usize = 2 * 1024 * 1024;
 const DEFAULT_LOG_RING_CAPACITY: usize = 1024;
 /// Default maximum size of one log file before rotation.
 const DEFAULT_LOG_FILE_MAX_BYTES: u64 = 10 * 1024 * 1024;
+/// Default interval between metrics snapshot exports, in seconds.
+const DEFAULT_METRICS_INTERVAL_SECS: u64 = 60;
 
 /// Built-in configuration preset.
 ///
@@ -1063,6 +1065,63 @@ impl LoggingConfig {
     }
 }
 
+/// Metrics export destination.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MetricsExport {
+    /// Keep metrics in memory only. This is the default.
+    #[default]
+    None,
+    /// Periodically write an atomic JSON snapshot to `metrics.file`.
+    File,
+}
+
+/// Process-wide runtime metrics settings.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct MetricsConfig {
+    /// Export destination.
+    pub export: MetricsExport,
+    /// Snapshot file path when `export = "file"`.
+    ///
+    /// Relative paths resolve against the workspace root.
+    pub file: Option<PathBuf>,
+    /// Seconds between periodic file exports.
+    pub interval_secs: u64,
+}
+
+impl Default for MetricsConfig {
+    fn default() -> Self {
+        Self {
+            export: MetricsExport::None,
+            file: None,
+            interval_secs: DEFAULT_METRICS_INTERVAL_SECS,
+        }
+    }
+}
+
+impl MetricsConfig {
+    /// Rejects invalid export settings.
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        if self.interval_secs == 0 {
+            return Err(invalid("metrics.interval_secs must be at least 1"));
+        }
+        if self
+            .file
+            .as_ref()
+            .is_some_and(|path| path.as_os_str().is_empty())
+        {
+            return Err(invalid("metrics.file must not be empty when present"));
+        }
+        if self.export == MetricsExport::File && self.file.is_none() {
+            return Err(invalid(
+                "metrics.file is required when metrics.export = \"file\"",
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Complete harness configuration loaded from a TOML file.
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
@@ -1099,6 +1158,8 @@ pub struct HarnessConfig {
     pub acp: AcpConfig,
     /// Process-wide logging settings.
     pub logging: LoggingConfig,
+    /// Process-wide runtime metrics settings.
+    pub metrics: MetricsConfig,
 }
 
 impl HarnessConfig {
@@ -1254,6 +1315,7 @@ impl HarnessConfig {
         self.skills.validate()?;
         self.acp.validate()?;
         self.logging.validate()?;
+        self.metrics.validate()?;
         if self.acp.state_dir.is_some() && self.events.path.is_none() {
             return Err(invalid(
                 "acp.state_dir requires trace persistence and an events.path",
@@ -1267,13 +1329,14 @@ impl HarnessConfig {
 ///
 /// The REPL may hot-reload `budget`, `context`, `policy`, `tools`,
 /// `delegation`, `sensor`, and `acceptance` because each turn rebuilds those
-/// components from its snapshot. `logging.level` is also reloadable through the
-/// logging filter; changing the logging format, sink, or file path rejects the
-/// whole reload. The remaining sections own long-lived resources, limits, or
-/// startup resolution created once at startup (the profile, event recorder,
-/// memory and skill databases, wasm modules, the provider reliability wrapper,
-/// and ACP session limits), so any change to them rejects the whole reload. The
-/// returned name is used verbatim in the rejection log.
+/// components from its snapshot. `logging.level` and `logging.filter` are also
+/// reloadable through the logging filter; changing the logging format, sink, or
+/// file path rejects the whole reload. The remaining sections own long-lived
+/// resources, limits, or startup resolution created once at startup (the
+/// profile, event recorder, memory and skill databases, wasm modules, the
+/// provider reliability wrapper, ACP session limits, and metrics export), so
+/// any change to them rejects the whole reload. The returned name is used
+/// verbatim in the rejection log.
 pub fn changed_immutable_section(
     current: &HarnessConfig,
     next: &HarnessConfig,
@@ -1294,6 +1357,8 @@ pub fn changed_immutable_section(
         Some("acp")
     } else if current.logging.has_immutable_change_from(&next.logging) {
         Some("logging")
+    } else if current.metrics != next.metrics {
+        Some("metrics")
     } else {
         None
     }
@@ -3805,6 +3870,54 @@ mod tests {
         assert_eq!(
             changed_immutable_section(&current, &format_changed),
             Some("logging")
+        );
+    }
+
+    #[test]
+    fn metrics_defaults_to_no_export() {
+        let default = HarnessConfig::from_toml_str("").expect("empty config must parse");
+        assert_eq!(default.metrics.export, MetricsExport::None);
+        assert_eq!(default.metrics.file, None);
+        assert_eq!(default.metrics.interval_secs, DEFAULT_METRICS_INTERVAL_SECS);
+    }
+
+    #[test]
+    fn metrics_config_parses_and_validates_file_export() {
+        let config = HarnessConfig::from_toml_str(
+            "[metrics]\nexport = \"file\"\nfile = \"metrics.json\"\ninterval_secs = 5\n",
+        )
+        .expect("valid metrics config must parse");
+        assert_eq!(config.metrics.export, MetricsExport::File);
+        assert_eq!(config.metrics.file, Some(PathBuf::from("metrics.json")));
+        assert_eq!(config.metrics.interval_secs, 5);
+
+        let missing_file = HarnessConfig::from_toml_str("[metrics]\nexport = \"file\"\n")
+            .expect_err("file export without a path must fail");
+        assert!(missing_file.to_string().contains("metrics.file"));
+
+        let empty_file =
+            HarnessConfig::from_toml_str("[metrics]\nexport = \"file\"\nfile = \"\"\n")
+                .expect_err("empty metrics path must fail");
+        assert!(empty_file.to_string().contains("metrics.file"));
+
+        let zero_interval = HarnessConfig::from_toml_str("[metrics]\ninterval_secs = 0\n")
+            .expect_err("zero export interval must fail");
+        assert!(zero_interval.to_string().contains("metrics.interval_secs"));
+
+        let unknown_export = HarnessConfig::from_toml_str("[metrics]\nexport = \"stdout\"\n")
+            .expect_err("unknown export destination must fail");
+        assert!(unknown_export.to_string().contains("stdout"));
+    }
+
+    #[test]
+    fn metrics_settings_are_startup_only() {
+        let current = HarnessConfig::default();
+        let changed =
+            HarnessConfig::from_toml_str("[metrics]\nexport = \"file\"\nfile = \"metrics.json\"\n")
+                .expect("metrics config must parse");
+        assert_eq!(
+            changed_immutable_section(&current, &changed),
+            Some("metrics")
         );
     }
 }

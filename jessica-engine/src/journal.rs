@@ -19,7 +19,7 @@
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use jessica_core::event::{
@@ -28,6 +28,7 @@ use jessica_core::event::{
 use jessica_core::events::{EventSink, EventSinkError};
 use jessica_core::trace::{TraceEvent, TracePayload, TraceTurnMode, TurnId};
 use jessica_core::types::{AgentEvent, Message, SessionEndReason, SessionId};
+use jessica_observability::metrics::{Counter, Gauge, Histogram, MetricsRegistry};
 use jessica_runtime::ChildEventSink;
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
 use tokio_util::sync::CancellationToken;
@@ -80,6 +81,46 @@ pub struct TurnJournal {
     writer: StdMutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
+/// Metric handles owned by one turn journal.
+#[derive(Debug, Clone)]
+struct JournalMetricHandles {
+    /// Successfully committed batches.
+    commits: Counter,
+    /// Trace records committed.
+    trace_events: Counter,
+    /// Estimated bytes committed.
+    estimated_bytes: Counter,
+    /// Admissions that waited for byte capacity.
+    backpressure: Counter,
+    /// Number of admitted commands not yet committed.
+    queue_depth: Gauge,
+    /// Estimated bytes admitted but not yet committed.
+    queued_bytes: Gauge,
+    /// Largest committed batch event count.
+    max_batch_events: Gauge,
+    /// Largest committed batch byte estimate.
+    max_batch_bytes: Gauge,
+    /// End-to-end commit duration.
+    commit_duration: Histogram,
+}
+
+impl JournalMetricHandles {
+    /// Registers the journal metric handles in `registry`.
+    fn from_registry(registry: &MetricsRegistry) -> Self {
+        Self {
+            commits: registry.counter("jessica_journal_commits_total", &[]),
+            trace_events: registry.counter("jessica_journal_trace_events_total", &[]),
+            estimated_bytes: registry.counter("jessica_journal_estimated_bytes_total", &[]),
+            backpressure: registry.counter("jessica_journal_backpressure_total", &[]),
+            queue_depth: registry.gauge("jessica_journal_queue_depth", &[]),
+            queued_bytes: registry.gauge("jessica_journal_queued_bytes", &[]),
+            max_batch_events: registry.gauge("jessica_journal_max_batch_events", &[]),
+            max_batch_bytes: registry.gauge("jessica_journal_max_batch_bytes", &[]),
+            commit_duration: registry.histogram("jessica_journal_commit_duration_ms", &[]),
+        }
+    }
+}
+
 /// State shared by the journal facade and its writer.
 struct JournalShared {
     /// Turn lifecycle, attribution, and first-failure state.
@@ -88,16 +129,19 @@ struct JournalShared {
     failure: watch::Sender<Option<String>>,
     /// Aggregated commit/batch/backpressure counters.
     metrics: JournalMetrics,
+    /// Optional process-level metric handles.
+    observability: Option<JournalMetricHandles>,
 }
 
 impl JournalShared {
     /// Creates empty shared state with no failure signal.
-    fn new() -> Self {
+    fn new(observability: Option<JournalMetricHandles>) -> Self {
         let (failure, _) = watch::channel(None);
         Self {
             state: StdMutex::new(JournalState::default()),
             failure,
             metrics: JournalMetrics::default(),
+            observability,
         }
     }
 }
@@ -511,6 +555,10 @@ struct JournalBudget {
     notify: Notify,
     /// Number of admissions that had to wait for capacity.
     backpressure_waits: AtomicU64,
+    /// Number of admitted commands not yet committed.
+    queued_events: AtomicU64,
+    /// Optional process-level metric handles.
+    observability: Option<JournalMetricHandles>,
 }
 
 /// Mutable byte-budget state.
@@ -532,13 +580,27 @@ struct JournalBudgetGuard {
 
 impl Drop for JournalBudgetGuard {
     fn drop(&mut self) {
-        {
+        let used_bytes = {
             let mut state = self
                 .budget
                 .state
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             state.used_bytes = state.used_bytes.saturating_sub(self.bytes);
+            state.used_bytes
+        };
+        let queued = self
+            .budget
+            .queued_events
+            .fetch_sub(1, Ordering::Relaxed)
+            .saturating_sub(1);
+        if let Some(metrics) = &self.budget.observability {
+            metrics
+                .queued_bytes
+                .set(i64::try_from(used_bytes).unwrap_or(i64::MAX));
+            metrics
+                .queue_depth
+                .set(i64::try_from(queued).unwrap_or(i64::MAX));
         }
         self.budget.notify.notify_waiters();
     }
@@ -546,13 +608,19 @@ impl Drop for JournalBudgetGuard {
 
 impl JournalBudget {
     /// Creates a byte budget with optional control-event headroom.
-    fn new(max_bytes: usize, reserve_bytes: usize) -> Arc<Self> {
+    fn new(
+        max_bytes: usize,
+        reserve_bytes: usize,
+        observability: Option<JournalMetricHandles>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             max_bytes,
             reserve_bytes: reserve_bytes.min(max_bytes),
             state: StdMutex::new(BudgetState::default()),
             notify: Notify::new(),
             backpressure_waits: AtomicU64::new(0),
+            queued_events: AtomicU64::new(0),
+            observability,
         })
     }
 
@@ -583,6 +651,17 @@ impl JournalBudget {
                     || (state.used_bytes == 0 && bytes > limit);
                 if fits {
                     state.used_bytes = state.used_bytes.saturating_add(bytes);
+                    let used_bytes = state.used_bytes;
+                    drop(state);
+                    let queued = self.queued_events.fetch_add(1, Ordering::Relaxed) + 1;
+                    if let Some(metrics) = &self.observability {
+                        metrics
+                            .queued_bytes
+                            .set(i64::try_from(used_bytes).unwrap_or(i64::MAX));
+                        metrics
+                            .queue_depth
+                            .set(i64::try_from(queued).unwrap_or(i64::MAX));
+                    }
                     return Ok(JournalBudgetGuard {
                         budget: Arc::clone(self),
                         bytes,
@@ -590,6 +669,9 @@ impl JournalBudget {
                 }
             }
             self.backpressure_waits.fetch_add(1, Ordering::SeqCst);
+            if let Some(metrics) = &self.observability {
+                metrics.backpressure.increment();
+            }
             notified.await;
         }
     }
@@ -669,6 +751,21 @@ impl TurnJournal {
         Self::with_capacity(journal, cancel, JOURNAL_QUEUE_CAPACITY)
     }
 
+    /// Creates a journal with optional process-level metric handles.
+    pub(crate) fn with_metrics(
+        journal: Option<Arc<dyn EventJournal>>,
+        cancel: CancellationToken,
+        metrics: Option<MetricsRegistry>,
+    ) -> Arc<Self> {
+        Self::with_limits_and_metrics(
+            journal,
+            cancel,
+            JOURNAL_QUEUE_CAPACITY,
+            JOURNAL_QUEUE_BYTES,
+            metrics,
+        )
+    }
+
     /// Creates a journal with an explicit queue capacity.
     ///
     /// Small capacities are used by behavior tests to force backpressure.
@@ -690,10 +787,26 @@ impl TurnJournal {
         capacity: usize,
         max_bytes: usize,
     ) -> Arc<Self> {
+        Self::with_limits_and_metrics(journal, cancel, capacity, max_bytes, None)
+    }
+
+    /// Creates a journal with explicit limits and optional metric handles.
+    fn with_limits_and_metrics(
+        journal: Option<Arc<dyn EventJournal>>,
+        cancel: CancellationToken,
+        capacity: usize,
+        max_bytes: usize,
+        metrics: Option<MetricsRegistry>,
+    ) -> Arc<Self> {
         let enabled = journal.is_some();
-        let shared = Arc::new(JournalShared::new());
+        let observability = if enabled {
+            metrics.as_ref().map(JournalMetricHandles::from_registry)
+        } else {
+            None
+        };
+        let shared = Arc::new(JournalShared::new(observability.clone()));
         let data_capacity = capacity.max(1);
-        let budget = JournalBudget::new(max_bytes, JOURNAL_CONTROL_RESERVE_BYTES);
+        let budget = JournalBudget::new(max_bytes, JOURNAL_CONTROL_RESERVE_BYTES, observability);
         let data_slots = Arc::new(Semaphore::new(data_capacity));
         let (sender, writer) = match journal {
             Some(journal) => {
@@ -2107,7 +2220,9 @@ async fn commit_pending(
     let batch_events = pending.writes.len() as u64;
     let batch_bytes = pending.estimated_bytes as u64;
     let (records, acks, resources) = pending.drain();
+    let started = Instant::now();
     let result = journal.record_traced_batch(records).await;
+    let commit_elapsed = started.elapsed();
     drop(resources);
     match result {
         Ok(()) => {
@@ -2128,6 +2243,18 @@ async fn commit_pending(
                 .metrics
                 .max_batch_bytes
                 .fetch_max(batch_bytes, Ordering::SeqCst);
+            if let Some(metrics) = &shared.observability {
+                metrics.commits.increment();
+                metrics.trace_events.add(batch_events);
+                metrics.estimated_bytes.add(batch_bytes);
+                metrics
+                    .max_batch_events
+                    .set_max(i64::try_from(batch_events).unwrap_or(i64::MAX));
+                metrics
+                    .max_batch_bytes
+                    .set_max(i64::try_from(batch_bytes).unwrap_or(i64::MAX));
+                metrics.commit_duration.observe_duration(commit_elapsed);
+            }
             for ack in acks {
                 let _ = ack.send(Ok(()));
             }
@@ -4550,7 +4677,7 @@ mod tests {
 
     #[tokio::test]
     async fn byte_budget_reserves_headroom_for_control_events() {
-        let budget = JournalBudget::new(1024, 256);
+        let budget = JournalBudget::new(1024, 256, None);
         let data = budget
             .acquire(700, false)
             .await

@@ -23,7 +23,7 @@ pub use descriptor::{ResultFormat, ToolAnnotations, ToolMetadata, ToolSource, re
 
 use std::sync::Arc;
 
-pub use runner::HarnessCommandRunner;
+pub use runner::{HarnessCommandRunner, ObservedCommandRunner};
 
 /// Builds executable candidates for the native tools.
 ///

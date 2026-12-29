@@ -101,3 +101,11 @@ max_retries = 2
 # redact = true
 # file_max_bytes = 10485760
 # filter = "jessica_acp=debug,jessica_engine=info"
+
+# Optional runtime metrics snapshot export. Metrics stay in process when
+# export = "none"; "file" writes atomic JSON periodically and at exit.
+#
+# [metrics]
+# export = "none"        # none | file
+# file = ".jessica/metrics.json"
+# interval_secs = 60

@@ -9,12 +9,13 @@ use jessica_core::llm::LlmProvider;
 use jessica_core::tool::Tool;
 use jessica_core::types::{Message, SessionEndReason, SessionId};
 use jessica_engine::{EventRecorder, UpdateSink};
+use jessica_observability::metrics::{MetricsRegistry, MetricsSnapshot};
 use jessica_runtime::recover_session;
 use jessica_tools::{CommandRunner, WasmTool};
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
-use crate::engine_ports::build_engine;
+use crate::engine_ports::build_engine_with_metrics;
 use crate::governance::ToolPermissionGate;
 use crate::memory::MemoryAssembly;
 use crate::shutdown::ShutdownController;
@@ -166,6 +167,8 @@ pub struct RuntimeAssembly {
     skills: Option<Arc<SkillsAssembly>>,
     /// Process-level shutdown state shared by every turn and the REPL.
     shutdown: Arc<ShutdownController>,
+    /// Process-level metrics registry shared by all assembled components.
+    metrics: MetricsRegistry,
 }
 
 /// Host command backend selected for ACP terminal integration.
@@ -226,7 +229,24 @@ impl RuntimeAssembly {
             memory: memory.map(Arc::new),
             skills: skills.map(Arc::new),
             shutdown,
+            metrics: MetricsRegistry::new(),
         }
+    }
+
+    /// Attaches an explicit process-level metrics registry.
+    pub fn with_metrics(mut self, metrics: MetricsRegistry) -> Self {
+        self.metrics = metrics;
+        self
+    }
+
+    /// Returns the process-level metrics registry.
+    pub fn metrics_registry(&self) -> MetricsRegistry {
+        self.metrics.clone()
+    }
+
+    /// Takes a deterministic metrics snapshot.
+    pub fn metrics_snapshot(&self) -> MetricsSnapshot {
+        self.metrics.snapshot()
     }
 
     /// Returns the immutable configuration snapshot for the next turn.
@@ -301,7 +321,7 @@ impl RuntimeAssembly {
         // One snapshot for the whole turn: the tool provider, prompt, sensors,
         // acceptance check, policy, and budgets all read this same value.
         let config = self.config_snapshot();
-        let engine = build_engine(
+        let engine = build_engine_with_metrics(
             Arc::clone(&self.provider),
             config,
             scope.root(),
@@ -313,6 +333,7 @@ impl RuntimeAssembly {
             permission_gate,
             true,
             scope.command_runner(),
+            Some(&self.metrics),
         )?;
 
         let mut engine_request = jessica_engine::TurnRequest::new(user_input)
@@ -364,7 +385,7 @@ impl RuntimeAssembly {
 
         let config = self.config_snapshot();
         let scope = TurnScope::new(self.root.clone(), self.shutdown.child_token()).await?;
-        let engine = build_engine(
+        let engine = build_engine_with_metrics(
             Arc::clone(&self.provider),
             config,
             scope.root(),
@@ -376,6 +397,7 @@ impl RuntimeAssembly {
             None,
             false,
             None,
+            Some(&self.metrics),
         )?;
         let request = jessica_engine::TurnRequest::new(String::new())
             .with_workspace_root(scope.root().to_path_buf())

@@ -21,6 +21,7 @@ use jessica_harness::{
     ResultSizeGuard, SessionAttempt, StuckDetectionGuard, TokenBudgetGuard, ToolTimeoutGuard,
     TurnSignals,
 };
+use jessica_observability::metrics::MetricsRegistry;
 use jessica_runtime::{
     AgentChildExecutor, ChildToolFactory, DELEGATE_TASK_TOOL_NAME, DelegateTaskTool,
     ParentCapabilities, PreToolCheckpoint, PreToolDecision, PreToolGate, SessionCheckpoint,
@@ -296,6 +297,8 @@ struct EngineDependencies {
     session_store: Option<Arc<dyn SessionStore>>,
     /// Optional observer of every event the pump processes.
     observer: Option<Arc<dyn TurnObserver>>,
+    /// Optional process-level metric handles.
+    metrics: Option<MetricsRegistry>,
     /// Optional system-prompt source.
     system_prompt: Option<Arc<dyn SystemPromptSource>>,
     /// Optional turn/session identity source.
@@ -1001,7 +1004,11 @@ impl Engine {
                 .with_sensors(self.dependencies.sensors.clone()),
         );
         let events = harness.events();
-        let journal = TurnJournal::new(event_journal, cancel.clone());
+        let journal = TurnJournal::with_metrics(
+            event_journal,
+            cancel.clone(),
+            self.dependencies.metrics.clone(),
+        );
         let sink = journal.sink();
         let governance = Arc::new(
             GovernanceState::new(events.clone(), cancel.clone()).with_event_sink(sink.clone()),
@@ -1978,6 +1985,7 @@ pub struct EngineBuilder {
     event_journal: Option<Arc<dyn EventJournal>>,
     session_store: Option<Arc<dyn SessionStore>>,
     observer: Option<Arc<dyn TurnObserver>>,
+    metrics: Option<MetricsRegistry>,
     system_prompt: Option<Arc<dyn SystemPromptSource>>,
     id_source: Option<Arc<dyn IdSource>>,
     memory: Option<Arc<dyn MemoryPort>>,
@@ -2132,6 +2140,15 @@ impl EngineBuilder {
         self
     }
 
+    /// Sets optional process-level metrics handles.
+    ///
+    /// This is additive observability: the registry is not part of the turn
+    /// contract, and omitting it keeps the previous no-op behavior.
+    pub fn metrics(mut self, metrics: MetricsRegistry) -> Self {
+        self.metrics = Some(metrics);
+        self
+    }
+
     /// Sets the observer that receives every event the pump processes.
     ///
     /// The observer runs after durable recording and before human-console
@@ -2198,6 +2215,7 @@ impl EngineBuilder {
                 event_journal: self.event_journal,
                 session_store: self.session_store,
                 observer: self.observer,
+                metrics: self.metrics,
                 system_prompt: self.system_prompt,
                 id_source: self.id_source,
                 memory: self.memory,

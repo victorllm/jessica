@@ -7,6 +7,7 @@ mod dispatch;
 mod error;
 mod hot_reload;
 mod logging;
+mod metrics;
 mod policy_command;
 mod repl;
 mod shutdown;

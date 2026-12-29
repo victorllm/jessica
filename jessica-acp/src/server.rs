@@ -94,7 +94,8 @@ use crate::events::{
 };
 use crate::options::AcpOptions;
 use crate::session::{
-    AcpSession, AcpSessionRegistry, HistoryLimits, PromptGuard, SessionError, prompt_text,
+    AcpSession, AcpSessionMetrics, AcpSessionRegistry, HistoryLimits, PromptGuard, SessionError,
+    prompt_text,
 };
 use crate::store::{AcpLoadError, AcpPersistence, AcpSessionIndex};
 use crate::terminal::{AcpTerminalCommandRunner, TerminalRegistry, UnavailableCommandRunner};
@@ -105,7 +106,10 @@ use jessica_app::tools::CatalogCandidate;
 use jessica_app::{
     AppCommandBackend, RuntimeAssembly, RuntimeManager, TurnOutcome, TurnRequest, TurnScope,
 };
-use jessica_mcp::{MAX_MCP_SERVERS_PER_SESSION, McpError, McpSession, StdioServerConfig};
+use jessica_mcp::{
+    MAX_MCP_SERVERS_PER_SESSION, McpError, McpMetrics, McpSession, StdioServerConfig,
+};
+use jessica_observability::metrics::{Counter, Histogram, MetricsRegistry};
 
 /// Maximum time spent waiting for active prompts to finish during shutdown.
 const PROMPT_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
@@ -318,6 +322,33 @@ async fn canonical_startup_root(root: PathBuf) -> Result<PathBuf, AcpError> {
         })
 }
 
+/// Metrics owned by one ACP service instance.
+#[derive(Debug, Clone, Default)]
+struct AcpMetrics {
+    /// Prompt requests accepted for execution.
+    prompts: Counter,
+    /// Prompt requests that ended in a protocol failure.
+    prompt_errors: Counter,
+    /// End-to-end prompt execution duration.
+    prompt_duration: Histogram,
+    /// Session lifecycle metric handles.
+    sessions: AcpSessionMetrics,
+    /// Optional MCP metric handles.
+    mcp: Option<McpMetrics>,
+}
+
+impl AcpMetrics {
+    fn from_registry(registry: &MetricsRegistry) -> Self {
+        Self {
+            prompts: registry.counter("jessica_acp_prompts_total", &[]),
+            prompt_errors: registry.counter("jessica_acp_prompt_errors_total", &[]),
+            prompt_duration: registry.histogram("jessica_acp_prompt_duration_ms", &[]),
+            sessions: AcpSessionMetrics::from_registry(registry),
+            mcp: Some(McpMetrics::from_registry(registry)),
+        }
+    }
+}
+
 /// Runtime state shared by the ACP request handlers.
 struct AcpService {
     /// Immutable startup ACP options and limits.
@@ -346,6 +377,8 @@ struct AcpService {
     transport_failure: CancellationToken,
     /// Lazily assembled provider/recorder/workspace runtime.
     runtime: Arc<RuntimeManager>,
+    /// Runtime metric handles.
+    metrics: AcpMetrics,
 }
 
 impl AcpService {
@@ -357,7 +390,8 @@ impl AcpService {
         shutdown: Arc<ShutdownController>,
         persistence: Option<Arc<AcpPersistence>>,
     ) -> Self {
-        let registry = AcpSessionRegistry::new(
+        let metrics = AcpMetrics::from_registry(&runtime.metrics_registry());
+        let registry = AcpSessionRegistry::new_with_metrics(
             root.clone(),
             options.max_sessions,
             HistoryLimits {
@@ -365,6 +399,7 @@ impl AcpService {
                 max_bytes: options.max_history_bytes,
             },
             shutdown.child_token(),
+            Some(metrics.sessions.clone()),
         );
         Self {
             options,
@@ -377,6 +412,7 @@ impl AcpService {
             client_terminal: AtomicBool::new(false),
             transport_failure: CancellationToken::new(),
             runtime,
+            metrics,
         }
     }
 
@@ -521,7 +557,13 @@ impl AcpService {
             // a session whose declared servers failed silently. Any already
             // started child is reclaimed by McpSession::start; the session
             // itself is removed here before the error response.
-            let mcp = match McpSession::start(mcp_configs, session.cwd()).await {
+            let mcp = match McpSession::start_with_metrics(
+                mcp_configs,
+                session.cwd(),
+                self.metrics.mcp.clone(),
+            )
+            .await
+            {
                 Ok(mcp) => mcp,
                 Err(error) => {
                     self.registry.remove(session.id());
@@ -1262,6 +1304,8 @@ async fn run_prompt_worker(
     updates: AcpOutputQueue,
     connection: ConnectionTo<Client>,
 ) -> Result<(), Error> {
+    let started = std::time::Instant::now();
+    service.metrics.prompts.increment();
     let PreparedPrompt {
         session,
         history,
@@ -1390,10 +1434,18 @@ async fn run_prompt_worker(
         guard.commit(messages);
     }
 
+    let failed = matches!(terminal, PromptTerminal::Error(_)) || !updates_delivered;
     let response = match prompt_reply(terminal, updates_delivered, &session_id, &turn_id) {
         PromptReply::Stop(reason) => responder.respond(PromptResponse::new(reason)),
         PromptReply::Failure(error) => responder.respond_with_error(error),
     };
+    service
+        .metrics
+        .prompt_duration
+        .observe_duration(started.elapsed());
+    if failed {
+        service.metrics.prompt_errors.increment();
+    }
     if response.is_err() {
         // A response that cannot be written means the client is gone even if
         // no session update exposed the broken pipe first.

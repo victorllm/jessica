@@ -8,12 +8,41 @@
 //! spawn/read/wait, caps both streams, and kills the child on drop. No shell is
 //! involved.
 
+use std::sync::Arc;
+use std::time::Instant;
+
 use async_trait::async_trait;
-use jessica_harness::{CommandSpec, SupervisorError, run_supervised};
+use jessica_harness::{CommandMetrics, CommandSpec, SupervisorError, run_supervised};
 use jessica_tools::{CommandError, CommandOutput, CommandRequest, CommandRunner, CommandStream};
 
 /// Runs native-tool command requests through the Phase 9.2 supervisor.
 pub struct HarnessCommandRunner;
+
+/// Decorates a [`CommandRunner`] with command execution metrics.
+pub struct ObservedCommandRunner {
+    /// Underlying runner.
+    inner: Arc<dyn CommandRunner>,
+    /// Metric handles updated after every call.
+    metrics: CommandMetrics,
+}
+
+impl ObservedCommandRunner {
+    /// Wraps `inner` and records each command attempt.
+    pub fn new(inner: Arc<dyn CommandRunner>, metrics: CommandMetrics) -> Self {
+        Self { inner, metrics }
+    }
+}
+
+#[async_trait]
+impl CommandRunner for ObservedCommandRunner {
+    async fn run(&self, request: CommandRequest) -> Result<CommandOutput, CommandError> {
+        let started = Instant::now();
+        let result = self.inner.run(request).await;
+        let timed_out = matches!(&result, Err(CommandError::Timeout { .. }));
+        self.metrics.record(started.elapsed(), timed_out);
+        result
+    }
+}
 
 #[async_trait]
 impl CommandRunner for HarnessCommandRunner {
@@ -170,6 +199,71 @@ mod tests {
         assert!(
             matches!(error, CommandError::Spawn { .. }),
             "unexpected error: {error}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod observed_metrics_tests {
+    use std::time::Duration;
+
+    use jessica_harness::CommandMetrics;
+    use jessica_observability::metrics::MetricsRegistry;
+    use jessica_tools::{CommandError, CommandOutput, CommandRequest, CommandRunner};
+
+    use super::*;
+
+    struct TimeoutRunner;
+
+    #[async_trait]
+    impl CommandRunner for TimeoutRunner {
+        async fn run(&self, _request: CommandRequest) -> Result<CommandOutput, CommandError> {
+            Err(CommandError::Timeout {
+                program: "blocked".to_owned(),
+                timeout_ms: 1,
+            })
+        }
+    }
+
+    fn request() -> CommandRequest {
+        CommandRequest {
+            program: "blocked".to_owned(),
+            args: Vec::new(),
+            cwd: std::env::current_dir().expect("current directory"),
+            env_allowlist: Vec::new(),
+            timeout: Duration::from_millis(1),
+            output_limit: 1024,
+            call_id: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn observed_runner_records_timeout_metrics() {
+        let registry = MetricsRegistry::new();
+        let runner = ObservedCommandRunner::new(
+            Arc::new(TimeoutRunner),
+            CommandMetrics::from_registry(&registry),
+        );
+        let result = runner.run(request()).await;
+        assert!(matches!(result, Err(CommandError::Timeout { .. })));
+
+        let snapshot = registry.snapshot();
+        let find = |name: &str| {
+            snapshot
+                .metrics
+                .iter()
+                .find(|metric| metric.name == name)
+                .unwrap_or_else(|| panic!("missing `{name}` in {snapshot:?}"))
+        };
+        assert_eq!(find("jessica_command_runs_total").counter, Some(1));
+        assert_eq!(find("jessica_command_timeouts_total").counter, Some(1));
+        assert_eq!(
+            find("jessica_command_duration_ms")
+                .histogram
+                .as_ref()
+                .expect("duration histogram")
+                .count,
+            1
         );
     }
 }

@@ -20,6 +20,7 @@ use tokio_util::sync::CancellationToken;
 use crate::terminal::TerminalRegistry;
 use jessica_app::tools::{CatalogCandidate, ToolAnnotations, ToolMetadata, ToolSource};
 use jessica_mcp::McpSession;
+use jessica_observability::metrics::{Counter, Gauge, MetricsRegistry};
 
 /// Process-wide session sequence.
 ///
@@ -429,6 +430,25 @@ impl Drop for PromptGuard {
     }
 }
 
+/// Session-level metric handles owned by one ACP service.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct AcpSessionMetrics {
+    /// Live sessions currently held by the registry.
+    active: Gauge,
+    /// Sessions created or restored in this process.
+    created: Counter,
+}
+
+impl AcpSessionMetrics {
+    /// Registers session metric handles in `registry`.
+    pub(crate) fn from_registry(registry: &MetricsRegistry) -> Self {
+        Self {
+            active: registry.gauge("jessica_acp_sessions_active", &[]),
+            created: registry.counter("jessica_acp_sessions_created_total", &[]),
+        }
+    }
+}
+
 /// Registry of live ACP sessions.
 pub(crate) struct AcpSessionRegistry {
     /// Canonical startup root every session cwd must remain inside.
@@ -441,6 +461,8 @@ pub(crate) struct AcpSessionRegistry {
     sessions: Mutex<HashMap<String, Arc<AcpSession>>>,
     /// Parent token for every session lifetime token.
     lifetime_parent: CancellationToken,
+    /// Optional session-level metric handles.
+    metrics: Option<AcpSessionMetrics>,
 }
 
 impl AcpSessionRegistry {
@@ -449,11 +471,23 @@ impl AcpSessionRegistry {
     /// `lifetime_parent` is normally a child of the process shutdown token.
     /// Cancelling it or [`AcpSessionRegistry::cancel_all`] ends every session
     /// and its active prompt while leaving the process free to drain.
+    #[cfg(test)]
     pub(crate) fn new(
         root: PathBuf,
         max_sessions: usize,
         limits: HistoryLimits,
         lifetime_parent: CancellationToken,
+    ) -> Self {
+        Self::new_with_metrics(root, max_sessions, limits, lifetime_parent, None)
+    }
+
+    /// Creates a registry with optional session metric handles.
+    pub(crate) fn new_with_metrics(
+        root: PathBuf,
+        max_sessions: usize,
+        limits: HistoryLimits,
+        lifetime_parent: CancellationToken,
+        metrics: Option<AcpSessionMetrics>,
     ) -> Self {
         Self {
             root,
@@ -461,6 +495,7 @@ impl AcpSessionRegistry {
             limits,
             sessions: Mutex::new(HashMap::new()),
             lifetime_parent,
+            metrics,
         }
     }
 
@@ -554,6 +589,10 @@ impl AcpSessionRegistry {
             terminals: OnceLock::new(),
         });
         sessions.insert(id, Arc::clone(&session));
+        if let Some(metrics) = &self.metrics {
+            metrics.active.increment();
+            metrics.created.increment();
+        }
         Ok(session)
     }
 
@@ -566,6 +605,9 @@ impl AcpSessionRegistry {
             .remove(id);
         if let Some(session) = removed {
             session.cancel_lifetime();
+            if let Some(metrics) = &self.metrics {
+                metrics.active.decrement();
+            }
         }
     }
 

@@ -19,6 +19,8 @@
 //! - Server-controlled lines are bounded, and malformed output closes the
 //!   connection rather than being trusted.
 
+mod metrics;
+
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -35,6 +37,8 @@ use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufR
 use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command};
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
+
+pub use metrics::McpMetrics;
 
 /// Maximum MCP servers accepted for one ACP session.
 pub const MAX_MCP_SERVERS_PER_SESSION: usize = 8;
@@ -234,6 +238,32 @@ impl McpSession {
     /// returns a content-free error. `cwd` becomes the working directory for
     /// every child.
     pub async fn start(configs: Vec<StdioServerConfig>, cwd: &Path) -> Result<Arc<Self>, McpError> {
+        Self::start_with_metrics(configs, cwd, None).await
+    }
+
+    /// Starts every server and records startup metrics when supplied.
+    pub async fn start_with_metrics(
+        configs: Vec<StdioServerConfig>,
+        cwd: &Path,
+        metrics: Option<McpMetrics>,
+    ) -> Result<Arc<Self>, McpError> {
+        if let Some(metrics) = &metrics {
+            metrics.start();
+        }
+        let result = Self::start_inner(configs, cwd, metrics.clone()).await;
+        if result.is_err()
+            && let Some(metrics) = &metrics
+        {
+            metrics.start_failure();
+        }
+        result
+    }
+
+    async fn start_inner(
+        configs: Vec<StdioServerConfig>,
+        cwd: &Path,
+        metrics: Option<McpMetrics>,
+    ) -> Result<Arc<Self>, McpError> {
         if configs.len() > MAX_MCP_SERVERS_PER_SESSION {
             return Err(McpError::TooManyServers {
                 max: MAX_MCP_SERVERS_PER_SESSION,
@@ -315,6 +345,7 @@ impl McpSession {
                     schema: tool.schema,
                     annotations: tool.annotations,
                     connection: Arc::clone(&connection),
+                    metrics: metrics.clone(),
                 }));
             }
         }
@@ -434,6 +465,8 @@ struct McpTool {
     annotations: McpAnnotations,
     /// Connection that owns the server process.
     connection: Arc<McpConnection>,
+    /// Optional metric handles for this tool.
+    metrics: Option<McpMetrics>,
 }
 
 #[async_trait]
@@ -454,6 +487,7 @@ impl Tool for McpTool {
     }
 
     async fn execute(&self, args: Value) -> ToolResult {
+        let started = std::time::Instant::now();
         let params = json!({
             "name": self.remote_name,
             "arguments": args,
@@ -462,13 +496,17 @@ impl Tool for McpTool {
             .connection
             .request("tools/call", Some(params), Some(MCP_TOOL_CALL_TIMEOUT))
             .await;
-        match result {
+        let result = match result {
             Ok(value) => match render_tool_result(&value) {
                 Ok(result) => result,
                 Err(reason) => ToolResult::error("", format!("MCP tool error: {reason}")),
             },
             Err(error) => ToolResult::error("", error.to_string()),
+        };
+        if let Some(metrics) = &self.metrics {
+            metrics.tool_call(started, result.is_error);
         }
+        result
     }
 }
 
@@ -1297,5 +1335,44 @@ mod tests {
             .err()
             .expect("too many servers");
         assert!(matches!(error, McpError::TooManyServers { .. }));
+    }
+}
+
+#[cfg(test)]
+mod metrics_tests {
+    use super::*;
+    use jessica_observability::metrics::MetricsRegistry;
+
+    #[tokio::test]
+    async fn invalid_start_records_start_and_failure_metrics() {
+        let registry = MetricsRegistry::new();
+        let metrics = McpMetrics::from_registry(&registry);
+        let error = match McpSession::start_with_metrics(
+            vec![StdioServerConfig {
+                name: String::new(),
+                command: PathBuf::from("/bin/true"),
+                args: Vec::new(),
+                env: Vec::new(),
+            }],
+            Path::new("/"),
+            Some(metrics),
+        )
+        .await
+        {
+            Ok(_) => panic!("an empty server name must fail before spawning"),
+            Err(error) => error,
+        };
+        assert!(matches!(error, McpError::EmptyServerName));
+
+        let snapshot = registry.snapshot();
+        let find = |name: &str| {
+            snapshot
+                .metrics
+                .iter()
+                .find(|metric| metric.name == name)
+                .unwrap_or_else(|| panic!("missing `{name}` in {snapshot:?}"))
+        };
+        assert_eq!(find("jessica_mcp_starts_total").counter, Some(1));
+        assert_eq!(find("jessica_mcp_start_failures_total").counter, Some(1));
     }
 }

@@ -14,6 +14,7 @@ use std::path::PathBuf;
 use std::process::{ExitStatus, Stdio};
 use std::time::Duration;
 
+use jessica_observability::metrics::{Counter, Histogram, MetricsRegistry};
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
@@ -246,6 +247,48 @@ pub enum SupervisorError {
     },
 }
 
+/// Metric handles for supervised command execution.
+///
+/// A no-op value is used when no registry is injected. Handles are atomics;
+/// recording one command outcome does not allocate or take a lock.
+#[derive(Debug, Clone, Default)]
+pub struct CommandMetrics {
+    /// Total supervised command attempts.
+    runs: Counter,
+    /// Attempts terminated by the wall-clock deadline.
+    timeouts: Counter,
+    /// End-to-end spawn/read/wait duration.
+    duration: Histogram,
+}
+
+impl CommandMetrics {
+    /// Creates metric handles registered in `registry`.
+    pub fn from_registry(registry: &MetricsRegistry) -> Self {
+        Self {
+            runs: registry.counter("jessica_command_runs_total", &[]),
+            timeouts: registry.counter("jessica_command_timeouts_total", &[]),
+            duration: registry.histogram("jessica_command_duration_ms", &[]),
+        }
+    }
+
+    /// Records one command attempt.
+    pub fn record(&self, elapsed: Duration, timed_out: bool) {
+        self.runs.increment();
+        if timed_out {
+            self.timeouts.increment();
+        }
+        self.duration.observe_duration(elapsed);
+    }
+
+    /// Records the outcome of a supervised command call.
+    pub fn record_result<T>(&self, result: &Result<T, SupervisorError>, elapsed: Duration) {
+        self.record(
+            elapsed,
+            matches!(result, Err(SupervisorError::Timeout { .. })),
+        );
+    }
+}
+
 /// Runs `spec` under `timeout` with a cleared environment.
 ///
 /// The deadline covers spawning, reading both pipes, and waiting for exit. On
@@ -429,4 +472,41 @@ fn floor_char_boundary(text: &str, index: usize) -> usize {
         index -= 1;
     }
     index
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use jessica_observability::metrics::MetricsRegistry;
+
+    #[test]
+    fn command_metrics_record_runs_timeouts_and_duration() {
+        let registry = MetricsRegistry::new();
+        let metrics = CommandMetrics::from_registry(&registry);
+        metrics.record_result::<()>(&Ok(()), Duration::from_millis(5));
+        metrics.record_result::<()>(
+            &Err(SupervisorError::Timeout {
+                program: "blocked".to_owned(),
+                timeout_ms: 1,
+            }),
+            Duration::from_millis(20),
+        );
+
+        let snapshot = registry.snapshot();
+        let find = |name: &str| {
+            snapshot
+                .metrics
+                .iter()
+                .find(|metric| metric.name == name)
+                .unwrap_or_else(|| panic!("missing `{name}` in {snapshot:?}"))
+        };
+        assert_eq!(find("jessica_command_runs_total").counter, Some(2));
+        assert_eq!(find("jessica_command_timeouts_total").counter, Some(1));
+        let histogram = find("jessica_command_duration_ms")
+            .histogram
+            .as_ref()
+            .expect("duration histogram");
+        assert_eq!(histogram.count, 2);
+        assert_eq!(histogram.sum_ms, 25);
+    }
 }

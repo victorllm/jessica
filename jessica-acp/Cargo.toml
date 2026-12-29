@@ -10,6 +10,7 @@ jessica-runtime = { path = "../jessica-runtime" }
 jessica-tools = { path = "../jessica-tools" }
 jessica-mcp = { path = "../jessica-mcp" }
 jessica-app = { path = "../jessica-app" }
+jessica-observability = { path = "../jessica-observability" }
 agent-client-protocol = { workspace = true }
 async-trait = { workspace = true }
 serde = { workspace = true }

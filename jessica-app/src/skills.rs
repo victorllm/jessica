@@ -24,7 +24,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use jessica_core::llm::LlmProvider;
@@ -39,6 +39,7 @@ use jessica_memory::{
     NewSkill, NewSkillJob, SkillJob as StoredSkillJob, SkillLogError,
     SkillSource as StoredSkillSource, SqliteSkillStore, SqliteSkillStoreError, Timestamp,
 };
+use jessica_observability::metrics::{Counter, Gauge, Histogram, MetricsRegistry};
 use thiserror::Error;
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
@@ -60,6 +61,34 @@ const WORKER_IDLE_INTERVAL: Duration = Duration::from_millis(100);
 /// Maximum excerpt bytes taken from one tool output.
 const TOOL_OUTPUT_EXCERPT_BYTES: usize = 256;
 
+/// Metric handles for skill job enqueue and worker outcomes.
+#[derive(Debug, Clone, Default)]
+struct SkillMetrics {
+    enqueued: Counter,
+    completed: Counter,
+    failed: Counter,
+    queued: Gauge,
+    duration: Histogram,
+}
+
+impl SkillMetrics {
+    fn from_registry(registry: &MetricsRegistry) -> Self {
+        Self {
+            enqueued: registry.counter("jessica_skill_jobs_enqueued_total", &[]),
+            completed: registry.counter("jessica_skill_jobs_completed_total", &[]),
+            failed: registry.counter("jessica_skill_jobs_failed_total", &[]),
+            queued: registry.gauge("jessica_skill_jobs_queued", &[]),
+            duration: registry.histogram("jessica_skill_job_duration_ms", &[]),
+        }
+    }
+
+    async fn refresh_queue(&self, store: &SqliteSkillStore) {
+        if let Ok(count) = store.count_active_jobs().await {
+            self.queued.set(i64::try_from(count).unwrap_or(i64::MAX));
+        }
+    }
+}
+
 /// Skill components assembled for one CLI run.
 pub struct SkillsAssembly {
     /// Store shared by the trigger, guide, queue, and sink adapters.
@@ -80,6 +109,8 @@ pub struct SkillsAssembly {
     worker_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
     /// Maximum wait for the worker before exit.
     drain_timeout: Duration,
+    /// Optional skill metric handles.
+    metrics: Option<SkillMetrics>,
 }
 
 impl SkillsAssembly {
@@ -94,9 +125,20 @@ impl SkillsAssembly {
         root: &Path,
         provider: Arc<dyn LlmProvider>,
     ) -> Option<Self> {
+        Self::open_with_metrics(config, root, provider, None).await
+    }
+
+    /// Opens the configured skill store and optionally attaches metrics.
+    pub async fn open_with_metrics(
+        config: &SkillsConfig,
+        root: &Path,
+        provider: Arc<dyn LlmProvider>,
+        registry: Option<&MetricsRegistry>,
+    ) -> Option<Self> {
         if !config.enabled {
             return None;
         }
+        let metrics = registry.map(SkillMetrics::from_registry);
 
         let store = match open_skill_store(config, root).await {
             Ok(store) => store,
@@ -152,9 +194,18 @@ impl SkillsAssembly {
 
         let notify = Arc::new(Notify::new());
         let shutdown = CancellationToken::new();
-        let worker_task = tokio::spawn(run_worker(worker, Arc::clone(&notify), shutdown.clone()));
+        let worker_task = tokio::spawn(run_worker(
+            worker,
+            Arc::clone(&store),
+            Arc::clone(&notify),
+            shutdown.clone(),
+            metrics.clone(),
+        ));
         // Process jobs left pending by a previous process, then wait.
         notify.notify_one();
+        if let Some(metrics) = &metrics {
+            metrics.refresh_queue(&store).await;
+        }
 
         Some(Self {
             store,
@@ -166,6 +217,7 @@ impl SkillsAssembly {
             shutdown,
             worker_task: Mutex::new(Some(worker_task)),
             drain_timeout: Duration::from_millis(config.drain_timeout_ms),
+            metrics,
         })
     }
 
@@ -232,7 +284,13 @@ impl SkillsAssembly {
         };
 
         match self.store.enqueue_job(job).await {
-            Ok(_) => self.notify.notify_one(),
+            Ok(_) => {
+                if let Some(metrics) = &self.metrics {
+                    metrics.enqueued.increment();
+                    metrics.refresh_queue(&self.store).await;
+                }
+                self.notify.notify_one();
+            }
             Err(error) => {
                 tracing::warn!(
                     session = %session_id,
@@ -282,16 +340,22 @@ impl SkillsAssembly {
 /// the next enqueue. Cancellation starts the drain: the worker keeps processing
 /// runnable jobs until the queue is idle instead of dropping work that was
 /// enqueued just before exit. [`SkillsAssembly::drain`] bounds that wait.
-async fn run_worker(worker: Arc<SkillWorker>, notify: Arc<Notify>, shutdown: CancellationToken) {
+async fn run_worker(
+    worker: Arc<SkillWorker>,
+    store: Arc<SqliteSkillStore>,
+    notify: Arc<Notify>,
+    shutdown: CancellationToken,
+    metrics: Option<SkillMetrics>,
+) {
     loop {
         tokio::select! {
             biased;
             _ = shutdown.cancelled() => {
-                drain_queue(&worker).await;
+                drain_queue(&worker, &store, &metrics).await;
                 return;
             }
             _ = notify.notified() => {
-                drain_queue(&worker).await;
+                drain_queue(&worker, &store, &metrics).await;
                 if shutdown.is_cancelled() {
                     return;
                 }
@@ -301,13 +365,37 @@ async fn run_worker(worker: Arc<SkillWorker>, notify: Arc<Notify>, shutdown: Can
 }
 
 /// Processes runnable jobs until the queue is idle or a backend call fails.
-async fn drain_queue(worker: &SkillWorker) {
+async fn drain_queue(
+    worker: &SkillWorker,
+    store: &SqliteSkillStore,
+    metrics: &Option<SkillMetrics>,
+) {
     loop {
+        let started = Instant::now();
         match worker.run_once().await {
-            Ok(WorkerOutcome::Idle) => return,
-            Ok(WorkerOutcome::Completed | WorkerOutcome::Failed) => continue,
+            Ok(WorkerOutcome::Idle) => {
+                if let Some(metrics) = metrics {
+                    metrics.refresh_queue(store).await;
+                }
+                return;
+            }
+            Ok(WorkerOutcome::Completed) => {
+                if let Some(metrics) = metrics {
+                    metrics.completed.increment();
+                    metrics.duration.observe_duration(started.elapsed());
+                }
+            }
+            Ok(WorkerOutcome::Failed) => {
+                if let Some(metrics) = metrics {
+                    metrics.failed.increment();
+                    metrics.duration.observe_duration(started.elapsed());
+                }
+            }
             Err(error) => {
                 tracing::warn!(error = %error, "skill worker stopped this pass");
+                if let Some(metrics) = metrics {
+                    metrics.refresh_queue(store).await;
+                }
                 return;
             }
         }
@@ -1084,6 +1172,77 @@ mod tests {
 
         assert_eq!(summaries, vec!["bash: error"]);
         assert!(!summaries[0].contains("SECRET-OUTPUT"));
+    }
+
+    /// Provider that returns one valid distilled-skill JSON document.
+    struct DistillProvider;
+
+    #[async_trait]
+    impl LlmProvider for DistillProvider {
+        async fn stream_chat(
+            &self,
+            _messages: &[Message],
+            _tools: &[jessica_core::tool::ToolSchema],
+        ) -> Result<jessica_core::llm::LlmStream, jessica_core::llm::LlmError> {
+            let output = serde_json::json!({
+                "name": "Deploy service",
+                "description": "Deploys a service safely.",
+                "instructions": "1. Build\n2. Deploy",
+                "tags": ["ops"],
+            })
+            .to_string();
+            Ok(Box::pin(futures::stream::iter(vec![
+                jessica_core::llm::LlmEvent::TextDelta { text: output },
+                jessica_core::llm::LlmEvent::Done { usage: None },
+            ])))
+        }
+    }
+
+    #[tokio::test]
+    async fn worker_records_skill_job_metrics() {
+        let temp = TempDir::new("metrics");
+        let config = SkillsConfig {
+            path: PathBuf::from("skills.db"),
+            ..enabled_config()
+        };
+        let registry = MetricsRegistry::new();
+        let provider = Arc::new(DistillProvider) as Arc<dyn LlmProvider>;
+        let assembly =
+            SkillsAssembly::open_with_metrics(&config, &temp.path, provider, Some(&registry))
+                .await
+                .expect("skills must open");
+        let signals = TurnSignals::new(SessionEndReason::Completed, 5, 2);
+        assembly
+            .after_completed_turn(
+                &SessionId::new("metrics-session"),
+                0,
+                "goal",
+                "answer",
+                &signals,
+                &[],
+            )
+            .await;
+        assembly.drain().await;
+
+        let snapshot = registry.snapshot();
+        let find = |name: &str| {
+            snapshot
+                .metrics
+                .iter()
+                .find(|metric| metric.name == name)
+                .unwrap_or_else(|| panic!("missing `{name}` in {snapshot:?}"))
+        };
+        assert_eq!(find("jessica_skill_jobs_enqueued_total").counter, Some(1));
+        assert_eq!(find("jessica_skill_jobs_completed_total").counter, Some(1));
+        assert_eq!(find("jessica_skill_jobs_queued").gauge, Some(0));
+        assert_eq!(
+            find("jessica_skill_job_duration_ms")
+                .histogram
+                .as_ref()
+                .expect("duration histogram")
+                .count,
+            1
+        );
     }
 
     /// Provider that must never be called by these tests.

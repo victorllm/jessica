@@ -5,7 +5,7 @@
 - **决策者**：Jessica maintainers
 - **相关文档**：`Arch.md`、`CLAUDE.md`、`docs/adr/0003-narrow-freeze-scope-and-event-contract-decoupling.md`、`docs/adr/0004-library-ize-cli-domain-capabilities.md`
 - **实施顺序**：自动依赖边界检查 → 日志订阅器 → 运行指标 → 依赖审计 → OS 隔离基础 → OS 隔离文件系统与网络
-- **实现状态**：Slice 0–1 已完成（2026-12-30）；Slice 2–5 待实施
+- **实现状态**：Slice 0–2 已完成（2026-12-30）；Slice 3–5 待实施
 
 ## 背景
 

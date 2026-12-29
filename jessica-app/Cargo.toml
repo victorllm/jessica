@@ -12,6 +12,7 @@ jessica-providers = { path = "../jessica-providers" }
 jessica-runtime = { path = "../jessica-runtime" }
 jessica-tools = { path = "../jessica-tools" }
 jessica-memory = { path = "../jessica-memory" }
+jessica-observability = { path = "../jessica-observability" }
 async-trait = { workspace = true }
 futures = { workspace = true }
 getrandom = { workspace = true }

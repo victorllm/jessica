@@ -20,6 +20,7 @@ schema_version = 1
     "jessica-core",
     "jessica-engine",
     "jessica-mcp",
+    "jessica-observability",
     "jessica-runtime",
     "jessica-tools",
 ]
@@ -29,6 +30,7 @@ schema_version = 1
     "jessica-engine",
     "jessica-harness",
     "jessica-memory",
+    "jessica-observability",
     "jessica-providers",
     "jessica-runtime",
     "jessica-tools",
@@ -49,6 +51,7 @@ schema_version = 1
     "jessica-core",
     "jessica-harness",
     "jessica-memory",
+    "jessica-observability",
     "jessica-runtime",
 ]
 "jessica-evidence" = [
@@ -57,11 +60,11 @@ schema_version = 1
     "jessica-memory",
     "jessica-runtime",
 ]
-"jessica-harness" = ["jessica-core"]
-"jessica-mcp" = ["jessica-core"]
+"jessica-harness" = ["jessica-core", "jessica-observability"]
+"jessica-mcp" = ["jessica-core", "jessica-observability"]
 "jessica-memory" = ["jessica-core"]
 "jessica-observability" = []
-"jessica-providers" = ["jessica-core"]
+"jessica-providers" = ["jessica-core", "jessica-observability"]
 "jessica-runtime" = ["jessica-core"]
 "jessica-sandbox" = ["jessica-core"]
 "jessica-tools" = ["jessica-core", "jessica-sandbox"]

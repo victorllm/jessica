@@ -5,6 +5,7 @@ edition = "2024"
 
 [dependencies]
 jessica-core = { path = "../jessica-core" }
+jessica-observability = { path = "../jessica-observability" }
 async-trait = { workspace = true }
 # Task 5.2.3: consume the provider stream and parse strict JSON output.
 futures = { workspace = true }

@@ -6,8 +6,8 @@ use std::time::Duration;
 use async_trait::async_trait;
 use jessica_core::acceptance::{AcceptanceCheck, AcceptanceContext, AcceptanceResult};
 use jessica_harness::{
-    CapturedStream, CommandSpec, DEFAULT_COMMAND_TIMEOUT, DEFAULT_OUTPUT_LIMIT, SupervisedOutput,
-    SupervisorError, cap_rendered_output_with_total, run_supervised,
+    CapturedStream, CommandMetrics, CommandSpec, DEFAULT_COMMAND_TIMEOUT, DEFAULT_OUTPUT_LIMIT,
+    SupervisedOutput, SupervisorError, cap_rendered_output_with_total, run_supervised,
 };
 
 use jessica_config::ResolvedSupervisor;
@@ -30,6 +30,7 @@ pub struct CommandAcceptanceCheck {
     env_allowlist: Vec<String>,
     timeout: Duration,
     output_limit: usize,
+    metrics: Option<CommandMetrics>,
 }
 
 impl CommandAcceptanceCheck {
@@ -48,7 +49,14 @@ impl CommandAcceptanceCheck {
             env_allowlist: Vec::new(),
             timeout: DEFAULT_COMMAND_TIMEOUT,
             output_limit: DEFAULT_OUTPUT_LIMIT,
+            metrics: None,
         }
+    }
+
+    /// Attaches command execution metrics.
+    pub fn with_metrics(mut self, metrics: CommandMetrics) -> Self {
+        self.metrics = Some(metrics);
+        self
     }
 
     /// Applies the resolved supervisor limits to this check.
@@ -75,7 +83,12 @@ impl AcceptanceCheck for CommandAcceptanceCheck {
             output_limit: self.output_limit,
         };
 
-        match run_supervised(&spec, self.timeout).await {
+        let started = std::time::Instant::now();
+        let result = run_supervised(&spec, self.timeout).await;
+        if let Some(metrics) = &self.metrics {
+            metrics.record_result(&result, started.elapsed());
+        }
+        match result {
             Ok(output) if output.status.success() => {
                 AcceptanceResult::pass(format!("command `{}` exited successfully", self.program))
             }

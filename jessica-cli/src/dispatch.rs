@@ -11,6 +11,7 @@ use jessica_core::types::{SessionEndReason, SessionId};
 use jessica_engine::replay;
 use jessica_evidence::trace_verify::run_command as run_trace_command;
 use jessica_observability::logging::LogHandle;
+use jessica_observability::metrics::MetricsRegistry;
 
 use crate::acp;
 use crate::args::{Mode, Options, evidence_paths, parse_args, watched_config_path};
@@ -74,8 +75,18 @@ pub(crate) async fn run() -> RunOutcome {
         Ok(handle) => handle,
         Err(error) => return RunOutcome::error(error),
     };
+    let metrics = MetricsRegistry::new();
+    let exporter = if matches!(&mode, Mode::Config) {
+        None
+    } else {
+        match crate::metrics::MetricsExporter::start(&config.metrics, &root, metrics.clone()).await
+        {
+            Ok(exporter) => exporter,
+            Err(error) => return RunOutcome::error(error),
+        }
+    };
 
-    match mode {
+    let outcome = match mode {
         Mode::Replay { session, out } => {
             let result: Result<Option<SessionEndReason>, CliError> = async {
                 let recorder = jessica_app::open_event_recorder(&config, &root)
@@ -189,7 +200,14 @@ pub(crate) async fn run() -> RunOutcome {
             let shutdown = Arc::new(ShutdownController::new());
             let listener = SignalListener::spawn(Arc::clone(&shutdown));
             let result = run_turn_mode(
-                config, root, watch_path, resume, prompt, &shutdown, log_handle,
+                config,
+                root,
+                watch_path,
+                resume,
+                prompt,
+                &shutdown,
+                log_handle,
+                metrics.clone(),
             )
             .await;
             let signal = shutdown.signal();
@@ -207,8 +225,15 @@ pub(crate) async fn run() -> RunOutcome {
             // snapshot.
             let shutdown = Arc::new(ShutdownController::new());
             let listener = SignalListener::spawn(Arc::clone(&shutdown));
-            let result =
-                acp::run(config, root, watch_path, Arc::clone(&shutdown), log_handle).await;
+            let result = acp::run(
+                config,
+                root,
+                watch_path,
+                Arc::clone(&shutdown),
+                log_handle,
+                metrics.clone(),
+            )
+            .await;
             let signal = shutdown.signal();
             drop(listener);
             RunOutcome {
@@ -216,13 +241,18 @@ pub(crate) async fn run() -> RunOutcome {
                 signal,
             }
         }
+    };
+    if let Some(exporter) = exporter {
+        exporter.finish(&metrics).await;
     }
+    outcome
 }
 
 /// Runs every turn mode: one-shot, resume, or the interactive REPL.
 ///
 /// The skill drain happens exactly once, after the last turn, without changing
 /// the exit code when it times out.
+#[allow(clippy::too_many_arguments)]
 async fn run_turn_mode(
     config: HarnessConfig,
     root: PathBuf,
@@ -231,9 +261,15 @@ async fn run_turn_mode(
     prompt: Option<String>,
     shutdown: &Arc<ShutdownController>,
     log_handle: LogHandle,
+    metrics: MetricsRegistry,
 ) -> Result<Option<SessionEndReason>, CliError> {
-    let (runtime, config_sender) =
-        jessica_app::assemble_runtime(Arc::new(config), root, Arc::clone(shutdown)).await?;
+    let (runtime, config_sender) = jessica_app::assemble_runtime_with_metrics(
+        Arc::new(config),
+        root,
+        Arc::clone(shutdown),
+        metrics,
+    )
+    .await?;
 
     let result = if let Some(session_id) = resume {
         runtime

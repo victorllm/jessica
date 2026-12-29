@@ -7,6 +7,7 @@ use jessica_acp::{AcpOptions, run as run_acp};
 use jessica_app::RuntimeManager;
 use jessica_app::shutdown::ShutdownController;
 use jessica_observability::logging::LogHandle;
+use jessica_observability::metrics::MetricsRegistry;
 
 use crate::error::CliError;
 use jessica_config::HarnessConfig;
@@ -18,6 +19,7 @@ pub(crate) async fn run(
     watch_path: Option<PathBuf>,
     shutdown: Arc<ShutdownController>,
     log_handle: LogHandle,
+    metrics: MetricsRegistry,
 ) -> Result<(), CliError> {
     let options = AcpOptions {
         max_sessions: config.acp.max_sessions,
@@ -28,12 +30,13 @@ pub(crate) async fn run(
         state_dir: config.acp.state_dir.clone(),
         events_path: config.events.path.clone(),
     };
-    let manager = Arc::new(RuntimeManager::new(
+    let manager = Arc::new(RuntimeManager::new_with_metrics(
         Arc::new(config),
         root.clone(),
         watch_path,
         Arc::clone(&shutdown),
         Some(crate::hot_reload::config_observer(log_handle)),
+        metrics,
     ));
     run_acp(options, manager, root, shutdown)
         .await

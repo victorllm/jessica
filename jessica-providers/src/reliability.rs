@@ -32,19 +32,23 @@
 //! event, and precise TPM accounting needs a separate design.
 
 use std::collections::VecDeque;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Duration;
+use std::task::{Context, Poll};
+use std::time::{Duration, Instant as StdInstant};
 
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::Instant;
 
 use async_trait::async_trait;
-use futures::StreamExt;
 use futures::stream::BoxStream;
+use futures::{Stream, StreamExt};
 use jessica_core::llm::{LlmError, LlmEvent, LlmProvider, LlmStream};
 use jessica_core::tool::ToolSchema;
 use jessica_core::types::Message;
 use thiserror::Error;
+
+use crate::metrics::ProviderMetrics;
 
 /// Maximum accepted timeout in milliseconds.
 ///
@@ -834,6 +838,7 @@ pub struct ReliableProvider {
     config: ReliabilityConfig,
     circuit: Arc<CircuitBreaker>,
     limiter: Arc<RateLimiter>,
+    metrics: Option<ProviderMetrics>,
 }
 
 impl ReliableProvider {
@@ -850,7 +855,14 @@ impl ReliableProvider {
             config,
             circuit: Arc::new(CircuitBreaker::new(config)),
             limiter: Arc::new(RateLimiter::new(config)),
+            metrics: None,
         })
+    }
+
+    /// Attaches provider metric handles to this wrapper.
+    pub fn with_metrics(mut self, metrics: ProviderMetrics) -> Self {
+        self.metrics = Some(metrics);
+        self
     }
 
     /// Returns the reliability configuration in use.
@@ -866,25 +878,44 @@ impl ClassifiedProvider for ReliableProvider {
         messages: &[Message],
         tools: &[ToolSchema],
     ) -> Result<ClassifiedStream, ProviderFailure> {
-        let mut admission = self
-            .circuit
-            .try_acquire()
-            .map_err(|rejection| rejection.into_failure())?;
+        let started = StdInstant::now();
+        if let Some(metrics) = &self.metrics {
+            metrics.request_started();
+        }
+        let mut admission = match self.circuit.try_acquire() {
+            Ok(admission) => admission,
+            Err(rejection) => {
+                let failure = rejection.into_failure();
+                if let Some(metrics) = &self.metrics {
+                    metrics.failure();
+                    metrics.finished(started.elapsed());
+                }
+                return Err(failure);
+            }
+        };
         let context = RetryContext {
             inner: Arc::clone(&self.inner),
             config: self.config,
             limiter: Arc::clone(&self.limiter),
             messages: messages.to_vec().into(),
             tools: tools.to_vec().into(),
+            metrics: self.metrics.clone(),
         };
         match open_until(&context, 1).await {
             OpenOutcome::Opened {
                 stream,
                 attempt,
                 permit,
-            } => Ok(retrying_stream(context, stream, attempt, permit, admission)),
+            } => {
+                let stream = retrying_stream(context, stream, attempt, permit, admission);
+                Ok(observe_stream(stream, self.metrics.clone(), started))
+            }
             OpenOutcome::Failed(failure) => {
                 settle_failure(&mut admission, &failure);
+                if let Some(metrics) = &self.metrics {
+                    metrics.failure();
+                    metrics.finished(started.elapsed());
+                }
                 Err(failure)
             }
         }
@@ -933,6 +964,8 @@ struct RetryContext {
     messages: Arc<[Message]>,
     /// Original tool schemas.
     tools: Arc<[ToolSchema]>,
+    /// Optional metric handles.
+    metrics: Option<ProviderMetrics>,
 }
 
 /// Opens a request, retrying retryable setup failures with deterministic
@@ -969,6 +1002,9 @@ async fn open_until(context: &RetryContext, start_attempt: u32) -> OpenOutcome {
                 };
                 match delay {
                     Some(delay) => {
+                        if let Some(metrics) = &context.metrics {
+                            metrics.retry();
+                        }
                         tokio::time::sleep(delay).await;
                         attempt += 1;
                     }
@@ -1194,6 +1230,66 @@ fn retrying_stream(
     }))
 }
 
+/// Wraps a classified stream so final success/failure and total duration are
+/// recorded without changing the stream's items.
+fn observe_stream(
+    stream: ClassifiedStream,
+    metrics: Option<ProviderMetrics>,
+    started: StdInstant,
+) -> ClassifiedStream {
+    let Some(metrics) = metrics else {
+        return stream;
+    };
+    Box::pin(ObservedStream {
+        inner: stream,
+        metrics,
+        started,
+        recorded: false,
+    })
+}
+
+struct ObservedStream {
+    inner: ClassifiedStream,
+    metrics: ProviderMetrics,
+    started: StdInstant,
+    recorded: bool,
+}
+
+impl ObservedStream {
+    fn record_success(&mut self) {
+        if !self.recorded {
+            self.recorded = true;
+            self.metrics.finished(self.started.elapsed());
+        }
+    }
+
+    fn record_failure(&mut self) {
+        if !self.recorded {
+            self.recorded = true;
+            self.metrics.failure();
+            self.metrics.finished(self.started.elapsed());
+        }
+    }
+}
+
+impl Stream for ObservedStream {
+    type Item = Result<LlmEvent, ProviderFailure>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let this = self.as_mut().get_mut();
+        let item = this.inner.as_mut().poll_next(cx);
+        match &item {
+            Poll::Ready(Some(Ok(LlmEvent::Done { .. }))) => this.record_success(),
+            Poll::Ready(Some(Ok(LlmEvent::Error { .. }))) | Poll::Ready(Some(Err(_))) => {
+                this.record_failure();
+            }
+            Poll::Ready(None) => this.record_failure(),
+            _ => {}
+        }
+        item
+    }
+}
+
 /// Applies the pre-commit retry rule to a stream failure.
 ///
 /// On success the state has a replacement stream and the caller should keep
@@ -1223,6 +1319,9 @@ async fn recover_stream_failure(
     state.stream = None;
     state.permit = None;
     state.tool_calls.clear();
+    if let Some(metrics) = &state.context.metrics {
+        metrics.retry();
+    }
     tokio::time::sleep(delay).await;
 
     match open_until(&state.context, state.attempt + 1).await {
@@ -1352,8 +1451,10 @@ mod tests {
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicU32, Ordering};
 
-    use futures::stream;
+    use futures::{StreamExt, stream};
     use jessica_core::types::{TokenUsage, ToolCall};
+    use jessica_observability::metrics::MetricsRegistry;
+    use serde_json::{Value, json};
 
     /// One scripted attempt returned by [`MockClassifiedProvider`].
     #[derive(Clone)]
@@ -1454,6 +1555,91 @@ mod tests {
             max_attempts,
             ..ReliabilityConfig::default()
         }
+    }
+
+    fn metric_value(registry: &MetricsRegistry, name: &str, kind: &str) -> Value {
+        let snapshot = registry.snapshot();
+        let metric = snapshot
+            .metrics
+            .iter()
+            .find(|metric| metric.name == name)
+            .unwrap_or_else(|| panic!("missing metric `{name}` in {snapshot:?}"));
+        serde_json::to_value(metric).expect("metric snapshot serializes")[kind].clone()
+    }
+
+    #[tokio::test]
+    async fn provider_metrics_count_requests_retries_and_completed_duration() {
+        let registry = MetricsRegistry::new();
+        let metrics = ProviderMetrics::from_registry(&registry);
+        let mock = Arc::new(MockClassifiedProvider::new(vec![
+            Behavior::Setup(ProviderFailure::server("temporary")),
+            Behavior::Stream(vec![Ok(LlmEvent::Done { usage: None })]),
+        ]));
+        let provider = ReliableProvider::new(
+            Arc::clone(&mock) as Arc<dyn ClassifiedProvider>,
+            retry_config(2),
+        )
+        .expect("test configuration should be valid")
+        .with_metrics(metrics);
+
+        let stream = provider
+            .stream_chat_classified(&[], &[])
+            .await
+            .expect("second attempt must open");
+        let events: Vec<_> = stream.collect().await;
+        assert!(matches!(events.last(), Some(Ok(LlmEvent::Done { .. }))));
+        assert_eq!(
+            metric_value(&registry, "jessica_provider_requests_total", "counter"),
+            json!(1)
+        );
+        assert_eq!(
+            metric_value(&registry, "jessica_provider_retries_total", "counter"),
+            json!(1)
+        );
+        assert_eq!(
+            metric_value(&registry, "jessica_provider_failures_total", "counter"),
+            json!(0)
+        );
+        assert!(
+            metric_value(
+                &registry,
+                "jessica_provider_request_duration_ms",
+                "histogram"
+            )["count"]
+                .as_u64()
+                .unwrap_or(0)
+                >= 1
+        );
+    }
+
+    #[tokio::test]
+    async fn provider_metrics_count_terminal_failures() {
+        let registry = MetricsRegistry::new();
+        let metrics = ProviderMetrics::from_registry(&registry);
+        let mock = Arc::new(MockClassifiedProvider::new(vec![Behavior::Setup(
+            ProviderFailure::client("bad request"),
+        )]));
+        let provider = ReliableProvider::new(
+            Arc::clone(&mock) as Arc<dyn ClassifiedProvider>,
+            retry_config(3),
+        )
+        .expect("test configuration should be valid")
+        .with_metrics(metrics);
+
+        let result = provider.stream_chat_classified(&[], &[]).await;
+        assert!(result.is_err(), "non-retryable failure must fail");
+        assert_eq!(
+            metric_value(&registry, "jessica_provider_requests_total", "counter"),
+            json!(1)
+        );
+        assert_eq!(
+            metric_value(&registry, "jessica_provider_retries_total", "counter"),
+            json!(0)
+        );
+        assert_eq!(
+            metric_value(&registry, "jessica_provider_failures_total", "counter"),
+            json!(1)
+        );
     }
 
     fn stream_then_pending() -> Vec<Result<LlmEvent, ProviderFailure>> {

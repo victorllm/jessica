@@ -50,6 +50,8 @@ pub struct NativeChildToolFactory {
     exec_timeout: Duration,
     /// Parent turn result manager.
     result_manager: Arc<dyn ToolResultManager>,
+    /// Command runner shared by child command tools.
+    command_runner: Arc<dyn CommandRunner>,
 }
 
 impl NativeChildToolFactory {
@@ -69,7 +71,14 @@ impl NativeChildToolFactory {
                 .timeout_for("exec", config.budget.tool_timeout()),
             root,
             result_manager,
+            command_runner: Arc::new(HarnessCommandRunner),
         }
+    }
+
+    /// Uses an explicitly wrapped command runner for child command tools.
+    pub fn with_command_runner(mut self, command_runner: Arc<dyn CommandRunner>) -> Self {
+        self.command_runner = command_runner;
+        self
     }
 
     /// Builds one supported child tool.
@@ -81,20 +90,18 @@ impl NativeChildToolFactory {
                 BashTool::with_limits(self.bash_timeout, self.supervisor.max_output_bytes)
                     .with_content_limit(self.supervisor.max_output_bytes)
                     .with_env_allowlist(self.supervisor.env_allowlist.clone())
-                    .with_current_dir(self.root.clone()),
+                    .with_current_dir(self.root.clone())
+                    .with_runner(Arc::clone(&self.command_runner)),
             ),
-            "exec" => {
-                let runner: Arc<dyn CommandRunner> = Arc::new(HarnessCommandRunner);
-                Arc::new(
-                    ExecTool::new(
-                        self.root.clone(),
-                        runner,
-                        self.exec_timeout,
-                        self.supervisor.max_output_bytes,
-                    )
-                    .with_env_allowlist(self.supervisor.env_allowlist.clone()),
+            "exec" => Arc::new(
+                ExecTool::new(
+                    self.root.clone(),
+                    Arc::clone(&self.command_runner),
+                    self.exec_timeout,
+                    self.supervisor.max_output_bytes,
                 )
-            }
+                .with_env_allowlist(self.supervisor.env_allowlist.clone()),
+            ),
             other => {
                 return Err(DelegationError::ToolFactory {
                     message: format!(

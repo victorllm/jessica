@@ -18,7 +18,7 @@ event-sourced persistence.
 | `jessica-engine` | Governed turn runtime: ports, journal, pump, acceptance, resume (frozen public API) |
 | `jessica-tools` | Native file, search, git, and command tools |
 | `jessica-cli` | Adapter and composition root for the executable |
-| `jessica-observability` | Process-wide logging subscriber, sinks, formatting, and redaction |
+| `jessica-observability` | Logging subscriber and runtime metrics primitives (registry, snapshots, sinks) |
 | `xtask` | Development/CI governance commands (not published) |
 
 See `CLAUDE.md` for project rules, `PLAN.md` for the delivery plan, and
@@ -71,6 +71,33 @@ file_max_bytes = 10485760
   (`jessica_acp=debug`); `level` remains the default for unlisted targets.
   Changing `format`, `sink`, `file`, `ring_capacity`, `redact`, or
   `file_max_bytes` requires a restart and rejects the whole reload.
+
+## Runtime metrics
+
+Jessica keeps a lightweight in-process metrics registry (`Counter`, `Gauge`, and
+duration `Histogram`) shared by the engine journal, ACP, skills, MCP, provider,
+and command execution paths. It does not require Prometheus, OpenTelemetry, or
+an HTTP endpoint.
+
+```toml
+[metrics]
+export = "none"          # none | file
+file = ".jessica/metrics.json"
+interval_secs = 60
+```
+
+- `export = "none"` is the default; the registry is still available in process
+  through `RuntimeManager::metrics_snapshot()`.
+- `export = "file"` writes an atomic JSON snapshot periodically and once at
+  exit; relative paths resolve against the workspace root.
+- Labels are static and low-cardinality. Session ids, prompts, raw error text,
+  and paths are never used as metric labels.
+- `[metrics]` is startup-only; changing it rejects configuration reload.
+- ACP protocol messages are unchanged and metrics never write to stdout.
+
+Metric names follow `jessica_<subsystem>_<metric>[_unit]`, for example
+`jessica_journal_commits_total`, `jessica_acp_prompts_total`,
+`jessica_provider_retries_total`, and `jessica_command_duration_ms`.
 
 ## Embedding `jessica-engine`
 

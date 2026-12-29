@@ -751,6 +751,20 @@ pub enum SkillJobError {
 }
 
 impl SkillLog {
+    /// Counts pending or processing jobs for `workspace`.
+    pub fn count_active_jobs(&self, workspace: &WorkspaceScope) -> Result<u64, SkillJobError> {
+        let count: i64 = self
+            .connection()
+            .query_row(
+                "SELECT COUNT(*) FROM skill_jobs WHERE workspace_scope = ?1 AND status IN ('pending', 'processing')",
+                [workspace.as_str()],
+                |row| row.get(0),
+            )
+            .map_err(SkillJobError::Query)?;
+        u64::try_from(count)
+            .map_err(|_| SkillJobError::Query(rusqlite::Error::IntegralValueOutOfRange(0, count)))
+    }
+
     /// Counts pending or processing jobs for `session`.
     pub fn count_active_jobs_for_session(&self, session: &SessionId) -> Result<u64, SkillJobError> {
         let count: i64 = self
@@ -1600,6 +1614,13 @@ impl SqliteSkillStore {
                 .filter(|job| job.workspace_scope() == &workspace))
         })
         .await
+    }
+
+    /// Counts pending or processing jobs in this store's workspace.
+    pub async fn count_active_jobs(&self) -> Result<u64, SkillJobError> {
+        let workspace = self.workspace_scope().clone();
+        let log = self.shared_log();
+        run_blocking_job(log, move |log| log.count_active_jobs(&workspace)).await
     }
 
     /// Returns up to `limit` jobs in this store's workspace, oldest first.

@@ -23,6 +23,9 @@ pub(crate) enum CliError {
     /// The process-wide logger could not be initialized or reconfigured.
     #[error("logging error: {0}")]
     Logging(#[from] jessica_observability::logging::LoggingError),
+    /// Runtime metrics could not be exported.
+    #[error("metrics export error: {0}")]
+    Metrics(String),
     /// The tool catalog could not be built or queried.
     #[error("tool catalog error: {0}")]
     ToolCatalog(#[from] CatalogError),

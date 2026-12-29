@@ -25,7 +25,9 @@ pub mod tools;
 
 pub use error::{AppError, RuntimeUnavailable};
 pub use jessica_engine::TurnOutcome;
-pub use manager::{RuntimeManager, assemble_runtime, open_event_recorder};
+pub use manager::{
+    RuntimeManager, assemble_runtime, assemble_runtime_with_metrics, open_event_recorder,
+};
 pub use runtime::{
     AppCommandBackend, LoadedWasmTool, RuntimeAssembly, TurnRequest, TurnScope, load_wasm_tools,
 };

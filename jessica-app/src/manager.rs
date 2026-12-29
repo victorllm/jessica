@@ -5,11 +5,12 @@ use std::sync::{Arc, Mutex as StdMutex};
 
 use jessica_config::{ConfigObserver, ConfigWatcher, HarnessConfig};
 use jessica_engine::EventRecorder;
+use jessica_observability::metrics::{MetricsRegistry, MetricsSnapshot};
 use tokio::sync::{OnceCell, watch};
 
 use crate::error::{AppError, RuntimeUnavailable};
 use crate::memory::MemoryAssembly;
-use crate::provider::build_provider;
+use crate::provider::build_provider_with_metrics;
 use crate::runtime::{AppCommandBackend, RuntimeAssembly, load_wasm_tools};
 use crate::shutdown::ShutdownController;
 use crate::skills::SkillsAssembly;
@@ -24,11 +25,27 @@ pub async fn assemble_runtime(
     root: PathBuf,
     shutdown: Arc<ShutdownController>,
 ) -> Result<(RuntimeAssembly, watch::Sender<Arc<HarnessConfig>>), AppError> {
+    assemble_runtime_with_metrics(config, root, shutdown, MetricsRegistry::new()).await
+}
+
+/// Assembles the runtime and shares one process-level metrics registry.
+pub async fn assemble_runtime_with_metrics(
+    config: Arc<HarnessConfig>,
+    root: PathBuf,
+    shutdown: Arc<ShutdownController>,
+    metrics: MetricsRegistry,
+) -> Result<(RuntimeAssembly, watch::Sender<Arc<HarnessConfig>>), AppError> {
     let recorder = open_event_recorder(&config, &root).await?;
-    let provider = build_provider(&config.reliability)?;
+    let provider = build_provider_with_metrics(&config.reliability, Some(&metrics))?;
     let wasm_tools = load_wasm_tools(&config, &root).await?;
     let memory = MemoryAssembly::open(&config.memory, &root).await;
-    let skills = SkillsAssembly::open(&config.skills, &root, Arc::clone(&provider)).await;
+    let skills = SkillsAssembly::open_with_metrics(
+        &config.skills,
+        &root,
+        Arc::clone(&provider),
+        Some(&metrics),
+    )
+    .await;
     let (config_sender, config_receiver) = watch::channel(config);
     let runtime = RuntimeAssembly::new(
         provider,
@@ -39,7 +56,8 @@ pub async fn assemble_runtime(
         memory,
         skills,
         shutdown,
-    );
+    )
+    .with_metrics(metrics);
     Ok((runtime, config_sender))
 }
 
@@ -66,6 +84,7 @@ pub struct RuntimeManager {
     watch_path: Option<PathBuf>,
     shutdown: Arc<ShutdownController>,
     observer: Option<ConfigObserver>,
+    metrics: MetricsRegistry,
     runtime: OnceCell<Result<Arc<RuntimeAssembly>, RuntimeUnavailable>>,
     watcher: StdMutex<Option<ConfigWatcher>>,
 }
@@ -79,12 +98,32 @@ impl RuntimeManager {
         shutdown: Arc<ShutdownController>,
         observer: Option<ConfigObserver>,
     ) -> Self {
+        Self::new_with_metrics(
+            config,
+            root,
+            watch_path,
+            shutdown,
+            observer,
+            MetricsRegistry::new(),
+        )
+    }
+
+    /// Creates a manager with an explicit process-level metrics registry.
+    pub fn new_with_metrics(
+        config: Arc<HarnessConfig>,
+        root: PathBuf,
+        watch_path: Option<PathBuf>,
+        shutdown: Arc<ShutdownController>,
+        observer: Option<ConfigObserver>,
+        metrics: MetricsRegistry,
+    ) -> Self {
         Self {
             config,
             root,
             watch_path,
             shutdown,
             observer,
+            metrics,
             runtime: OnceCell::new(),
             watcher: StdMutex::new(None),
         }
@@ -100,6 +139,7 @@ impl RuntimeManager {
         runtime: Arc<RuntimeAssembly>,
         shutdown: Arc<ShutdownController>,
     ) -> Self {
+        let metrics = runtime.metrics_registry();
         let cell = OnceCell::new();
         let _ = cell.set(Ok(runtime));
         Self {
@@ -108,6 +148,7 @@ impl RuntimeManager {
             watch_path: None,
             shutdown,
             observer: None,
+            metrics,
             runtime: cell,
             watcher: StdMutex::new(None),
         }
@@ -121,7 +162,8 @@ impl RuntimeManager {
                 let config = Arc::clone(&self.config);
                 let root = self.root.clone();
                 let shutdown = Arc::clone(&self.shutdown);
-                match assemble_runtime(config, root, shutdown).await {
+                let metrics = self.metrics.clone();
+                match assemble_runtime_with_metrics(config, root, shutdown, metrics).await {
                     Ok((runtime, config_sender)) => {
                         if let Some(path) = &self.watch_path {
                             let watcher = ConfigWatcher::spawn_with_observer(
@@ -167,5 +209,35 @@ impl RuntimeManager {
     /// Returns the canonical startup workspace root.
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    /// Returns the process-level metrics registry.
+    pub fn metrics_registry(&self) -> MetricsRegistry {
+        self.metrics.clone()
+    }
+
+    /// Takes a deterministic snapshot of runtime metrics.
+    pub fn metrics_snapshot(&self) -> MetricsSnapshot {
+        self.metrics.snapshot()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn manager_exposes_metrics_registry_snapshot() {
+        let config = Arc::new(HarnessConfig::default());
+        let shutdown = Arc::new(ShutdownController::new());
+        let manager = RuntimeManager::new(config, std::env::temp_dir(), None, shutdown, None);
+        let counter = manager
+            .metrics_registry()
+            .counter("jessica_manager_test_total", &[]);
+        counter.increment();
+        let snapshot = manager.metrics_snapshot();
+        assert!(snapshot.metrics.iter().any(|metric| {
+            metric.name == "jessica_manager_test_total" && metric.counter == Some(1)
+        }));
     }
 }

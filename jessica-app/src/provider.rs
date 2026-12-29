@@ -1,10 +1,20 @@
 //! Provider selection and optional reliability wrapping for the CLI.
 
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
+use std::time::Instant;
 
+use async_trait::async_trait;
+use futures::Stream;
 use jessica_config::ReliabilityConfig as CliReliabilityConfig;
-use jessica_core::llm::LlmProvider;
-use jessica_providers::{AnthropicProvider, ClassifiedProvider, OpenAiProvider, ReliableProvider};
+use jessica_core::llm::{LlmError, LlmEvent, LlmProvider, LlmStream};
+use jessica_core::tool::ToolSchema;
+use jessica_core::types::Message;
+use jessica_observability::metrics::MetricsRegistry;
+use jessica_providers::{
+    AnthropicProvider, ClassifiedProvider, OpenAiProvider, ProviderMetrics, ReliableProvider,
+};
 
 use crate::config_map;
 use crate::error::AppError;
@@ -38,6 +48,15 @@ impl ProviderKind {
 pub fn build_provider(
     reliability: &CliReliabilityConfig,
 ) -> Result<Arc<dyn LlmProvider>, AppError> {
+    build_provider_with_metrics(reliability, None)
+}
+
+/// Builds the selected provider and records provider metrics when supplied.
+pub fn build_provider_with_metrics(
+    reliability: &CliReliabilityConfig,
+    metrics: Option<&MetricsRegistry>,
+) -> Result<Arc<dyn LlmProvider>, AppError> {
+    let provider_metrics = metrics.map(ProviderMetrics::from_registry);
     let selection = match std::env::var(PROVIDER_ENV) {
         Ok(value) => Some(value),
         Err(std::env::VarError::NotPresent) => None,
@@ -49,16 +68,21 @@ pub fn build_provider(
     };
 
     match ProviderKind::from_env_value(selection.as_deref())? {
-        ProviderKind::OpenAi => {
-            assemble_provider(Arc::new(OpenAiProvider::from_env()?), reliability)
-        }
-        ProviderKind::Anthropic => {
-            assemble_provider(Arc::new(AnthropicProvider::from_env()?), reliability)
-        }
+        ProviderKind::OpenAi => assemble_provider_with_metrics(
+            Arc::new(OpenAiProvider::from_env()?),
+            reliability,
+            provider_metrics,
+        ),
+        ProviderKind::Anthropic => assemble_provider_with_metrics(
+            Arc::new(AnthropicProvider::from_env()?),
+            reliability,
+            provider_metrics,
+        ),
     }
 }
 
 /// Optionally wraps a concrete base provider with the reliability layer.
+#[cfg(test)]
 fn assemble_provider<T>(
     base: Arc<T>,
     reliability: &CliReliabilityConfig,
@@ -66,12 +90,109 @@ fn assemble_provider<T>(
 where
     T: LlmProvider + ClassifiedProvider + 'static,
 {
+    assemble_provider_with_metrics(base, reliability, None)
+}
+
+fn assemble_provider_with_metrics<T>(
+    base: Arc<T>,
+    reliability: &CliReliabilityConfig,
+    metrics: Option<ProviderMetrics>,
+) -> Result<Arc<dyn LlmProvider>, AppError>
+where
+    T: LlmProvider + ClassifiedProvider + 'static,
+{
     if !reliability.enabled {
-        return Ok(base);
+        let provider: Arc<dyn LlmProvider> = base;
+        return match metrics {
+            Some(metrics) => Ok(Arc::new(MetricsProvider {
+                inner: provider,
+                metrics,
+            })),
+            None => Ok(provider),
+        };
     }
 
-    let wrapped = ReliableProvider::new(base, config_map::provider_reliability(reliability))?;
+    let mut wrapped = ReliableProvider::new(base, config_map::provider_reliability(reliability))?;
+    if let Some(metrics) = metrics {
+        wrapped = wrapped.with_metrics(metrics);
+    }
     Ok(Arc::new(wrapped))
+}
+
+/// Records logical request/failure/duration metrics for a non-reliability provider.
+struct MetricsProvider {
+    inner: Arc<dyn LlmProvider>,
+    metrics: ProviderMetrics,
+}
+
+#[async_trait]
+impl LlmProvider for MetricsProvider {
+    async fn stream_chat(
+        &self,
+        messages: &[Message],
+        tools: &[ToolSchema],
+    ) -> Result<LlmStream, LlmError> {
+        let started = Instant::now();
+        self.metrics.request_started();
+        match self.inner.stream_chat(messages, tools).await {
+            Ok(stream) => Ok(observe_llm_stream(stream, self.metrics.clone(), started)),
+            Err(error) => {
+                self.metrics.failure();
+                self.metrics.finished(started.elapsed());
+                Err(error)
+            }
+        }
+    }
+}
+
+fn observe_llm_stream(stream: LlmStream, metrics: ProviderMetrics, started: Instant) -> LlmStream {
+    Box::pin(ObservedLlmStream {
+        inner: stream,
+        metrics,
+        started,
+        recorded: false,
+    })
+}
+
+struct ObservedLlmStream {
+    inner: LlmStream,
+    metrics: ProviderMetrics,
+    started: Instant,
+    recorded: bool,
+}
+
+impl ObservedLlmStream {
+    fn record_success(&mut self) {
+        if !self.recorded {
+            self.recorded = true;
+            self.metrics.finished(self.started.elapsed());
+        }
+    }
+
+    fn record_failure(&mut self) {
+        if !self.recorded {
+            self.recorded = true;
+            self.metrics.failure();
+            self.metrics.finished(self.started.elapsed());
+        }
+    }
+}
+
+impl Stream for ObservedLlmStream {
+    type Item = LlmEvent;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let this = self.as_mut().get_mut();
+        let item = this.inner.as_mut().poll_next(cx);
+        match &item {
+            Poll::Ready(Some(LlmEvent::Done { .. })) => this.record_success(),
+            Poll::Ready(Some(LlmEvent::Error { .. })) | Poll::Ready(None) => {
+                this.record_failure();
+            }
+            _ => {}
+        }
+        item
+    }
 }
 
 #[cfg(test)]

@@ -525,6 +525,11 @@ enabled = true
                 "reliability",
             ),
             ("acp", "[acp]\nmax_prompt_bytes = 4096\n", "acp"),
+            (
+                "metrics",
+                "[metrics]\nexport = \"file\"\nfile = \"metrics.json\"\n",
+                "metrics",
+            ),
         ];
         for (label, toml, expected) in cases {
             let next = HarnessConfig::from_toml_str(toml)

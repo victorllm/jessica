@@ -4540,6 +4540,95 @@ async fn acp_debug_logging_to_stderr_keeps_stdout_pure() {
 }
 
 #[tokio::test]
+async fn acp_file_metrics_export_contains_runtime_counters() {
+    let workspace = TempDir::new("metrics-export");
+    let config = workspace.path.join("harness.toml");
+    std::fs::write(
+        &config,
+        "[policy]\nallowed_tools = [\"read_file\"]\n\
+         [metrics]\nexport = \"file\"\nfile = \"metrics.json\"\ninterval_secs = 1\n",
+    )
+    .expect("metrics configuration must be written");
+    let provider = MockProvider::start(vec![text_response("metrics answer")]);
+    let mut acp = AcpProcess::spawn_in(
+        Some(&workspace.path),
+        &[
+            ("OPENAI_API_KEY", "test-key".to_owned()),
+            ("OPENAI_BASE_URL", provider.url()),
+            ("OPENAI_MODEL", "test-model".to_owned()),
+        ],
+        &["--config", config.to_str().expect("utf-8 config path")],
+    )
+    .await;
+
+    handshake(&mut acp).await;
+    let session = create_session(&mut acp, 2, &workspace.path).await;
+    let (_, response) = prompt_until_response(
+        &mut acp,
+        3,
+        &session,
+        json!([{"type": "text", "text": "hello"}]),
+    )
+    .await;
+    assert_eq!(response["result"]["stopReason"], "end_turn");
+    acp.close_stdin();
+    assert_eq!(acp.wait().await.code(), Some(0));
+    let _ = provider.finish();
+
+    let metrics_path = workspace.path.join("metrics.json");
+    let contents = std::fs::read_to_string(&metrics_path).expect("metrics file must be exported");
+    let snapshot: Value = serde_json::from_str(&contents).expect("metrics file must be JSON");
+    let metrics = snapshot["metrics"].as_array().expect("metrics array");
+    let find = |name: &str| {
+        metrics
+            .iter()
+            .find(|metric| metric["name"] == name)
+            .unwrap_or_else(|| panic!("missing metric `{name}` in {snapshot}"))
+    };
+
+    assert!(
+        find("jessica_acp_sessions_created_total")["counter"]
+            .as_u64()
+            .unwrap_or(0)
+            >= 1
+    );
+    assert!(
+        find("jessica_acp_sessions_active")["gauge"].is_i64(),
+        "the active-session gauge must be exported"
+    );
+    assert!(
+        find("jessica_acp_prompts_total")["counter"]
+            .as_u64()
+            .unwrap_or(0)
+            >= 1
+    );
+    assert!(
+        find("jessica_acp_prompt_duration_ms")["histogram"]["count"]
+            .as_u64()
+            .unwrap_or(0)
+            >= 1
+    );
+    assert!(
+        find("jessica_journal_commits_total")["counter"]
+            .as_u64()
+            .unwrap_or(0)
+            >= 1
+    );
+    assert!(
+        find("jessica_provider_requests_total")["counter"]
+            .as_u64()
+            .unwrap_or(0)
+            >= 1
+    );
+    assert!(
+        find("jessica_provider_request_duration_ms")["histogram"]["count"]
+            .as_u64()
+            .unwrap_or(0)
+            >= 1
+    );
+}
+
+#[tokio::test]
 async fn acp_stdin_eof_exits_cleanly_within_timeout() {
     let mut acp = AcpProcess::spawn(&[]).await;
 

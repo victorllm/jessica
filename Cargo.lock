@@ -1261,6 +1261,7 @@ dependencies = [
  "jessica-core",
  "jessica-engine",
  "jessica-mcp",
+ "jessica-observability",
  "jessica-runtime",
  "jessica-tools",
  "serde",
@@ -1283,6 +1284,7 @@ dependencies = [
  "jessica-engine",
  "jessica-harness",
  "jessica-memory",
+ "jessica-observability",
  "jessica-providers",
  "jessica-runtime",
  "jessica-tools",
@@ -1314,6 +1316,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tokio-util",
+ "tracing",
 ]
 
 [[package]]
@@ -1348,6 +1351,7 @@ dependencies = [
  "jessica-core",
  "jessica-harness",
  "jessica-memory",
+ "jessica-observability",
  "jessica-runtime",
  "serde",
  "serde_json",
@@ -1382,6 +1386,7 @@ dependencies = [
  "async-trait",
  "futures",
  "jessica-core",
+ "jessica-observability",
  "serde_json",
  "thiserror 2.0.21",
  "tokio",
@@ -1395,6 +1400,7 @@ version = "0.20.1"
 dependencies = [
  "async-trait",
  "jessica-core",
+ "jessica-observability",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
@@ -1422,6 +1428,7 @@ dependencies = [
 name = "jessica-observability"
 version = "0.20.1"
 dependencies = [
+ "serde",
  "serde_json",
  "thiserror 2.0.21",
  "tracing",
@@ -1435,6 +1442,7 @@ dependencies = [
  "async-trait",
  "futures",
  "jessica-core",
+ "jessica-observability",
  "reqwest",
  "serde",
  "serde_json",
