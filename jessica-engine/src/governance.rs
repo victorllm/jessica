@@ -81,6 +81,21 @@ impl GovernanceState {
         self.tripped.load(Ordering::SeqCst)
     }
 
+    /// Marks the turn as tripped without emitting an event.
+    ///
+    /// The synchronous pre-tool gate uses this to reserve the single trip while
+    /// `AgentLoop` emits the structured `BudgetExceeded` event through the
+    /// producer sink. The first caller receives `true`; later callers observe
+    /// that the trip was already recorded.
+    pub(crate) fn reserve_trip(&self) -> bool {
+        if self.tripped.swap(true, Ordering::SeqCst) {
+            false
+        } else {
+            self.cancel.cancel();
+            true
+        }
+    }
+
     /// Returns the number of tokens charged so far.
     pub fn tokens_used(&self) -> u64 {
         self.tokens_used.load(Ordering::SeqCst)

@@ -1,26 +1,30 @@
-//! Event pump: live rendering, transcript recovery, sensors, and guard
-//! checkpoints.
+//! Event pump: live rendering, transcript projection, and sensor observation.
 //!
-//! The runtime loop returns only a [`SessionEndReason`](jessica_core::types::SessionEndReason).
-//! Acceptance retries need the full conversation, so this pump rebuilds it from
-//! the observable event stream. The same pump runs the post-tool sensor pipeline
-//! and evaluates guards at the first tool call of each model round.
+//! The runtime returns its own structured transcript; the pump's transcript
+//! projection exists for rendering, protocol updates, and observer snapshots,
+//! not as the semantic source of truth for acceptance or turn outcomes.
 //!
-//! The pump is an observer. Durable recording happens on the producer side
-//! before an event is broadcast, so a slow pump cannot lose events from the
-//! trace. A pump gap still means the reconstructed transcript and sensor path
-//! are incomplete; [`PumpIntegrity`] decides whether that fails the session,
-//! keeps a human-console warning, or is merely reported in the outcome.
+//! The pump is a pure observer:
+//!
+//! - guard decisions run synchronously in the runtime's pre-tool control gate;
+//! - completed tool results are forwarded to a bounded sensor worker, so a slow
+//!   sensor cannot stall event consumption;
+//! - durable recording happens on the producer side before an event is
+//!   broadcast, so a pump gap never invalidates a complete trace.
+//!
+//! A pump gap means only the observation projection is incomplete;
+//! [`PumpIntegrity`] decides whether an adapter wants to warn, keep running, or
+//! fail its own session.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
 
-use jessica_core::guard::GuardContext;
 use jessica_core::types::{AgentEvent, Message, SessionEndReason, SessionId, ToolCall, ToolResult};
 use jessica_harness::{Harness, SensorReport};
-use tokio::sync::{Notify, broadcast};
+use tokio::sync::{Notify, broadcast, mpsc};
 
 use crate::governance::GovernanceState;
 use crate::ports::{PumpConsole, TurnObserver as UpdateSink};
@@ -60,10 +64,11 @@ pub enum LagHandling {
 
 /// Policy consulted when the pump loses events to broadcast lag.
 ///
-/// The engine's own turns continue and report the gap in
-/// [`TurnOutcome::lagged`](crate::TurnOutcome). The CLI's journal fails an
-/// active trace while continuing to record the producer tail, and keeps its
-/// original no-persistence behavior.
+/// Producer-side trace completeness is independent of this observer decision.
+/// The engine uses [`LagHandling::Continue`] and exposes the observation gap
+/// through [`TurnOutcome::lagged`](crate::TurnOutcome). Protocol adapters may
+/// choose [`LagHandling::FailSession`] when a truncated client stream must not
+/// be accepted.
 pub trait PumpIntegrity: Send + Sync {
     /// Decides how to handle `skipped` events lost by the pump's receiver.
     fn broadcast_lagged(&self, skipped: u64, output: PumpOutput) -> LagHandling;
@@ -85,6 +90,21 @@ impl PumpConsole for StdoutConsole {
     fn diagnostic(&self, text: &str) {
         eprintln!("{text}");
     }
+}
+
+/// Bounded queue capacity between the event projector and the sensor worker.
+const SENSOR_QUEUE_CAPACITY: usize = 1024;
+
+/// Maximum time to wait for queued sensor observations to finish on shutdown.
+const SENSOR_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// One completed tool execution waiting for observation by the sensor worker.
+#[derive(Debug)]
+struct SensorJob {
+    /// Tool call that finished.
+    call: ToolCall,
+    /// Result returned by the tool.
+    result: ToolResult,
 }
 
 /// One tool call waiting for its result.
@@ -146,7 +166,7 @@ impl Transcript {
         self.round_output.push_str(text);
     }
 
-    /// Records a tool call and returns the current round/output for guards.
+    /// Records a tool call and returns the current round/output projection.
     ///
     /// The event stream has no explicit model-turn boundary. A tool call starts
     /// a round when no round is open; multiple calls emitted for one assistant
@@ -224,12 +244,12 @@ struct PumpState {
     failed: BTreeSet<SessionId>,
 }
 
-/// Reconstructs sessions, runs sensors, and evaluates guards from events.
+/// Projects observed events into a transcript and forwards sensors.
 ///
 /// The pump is an observer. Durable recording happens on the producer side
-/// before an event is broadcast, so a slow pump cannot lose events from the
-/// trace. A pump gap still means the reconstructed transcript and sensor path
-/// are incomplete; [`PumpIntegrity`] decides how the caller treats that gap.
+/// before an event is broadcast, and control decisions happen in the runtime's
+/// pre-tool gate. A pump gap means only that the projection and observer output
+/// are incomplete; [`PumpIntegrity`] decides how an adapter treats that gap.
 pub struct EventPump {
     harness: Arc<Harness>,
     governance: Arc<GovernanceState>,
@@ -240,6 +260,10 @@ pub struct EventPump {
     state: Mutex<PumpState>,
     notify: Notify,
     lagged: AtomicBool,
+    /// Queue into the independent sensor worker, absent until `run` starts.
+    sensor_tx: Mutex<Option<mpsc::Sender<SensorJob>>>,
+    /// Background sensor worker, owned for bounded shutdown.
+    sensor_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
 impl EventPump {
@@ -264,7 +288,7 @@ impl EventPump {
     /// The console is used only when `output` is [`PumpOutput::HumanConsole`];
     /// silent output never invokes it. A `None` console keeps the built-in
     /// terminal renderer, so an embedder can override rendering without
-    /// changing the pump's event or guard behavior.
+    /// changing the pump's event projection or sensor behavior.
     pub fn new_with_console(
         harness: Arc<Harness>,
         governance: Arc<GovernanceState>,
@@ -301,14 +325,16 @@ impl EventPump {
             state: Mutex::new(PumpState::default()),
             notify: Notify::new(),
             lagged: AtomicBool::new(false),
+            sensor_tx: Mutex::new(None),
+            sensor_task: Mutex::new(None),
         }
     }
 
-    /// Returns whether the pump lost events to broadcast lag.
+    /// Returns whether observation output is incomplete.
     ///
-    /// [`LagHandling::Continue`] and [`LagHandling::FailSession`] set this
-    /// flag; [`LagHandling::Warn`] leaves it unset so human-console output
-    /// keeps its original behavior.
+    /// The flag is set by non-warning lag handling, by the engine's observer
+    /// wait deadline, and by a full bounded sensor queue. [`LagHandling::Warn`]
+    /// keeps the legacy human-console warning behavior and leaves it unset.
     pub fn has_lagged(&self) -> bool {
         self.lagged.load(Ordering::SeqCst)
     }
@@ -327,10 +353,31 @@ impl EventPump {
     }
 
     /// Consumes events until the channel closes.
+    ///
+    /// Completed tool results are forwarded to a dedicated sensor worker so a
+    /// slow external command can never stall event consumption, transcript
+    /// projection, rendering, or protocol updates.
     pub async fn run(self: Arc<Self>, mut receiver: broadcast::Receiver<AgentEvent>) {
+        let _task_guard = SensorTaskGuard(Arc::clone(&self));
+        let (sensor_tx, sensor_rx) = mpsc::channel(SENSOR_QUEUE_CAPACITY);
+        let harness = Arc::clone(&self.harness);
+        let output = self.output;
+        let console = self.console.clone();
+        let sensor_task = tokio::spawn(async move {
+            run_sensor_worker(harness, output, console, sensor_rx).await;
+        });
+        *self
+            .sensor_tx
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(sensor_tx);
+        *self
+            .sensor_task
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(sensor_task);
+
         loop {
             match receiver.recv().await {
-                Ok(event) => self.handle(event).await,
+                Ok(event) => self.handle(event),
                 Err(broadcast::error::RecvError::Lagged(skipped)) => {
                     match self.integrity.broadcast_lagged(skipped, self.output) {
                         LagHandling::Continue => {
@@ -352,13 +399,16 @@ impl EventPump {
                 Err(broadcast::error::RecvError::Closed) => break,
             }
         }
+
+        self.shutdown_sensors().await;
     }
 
-    /// Waits until the pump has processed `session_id`'s terminal event.
+    /// Waits until the pump has projected `session_id`'s terminal event.
     ///
     /// Returns `None` when the session was never registered or when the
-    /// integrity policy failed the session after a broadcast gap, which
-    /// prevents a typo or a torn-down pump from waiting forever.
+    /// integrity policy failed the observation session. Engine turn semantics
+    /// no longer depend on this snapshot; callers use it only for projection or
+    /// observation flush.
     pub async fn wait_for(&self, session_id: &SessionId) -> Option<SessionSnapshot> {
         loop {
             let notified = self.notify.notified();
@@ -378,6 +428,15 @@ impl EventPump {
         }
     }
 
+    /// Marks the current observation as incomplete without affecting evidence.
+    ///
+    /// The engine uses this when waiting for the pump times out or the pump
+    /// loses a session. The producer-side trace remains authoritative, while
+    /// the caller observes `TurnOutcome::lagged == true`.
+    pub(crate) fn mark_observation_incomplete(&self) {
+        self.mark_lagged();
+    }
+
     /// Records that the current silent session lost events to lag.
     fn mark_lagged(&self) {
         self.lagged.store(true, Ordering::SeqCst);
@@ -390,8 +449,10 @@ impl EventPump {
         self.notify.notify_waiters();
     }
 
-    /// Applies one event to the observable, sensor, and guard paths.
-    async fn handle(&self, event: AgentEvent) {
+    /// Applies one event to the observable projection and sensor queue.
+    ///
+    /// This method never evaluates guards and never awaits a sensor.
+    fn handle(&self, event: AgentEvent) {
         if let Some(sink) = &self.sink {
             sink.publish(&event);
         }
@@ -436,19 +497,12 @@ impl EventPump {
                 }
             }
             AgentEvent::ToolCallStarted { call } => {
-                let guard_snapshot = {
-                    let mut state = self.lock_state();
-                    state
-                        .current_transcript_mut()
-                        .map(|transcript| transcript.on_tool_started(&call))
-                };
-
-                if let Some((round, output)) = guard_snapshot {
-                    let context = GuardContext::new(round, self.governance.tokens_used(), &output)
-                        .with_tool_call(&call);
-                    if let Some(event) = self.harness.check_guards(&context) {
-                        self.governance.trip(event).await;
-                    }
+                let mut state = self.lock_state();
+                if let Some(transcript) = state.current_transcript_mut() {
+                    // The pump only projects the event stream. Guard decisions
+                    // belong to the synchronous pre-tool control gate in the
+                    // runtime loop and must never depend on this observer.
+                    let _ = transcript.on_tool_started(&call);
                 }
             }
             AgentEvent::ToolCallFinished { result } => {
@@ -460,8 +514,7 @@ impl EventPump {
                 };
 
                 if let Some((call, result)) = sensor_job {
-                    let report = self.harness.run_sensors(&call, &result).await;
-                    self.render_sensor_report(&report);
+                    self.enqueue_sensor(SensorJob { call, result });
                 }
             }
             AgentEvent::SessionEnded { session_id, .. } => {
@@ -499,6 +552,56 @@ impl EventPump {
         self.state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Queues one sensor observation without blocking event consumption.
+    ///
+    /// The queue is bounded. If the sensor worker falls far enough behind to
+    /// fill it, the loss is exposed through `lagged` and a warning rather than
+    /// stalling the turn or changing its evidence.
+    fn enqueue_sensor(&self, job: SensorJob) {
+        let sender = self
+            .sensor_tx
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(sender) = sender.as_ref() else {
+            return;
+        };
+        match sender.try_send(job) {
+            Ok(()) => {}
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                self.lagged.store(true, Ordering::SeqCst);
+                tracing::warn!(
+                    capacity = SENSOR_QUEUE_CAPACITY,
+                    "sensor queue full; dropping an observation"
+                );
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => {}
+        }
+    }
+
+    /// Stops accepting sensor jobs and waits boundedly for queued work.
+    pub(crate) async fn shutdown_sensors(&self) {
+        let sender = self
+            .sensor_tx
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        drop(sender);
+
+        let task = self
+            .sensor_task
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        if let Some(mut task) = task
+            && tokio::time::timeout(SENSOR_DRAIN_TIMEOUT, &mut task)
+                .await
+                .is_err()
+        {
+            task.abort();
+            let _ = task.await;
+        }
     }
 
     /// Renders one event when human-console output is enabled.
@@ -561,27 +664,85 @@ impl EventPump {
             }
         }
     }
+}
 
-    /// Renders one sensor report when human-console output is enabled.
-    fn render_sensor_report(&self, report: &SensorReport) {
-        if self.output != PumpOutput::HumanConsole {
-            return;
+impl Drop for EventPump {
+    fn drop(&mut self) {
+        let sender = self
+            .sensor_tx
+            .get_mut()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _ = sender.take();
+        let task = self
+            .sensor_task
+            .get_mut()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(task) = task.take() {
+            task.abort();
         }
-        let Some(console) = &self.console else {
-            return;
+    }
+}
+
+/// Aborts the sensor worker if the pump run future is dropped or aborted.
+struct SensorTaskGuard(Arc<EventPump>);
+
+impl Drop for SensorTaskGuard {
+    fn drop(&mut self) {
+        let sender = self
+            .0
+            .sensor_tx
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        drop(sender);
+        let task = self
+            .0
+            .sensor_task
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        if let Some(task) = task {
+            task.abort();
+        }
+    }
+}
+
+/// Runs sensor observations serially, preserving registration order.
+async fn run_sensor_worker(
+    harness: Arc<Harness>,
+    output: PumpOutput,
+    console: Option<Arc<dyn PumpConsole>>,
+    mut jobs: mpsc::Receiver<SensorJob>,
+) {
+    while let Some(job) = jobs.recv().await {
+        let report = harness.run_sensors(&job.call, &job.result).await;
+        render_sensor_report(output, console.as_ref().map(Arc::as_ref), &report);
+    }
+}
+
+/// Renders one sensor report when human-console output is enabled.
+fn render_sensor_report(
+    output: PumpOutput,
+    console: Option<&dyn PumpConsole>,
+    report: &SensorReport,
+) {
+    if output != PumpOutput::HumanConsole {
+        return;
+    }
+    let Some(console) = console else {
+        return;
+    };
+    for observation in report.observations() {
+        let status = if observation.result.passed {
+            "pass"
+        } else {
+            "fail"
         };
-        for observation in report.observations() {
-            let status = if observation.result.passed {
-                "pass"
-            } else {
-                "fail"
-            };
-            console.line(&format!(
-                "[sensor:{status}] {}: {}",
-                observation.sensor,
-                summarize(&observation.result.output, 200)
-            ));
-        }
+        console.line(&format!(
+            "[sensor:{status}] {}: {}",
+            observation.sensor,
+            summarize(&observation.result.output, 200)
+        ));
     }
 }
 
@@ -1077,6 +1238,104 @@ mod tests {
             pump.has_lagged(),
             "a continue policy must expose the gap to its caller"
         );
+        pump_task.abort();
+    }
+
+    /// Sensor that blocks its worker long enough to expose any event-loop stall.
+    struct SlowSensor {
+        calls: Arc<std::sync::atomic::AtomicU32>,
+        started: Arc<Notify>,
+    }
+
+    #[async_trait::async_trait]
+    impl jessica_core::sensor::Sensor for SlowSensor {
+        fn name(&self) -> &str {
+            "slow-sensor"
+        }
+
+        async fn observe(
+            &self,
+            _context: &jessica_core::sensor::SensorContext<'_>,
+        ) -> jessica_core::sensor::SensorResult {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.started.notify_waiters();
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            jessica_core::sensor::SensorResult::pass("observed")
+        }
+    }
+
+    #[tokio::test]
+    async fn slow_sensors_do_not_block_event_consumption_or_delay_the_terminal() {
+        let calls = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let started = Arc::new(Notify::new());
+        let harness = Arc::new(
+            Harness::with_event_capacity(Vec::new(), 64).with_sensors(vec![Arc::new(SlowSensor {
+                calls: Arc::clone(&calls),
+                started: Arc::clone(&started),
+            })]),
+        );
+        let events = harness.events();
+        let governance = Arc::new(GovernanceState::new(
+            events.clone(),
+            CancellationToken::new(),
+        ));
+        let pump = Arc::new(EventPump::new(
+            Arc::clone(&harness),
+            governance,
+            continue_integrity(),
+            PumpOutput::Silent,
+            None,
+        ));
+        let session = SessionId::new("sensor-isolation");
+        pump.register(session.clone(), base_messages());
+        let pump_task = tokio::spawn(Arc::clone(&pump).run(harness.subscribe()));
+
+        let call = ToolCall::new("call-1", "read_file", json!({"path": "x"}));
+        events
+            .send(AgentEvent::SessionStarted {
+                session_id: session.clone(),
+                messages: Vec::new(),
+            })
+            .expect("receiver open");
+        events
+            .send(AgentEvent::ToolCallStarted { call })
+            .expect("receiver open");
+        events
+            .send(AgentEvent::ToolCallFinished {
+                result: ToolResult::success("call-1", "contents"),
+            })
+            .expect("receiver open");
+
+        tokio::time::timeout(Duration::from_secs(2), started.notified())
+            .await
+            .expect("the sensor worker must start independently");
+
+        for text in ["he", "llo"] {
+            events
+                .send(AgentEvent::ModelDelta {
+                    text: text.to_owned(),
+                })
+                .expect("receiver open");
+        }
+        events
+            .send(AgentEvent::SessionEnded {
+                session_id: session.clone(),
+                reason: SessionEndReason::Completed,
+            })
+            .expect("receiver open");
+
+        let snapshot = tokio::time::timeout(Duration::from_millis(100), pump.wait_for(&session))
+            .await
+            .expect("the pump must not wait for the slow sensor")
+            .expect("the session terminal must still be projected");
+        assert_eq!(snapshot.last_output, "hello");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(
+            !pump.has_lagged(),
+            "the sensor must not cause broadcast lag"
+        );
+
+        pump.shutdown_sensors().await;
         pump_task.abort();
     }
 }

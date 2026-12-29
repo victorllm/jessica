@@ -310,9 +310,11 @@ Harness 不接管 AgentLoop，而是在同一事件流旁边提供确定性检�
 - `check_guards`：按注册顺序返回第一个超限事件；
 - `authorize_tool_call`：返回 allow 或结构化的 `PolicyDenied`；
 - `run_sensors`：工具结果后按顺序运行全部 Sensor；
-- `run`：在 AgentLoop 运行期间按顺序调用 Hook；Guard、Policy 和 Sensor 是调用方在明确检查点触发的，不由 `run` 隐式轮询。
+- `run` / `run_with_output`：在 AgentLoop 运行期间按顺序调用 Hook，并保留运行结果；Guard、Policy 和 Sensor 是调用方在明确检查点触发的，不由 `run` 隐式轮询。
 
 engine 与 CLI 当前都以空 hooks 构造 Harness；Hook 是保留的扩展点，不是现有治理链的必需环节。
+
+P0 之后，`check_guards` 只由 engine 的同步 `PreToolGate` 在工具执行前调用，**不再由 `EventPump` 调用**。EventPump 只负责投影、渲染和协议输出；sensor 由独立 worker 运行。
 
 ### 6.2 四类 Guard
 
@@ -320,7 +322,7 @@ engine 与 CLI 当前都以空 hooks 构造 Harness；Hook 是保留的扩展点
 | --- | --- | --- |
 | `TokenBudgetGuard` | 累计 prompt + completion tokens | `BudgetKind::TokenLimit` |
 | `ToolTimeoutGuard` | 工具实测耗时 | `BudgetKind::ToolTimeout` |
-| `StuckDetectionGuard` | 连续无进展轮次（无工具、输出未变化） | `BudgetKind::Stuck` |
+| `StuckDetectionGuard` | 连续无进展轮次（输出未变化且没有新的工具名/参数） | `BudgetKind::Stuck` |
 | `ResultSizeGuard` | 工具结果字节数 | `BudgetKind::ResultSize` |
 
 Guard 的顺序是确定性的；多个条件同时满足时，第一个注册的 Guard 获胜，避免“哪个计时器先到”造成不确定结果。
@@ -404,8 +406,8 @@ engine 的 `build_turn_setup` 按以下顺序装配（CLI 不再保有这些步�
 10. **子 Agent 执行器**：过滤后的父 catalog 原生工具集合作为 narrowing 依据，因此 profile 排除的工具不会成为子工具。
 11. **最终 catalog**：加入 `delegate_task`（若启用）后检查暴露预算；预算只统计 profile ∩ allowlist 的条目。
 12. **GovernedTool 注册表**：只包装最终暴露的工具。
-13. **AgentLoop**：绑定 counting provider、registry、budget、events 和 journal sink。
-14. **EventPump**：从 harness 广播通道消费事件，重建 transcript、渲染、跑传感器、检查 guards。
+13. **AgentLoop**：绑定 counting provider、registry、budget、events、journal sink 和同步 `PreToolGate`；guard 在模型轮次结束后、任何工具执行前同步求值。
+14. **EventPump**：从 harness 广播通道消费事件，做 transcript 投影、渲染和协议输出；工具结果送入独立有界 sensor worker。EventPump 不检查 guard，也不阻塞在 sensor 上。
 
 初始对话顺序固定为：
 
@@ -444,23 +446,27 @@ graph LR
         GOV --> DEL
     end
 
-    LOOP["AgentLoop<br/>provider + registry + budget + events + sink"]
+    LOOP["AgentLoop<br/>provider + registry + budget + events + sink<br/>+ synchronous PreToolGate"]
     REG["ToolRegistry<br/>只含已暴露且已包装的工具"]
+    GATE["PreToolGate<br/>round guards → reserve trip / stop"]
     J["TurnJournal<br/>有界队列 1024"]
     DB[("SQLite<br/>legacy events + trace + chain")]
-    PUMP["EventPump<br/>transcript / render / sensors / guard 检查"]
+    PUMP["EventPump<br/>transcript projection / render / protocol"]
+    SW["Sensor worker<br/>bounded queue / serial order"]
     H["Harness<br/>guards / allowlist policy / sensors"]
     GS["GovernanceState<br/>tokens / tripped / cancel"]
 
     LOOP --> TCP
     LOOP --> REG
     REG --> GOV
+    LOOP --> GATE
+    GATE --> H
+    GATE -.->|"reserve trip"| GS
     LOOP --> J
     J --> DB
-    GOV --> H
-    PUMP --> H
-    PUMP --> GS
-    PUMP --> J
+    PUMP --> SW
+    SW --> H
+    PUMP -.->|"read trip state for render override"| GS
     LOOP -.->|"broadcast"| PUMP
     GS -.->|"trip → cancel"| LOOP
 
@@ -481,7 +487,7 @@ graph LR
 - 内核只看到 `Arc<dyn LlmProvider>` 和 `Arc<dyn Tool>`；计数、重试和治理都在装饰链上。
 - `TokenCountingProvider` 在 provider 侧执行 token 预算；`GovernedTool` 在工具侧执行策略、审批、超时和结果边界。
 - `TurnJournal` 同时是 `AgentLoop` 和 `GovernanceState` 的 sink，因此治理事件也进入同一 trace。
-- `EventPump` 是观察侧：重建 transcript、运行 sensors、检查 guards；它能触发 `GovernanceState.trip` 并取消轮次，但不决定工具是否执行。
+- `PreToolGate` 是控制面：在工具执行前同步求值 guard，命中后预留唯一 trip 并阻止整轮工具。`EventPump` 是观察面：只做投影、渲染、协议输出和 sensor 投递，不决定工具是否执行。
 
 #### 7.3.2 单轮时序图
 
@@ -497,7 +503,9 @@ sequenceDiagram
     participant DB as SQLite
     participant P as TokenCountingProvider
     participant L as AgentLoop
+    participant GATE as PreToolGate
     participant EP as EventPump
+    participant SW as Sensor worker
     participant H as Harness
     participant GS as GovernanceState
     participant G as GovernedTool
@@ -506,7 +514,7 @@ sequenceDiagram
     U->>E: run_turn_request(input)
     E->>E: config_snapshot() 整轮唯一快照
     E->>E: build_turn_setup(...)
-    Note over E,L: guards → policy/v2 → approval → sensors<br/>cancel token → journal → counting provider<br/>catalog → registry → agent → pump
+    Note over E,L: guards → policy/v2 → approval → sensors<br/>cancel token → journal → counting provider<br/>catalog → registry → agent + PreToolGate → pump
     E->>MS: recall memory / skills 各一次
     MS-->>E: 可选 guide，失败则省略
 
@@ -523,7 +531,7 @@ sequenceDiagram
         J->>DB: bootstrap messages
         J-->>E: ack
         E->>EP: register(session_id, messages)
-        E->>H: run(agent.run(...))
+        E->>H: run_with_output(agent.run_with_transcript(...))
         H->>L: 驱动循环
 
         L->>J: SessionStarted
@@ -552,41 +560,43 @@ sequenceDiagram
             J-->>L: enqueue ack
             L->>EP: broadcast(RoundFinished)
 
-            loop 每个 tool call
-                L->>J: ToolCallStarted
+            L->>GATE: check(round, output, tool_calls)
+            alt guard 超限
+                GATE-->>L: Stop(BudgetExceeded)
+                L->>J: BudgetExceeded
                 J-->>L: enqueue ack
-                L->>EP: broadcast(ToolCallStarted)
-                EP->>H: check_guards(token / stuck / result)
-                alt guard 超限
-                    EP->>GS: trip(BudgetExceeded)
-                    GS->>J: emit BudgetExceeded
-                    GS->>EP: broadcast(BudgetExceeded)
-                    GS->>L: cancel()
-                end
-
-                L->>G: execute_with_call(call)
-                G->>H: authorize_tool_call (AllowlistPolicy)
-                G->>G: PolicyV2 deny / ask / allow / legacy
-                opt ask 或敏感工具
-                    G->>U: 审批摘要（经终端门或 ACP 门）
-                    U-->>G: allow_once / reject_once
-                end
-                G->>G: timeout(execute)
-                G->>G: 执行 native / WASM / MCP / delegate
-                G->>G: ResultManager → ResultSizeGuard
-                G-->>L: ToolResult
-
-                L->>J: ToolCallFinished
+                L->>EP: broadcast(BudgetExceeded)
+                L->>J: SessionEnded(BudgetExceeded)
                 J-->>L: enqueue ack
-                L->>EP: broadcast(ToolCallFinished)
-                EP->>H: run_sensors(call, result)
+                L->>EP: broadcast(SessionEnded)
+            else guard 允许
+                loop 每个 tool call
+                    L->>J: ToolCallStarted
+                    J-->>L: enqueue ack
+                    L->>EP: broadcast(ToolCallStarted)
+                    L->>G: execute_with_call(call)
+                    G->>H: authorize_tool_call (AllowlistPolicy)
+                    G->>G: PolicyV2 deny / ask / allow / legacy
+                    opt ask 或敏感工具
+                        G->>U: 审批摘要（经终端门或 ACP 门）
+                        U-->>G: allow_once / reject_once
+                    end
+                    G->>G: timeout(execute)
+                    G->>G: 执行 native / WASM / MCP / delegate
+                    G->>G: ResultManager → ResultSizeGuard
+                    G-->>L: ToolResult
+                    L->>J: ToolCallFinished
+                    J-->>L: enqueue ack
+                    L->>EP: broadcast(ToolCallFinished)
+                    EP->>SW: enqueue(call, result)
+                end
             end
         end
 
         L->>J: SessionEnded
-        L-->>E: SessionEndReason
-        E->>EP: wait_for(session_id) 与 journal failure 竞速
-        EP-->>E: transcript snapshot
+        L-->>E: TranscriptRun（权威结果）
+        E->>EP: wait_for(session_id)（仅观察刷新，不取权威 transcript）
+        EP-->>E: observation status / lagged
         Note over E,J: sink/队列失败时 AgentLoop 不广播 SessionEnded<br/>engine 通过 failure_signal 提前失败
 
         opt 配置了 acceptance
@@ -609,7 +619,7 @@ sequenceDiagram
     J->>DB: 排空队列并提交 turn_ended（此前每条事件 legacy + trace 同事务）
     J-->>E: ack —— 轮次成功边界
 
-    alt 持久化或广播完整性失败
+    alt 持久化失败
         E->>J: flush()（不写 turn_ended）
         E-->>U: TraceIncomplete
     else Completed 且未 trip
@@ -621,9 +631,10 @@ sequenceDiagram
 读图要点：
 
 - 所有事件先进入 `TurnJournal` 的有界队列（满则背压），再广播；单事件 sink 只确认入队，`finish_turn` 的 ack 才是轮次成功边界。
-- acceptance 的所有 attempt 共享同一个 `turn_id`，每个 attempt 拥有自己的 `session_id`。
-- 审批等待发生在工具超时计时开始之前。
-- sink、writer 或广播完整性失败时不写 `turn_ended`，调用方看到 `TraceIncomplete`，而不是正常完成。
+- acceptance 的所有 attempt 共享同一个 `turn_id`，每个 attempt 拥有自己的 `session_id`；acceptance 使用 runtime 返回的 `TranscriptRun`，不依赖 pump snapshot。
+- guard 在 `PreToolGate` 中同步求值，命中时整轮工具都不执行；EventPump 不参与控制决策。
+- sensor 进入独立有界 worker；pump 不等待 sensor，慢 sensor 不会导致广播 lag。
+- sink 或 writer 失败时不写 `turn_ended`，调用方看到 `TraceIncomplete`；单纯的观察滞后只设置 `TurnOutcome::lagged`。
 
 ### 7.4 单次工具调用的治理顺序
 
@@ -653,9 +664,13 @@ sequenceDiagram
 事件有两条并行路径：
 
 ```text
-生产者 ──► EventSink / TurnJournal ──► SQLite（legacy + trace + chain）
+生产者 ──► PreToolGate（同步 guard 决策，控制工具是否执行）
    │
-   └────► broadcast ──► EventPump（渲染 / transcript / sensor / guard 检查）
+   ├────► EventSink / TurnJournal ──► SQLite（legacy + trace + chain）
+   │
+   └────► broadcast ──► EventPump（投影 / 渲染 / 协议）
+                              │
+                              └──► bounded queue ──► Sensor worker
 ```
 
 - `TurnJournal` 位于生产者路径，而不是有损广播之后。
@@ -663,15 +678,17 @@ sequenceDiagram
 - 单个 writer task 在一个 SQLite 事务中提交 legacy 事件和 trace 条目。
 - 一个成功轮次只有在 writer 提交了全部排队事件和终止 `turn_ended` 后才报告成功。
 - 持久化关闭时 journal 是惰性的，运行时回到普通广播行为。
-- 完整性失败后不再启动新 attempt，也不写 `turn_ended`；调用方看到 `TraceIncomplete`，而不是一个“正常完成”的结果。
+- 生产者事件、writer 或 `turn_ended` 失败后不再启动新 attempt，也不写 `turn_ended`；调用方看到 `TraceIncomplete`。
+- 广播 lag 只影响观察面：它设置 `TurnOutcome::lagged`，不会写 `Gap` 条目，也不会阻止完整生产者 trace 的 `turn_ended`。
+- sensor 队列有界；队列满时记录观察损失并告警，不阻塞事件消费、不改变轮次证据。
 
 EventPump 负责：
 
-- 从事件流重建对话（Acceptance 需要完整对话，而 AgentLoop 只返回终止原因）；
+- 从事件流重建用于投影、渲染和公共 `SessionSnapshot` 的对话视图；engine 的 acceptance 与最终结果使用 runtime 返回的 `TranscriptRun`；
 - 终端渲染或协议静默输出；
-- 每个工具结果后运行 sensors；
-- 每个工具调用开始时，用当前轮输出、累计 token 和工具调用信息检查 guards；
-- 向 ACP 的 `UpdateSink` 发布有序事件。
+- 向 ACP 的 `UpdateSink` 发布有序事件；
+- 把配对后的工具调用/结果投递到独立 sensor worker，自身不等待 sensor；
+- 不再检查 guard，也不再调用 `governance.trip`。
 
 ### 7.6 完成后的记忆与技能
 
@@ -1342,6 +1359,7 @@ Preset 不会自动启用 memory、skills 或 reliability；这些子系统写�
 7. **证据优先于自述**：轮次成功以 journal 提交完所有事件和 `turn_ended` 为准，而不是模型说“完成了”。
 8. **不静默丢事件**：生产者侧有界队列施加背压；完整性失败让轮次失败，而不是产生不完整却显示成功的 trace。
 9. **回放无副作用**：replay 不调用模型、不执行工具、不读宿主时钟、不产生随机数。
+10. **控制面与观察面分离**：影响工具执行的 guard 必须在副作用前同步完成；EventPump 只能投影、渲染和异步观察，不能决定执行或改变 trace 完整性；观察损失只通过 `TurnOutcome::lagged` 暴露。
 
 ### 16.2 明确的安全边界
 
@@ -1350,7 +1368,7 @@ Preset 不会自动启用 memory、skills 或 reliability；这些子系统写�
 - Artifact 未加密，可能包含敏感输出；sidecar 只保证不含凭据元数据，正文不脱敏。
 - Trace 链只能证明“相对于外部锚点未被修改”；拥有完整数据库写权限的攻击者可以重写并重算。
 - ACP 客户端、MCP server 和 WASM guest 都应视为不可信或半可信输入源；各自有边界，但不等于完整 OS 级隔离。
-- 当前没有 trace/artifact 的隐私删除机制。
+- 隐私删除由 `data forget` / `trace forget` 覆盖；artifact 正文仍不加密，必要时需按敏感证据管理。
 
 ---
 
@@ -1379,7 +1397,6 @@ Preset 不会自动启用 memory、skills 或 reliability；这些子系统写�
 - **Hook 未内置**：Harness 支持 Hook，但 engine 与 CLI 当前用空 hooks 装配；它是扩展点。
 - **记忆向量非语义**：`DeterministicEmbedder` 只保证可复现，不提供语义嵌入能力。
 - **技能默认 draft**：不会自动激活。
-- **Trace 保留/删除未实现**：事件库和 bundle 需按敏感证据管理。
 - **Release 目前 Linux x86_64**：预编译安装包为 `jessica-linux-x86_64.tar.gz`，校验和不是签名。
 - **审计需要 schema v2**：v1 事件库必须先由当前读写版本打开一次完成迁移，只读审计不会迁移。
 

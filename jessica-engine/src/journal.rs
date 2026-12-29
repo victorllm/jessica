@@ -1273,23 +1273,12 @@ impl ChildEventSink for TurnJournal {
 }
 
 impl PumpIntegrity for TurnJournal {
-    fn broadcast_lagged(&self, skipped: u64, output: PumpOutput) -> LagHandling {
-        if self.enabled {
-            // The producer already recorded every event in the journal, so the
-            // trace itself has no gap. The pump's transcript, sensors, and
-            // guard checkpoints are still missing events, so the turn must
-            // fail and can never receive `turn_ended`.
-            self.fail_integrity(
-                format!("the broadcast receiver lagged and skipped {skipped} events"),
-                false,
-            );
-            LagHandling::Continue
-        } else {
-            match output {
-                PumpOutput::Silent => LagHandling::FailSession,
-                PumpOutput::HumanConsole => LagHandling::Warn,
-            }
-        }
+    fn broadcast_lagged(&self, _skipped: u64, _output: PumpOutput) -> LagHandling {
+        // The producer-side journal records every event before broadcasting,
+        // so a broadcast gap means only the observation projection is
+        // incomplete. It is exposed through `TurnOutcome::lagged` and must not
+        // invalidate an otherwise complete trace or create a gap entry.
+        LagHandling::Continue
     }
 }
 
@@ -1919,7 +1908,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_pump_gap_fails_the_journal_without_writing_a_gap_entry() {
+    async fn a_pump_gap_does_not_invalidate_a_complete_journal_trace() {
         let recorder = Arc::new(RecordingJournal::default());
         let (journal, cancel) = active_journal(&recorder, 8);
         let (sender, receiver) = tokio::sync::broadcast::channel(1);
@@ -1955,30 +1944,32 @@ mod tests {
                 .send(delta("lost"))
                 .expect("the pump receiver must stay open");
         }
-        timeout(Duration::from_secs(2), journal.failure_signal())
-            .await
-            .expect("the pump gap must fail the journal");
-        assert!(pump.has_lagged());
+        timeout(Duration::from_secs(2), async {
+            while !pump.has_lagged() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the pump must expose the observer gap");
         assert!(
-            journal
-                .integrity_failure()
-                .expect("gap failure")
-                .contains("lagged")
+            journal.integrity_failure().is_none(),
+            "a broadcast gap is an observation loss, not a trace failure"
         );
-        assert!(cancel.is_cancelled());
+        assert!(
+            !cancel.is_cancelled(),
+            "the producer-side journal must not be cancelled by observer loss"
+        );
         assert!(
             !recorder
                 .records()
                 .iter()
                 .any(|(trace, _)| matches!(trace.payload, TracePayload::Gap { .. })),
-            "the CLI no longer emits broadcast-gap markers"
+            "the producer never invents a gap entry"
         );
-        assert!(
-            journal
-                .finish_turn(SessionEndReason::Completed)
-                .await
-                .is_err()
-        );
+        journal
+            .finish_turn(SessionEndReason::Completed)
+            .await
+            .expect("the producer-complete trace must still close");
         pump_task.abort();
         journal.shutdown();
     }

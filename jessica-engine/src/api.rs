@@ -22,7 +22,8 @@ use jessica_harness::{
 };
 use jessica_runtime::{
     AgentChildExecutor, ChildToolFactory, DELEGATE_TASK_TOOL_NAME, DelegateTaskTool,
-    ParentCapabilities, SessionCheckpoint, delegate_task_schema, recover_session,
+    ParentCapabilities, PreToolCheckpoint, PreToolDecision, PreToolGate, SessionCheckpoint,
+    delegate_task_schema, recover_session,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -254,7 +255,11 @@ pub struct TurnOutcome {
     pub turn_start: usize,
     /// Stable identifier for this turn.
     pub turn_id: String,
-    /// Whether the event pump observed a broadcast lag.
+    /// Whether observation output was incomplete.
+    ///
+    /// This covers a broadcast lag, an observer wait deadline, or a full sensor
+    /// queue. It does not indicate that a producer-side trace was incomplete;
+    /// successful turns still require the durable `turn_ended` acknowledgement.
     pub lagged: bool,
 }
 
@@ -352,9 +357,10 @@ impl Engine {
     /// governance state is the authoritative budget signal.
     ///
     /// A pump gap does not discard a producer-complete trace: it sets
-    /// [`TurnOutcome::lagged`] so the caller knows the observer-side transcript
-    /// and sensor path are incomplete. Any trace write or close failure is
-    /// returned as [`EngineError::TraceIncomplete`] instead of a success.
+    /// [`TurnOutcome::lagged`] so the caller knows the observer-side projection,
+    /// rendering, or sensor output is incomplete. Any trace write or close
+    /// failure is returned as [`EngineError::TraceIncomplete`] instead of a
+    /// success.
     pub async fn run_turn(&self, request: TurnRequest) -> Result<TurnOutcome, EngineError> {
         let workspace_root = tokio::fs::canonicalize(request.workspace_root())
             .await
@@ -383,7 +389,16 @@ impl Engine {
             )),
         };
 
-        let harness = Arc::new(Harness::new(Vec::new()));
+        let token_guard = Arc::new(TokenBudgetGuard::new(self.config.budget().max_tokens));
+        let timeout_guard = Arc::new(ToolTimeoutGuard::new(self.config.tools().timeout));
+        let stuck_guard = Arc::new(StuckDetectionGuard::new(self.config.max_stuck_rounds()));
+        let result_guard = Arc::new(ResultSizeGuard::new(self.config.tools().max_result_bytes));
+        let harness = Arc::new(Harness::new(Vec::new()).with_guards(vec![
+            Arc::clone(&token_guard) as Arc<dyn jessica_core::guard::Guard>,
+            Arc::clone(&timeout_guard) as Arc<dyn jessica_core::guard::Guard>,
+            Arc::clone(&stuck_guard) as Arc<dyn jessica_core::guard::Guard>,
+            Arc::clone(&result_guard) as Arc<dyn jessica_core::guard::Guard>,
+        ]));
         let events = harness.events();
         let trace_failure: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
         let sink: Option<Arc<dyn EventSink>> = trace_store.as_ref().map(|store| {
@@ -400,7 +415,7 @@ impl Engine {
 
         let governed = self.governed_provider(
             Arc::clone(&governance),
-            Arc::new(TokenBudgetGuard::new(self.config.budget().max_tokens)),
+            Arc::clone(&token_guard),
             sink.clone(),
         );
         if let Some(context) = &governed.context {
@@ -434,8 +449,6 @@ impl Engine {
             .map(String::as_str)
             .collect();
         let result_manager = self.result_manager(&workspace_root);
-        let timeout_guard = Arc::new(ToolTimeoutGuard::new(self.config.tools().timeout));
-        let result_guard = Arc::new(ResultSizeGuard::new(self.config.tools().max_result_bytes));
         let tooling = TurnTooling {
             allowlist,
             governance: Arc::clone(&governance),
@@ -466,6 +479,10 @@ impl Engine {
             Some(sink) => agent.with_event_sink(Arc::clone(sink)),
             None => agent,
         };
+        let agent = agent.with_pre_tool_gate(Arc::new(EnginePreToolGate {
+            harness: Arc::clone(&harness),
+            governance: Arc::clone(&governance),
+        }));
         let pump = Arc::new(EventPump::new(
             Arc::clone(&harness),
             Arc::clone(&governance),
@@ -497,23 +514,14 @@ impl Engine {
             return Err(EngineError::TraceIncomplete { turn_id, cause });
         }
 
-        let snapshot = match tokio::time::timeout(PUMP_TIMEOUT, pump.wait_for(&session_id)).await {
-            Ok(Some(snapshot)) => snapshot,
-            Ok(None) => {
-                pump_task.abort();
-                return Err(EngineError::TraceIncomplete {
-                    turn_id,
-                    cause: "the event pump did not observe the session terminal event".to_owned(),
-                });
-            }
-            Err(_) => {
-                pump_task.abort();
-                return Err(EngineError::TraceIncomplete {
-                    turn_id,
-                    cause: "timed out waiting for the event pump".to_owned(),
-                });
-            }
-        };
+        let observed = tokio::time::timeout(PUMP_TIMEOUT, pump.wait_for(&session_id)).await;
+        if !matches!(observed, Ok(Some(_))) {
+            pump.mark_observation_incomplete();
+            tracing::warn!(
+                session = %session_id,
+                "event pump did not complete before the observation deadline"
+            );
+        }
         let reason =
             if governance.tripped() && transcript.reason != SessionEndReason::BudgetExceeded {
                 SessionEndReason::BudgetExceeded
@@ -521,22 +529,8 @@ impl Engine {
                 transcript.reason
             };
         let lagged = pump.has_lagged();
-        let (messages, last_output) = if lagged {
-            // The observer lost events, so its transcript is not authoritative.
-            // The runtime transcript and the producer-side trace are complete;
-            // expose the gap instead of returning a silently shortened
-            // conversation as if it were whole.
-            let last_output = transcript
-                .messages
-                .iter()
-                .rev()
-                .find(|message| message.role == Role::Assistant)
-                .map(|message| message.content.clone())
-                .unwrap_or_default();
-            (transcript.messages.clone(), last_output)
-        } else {
-            (snapshot.messages, snapshot.last_output)
-        };
+        let messages = transcript.messages;
+        let last_output = last_assistant_output(&messages);
 
         let outcome = TurnOutcome {
             reason,
@@ -549,9 +543,11 @@ impl Engine {
         if let Some(store) = &trace_store
             && let Err(error) = store.finish_turn(&trace, &outcome).await
         {
+            pump.shutdown_sensors().await;
             pump_task.abort();
             return Err(trace_incomplete(&turn_id, error));
         }
+        pump.shutdown_sensors().await;
         pump_task.abort();
         Ok(outcome)
     }
@@ -575,9 +571,10 @@ impl Engine {
     /// never change the outcome.
     ///
     /// A budget trip overrides the runtime reason with
-    /// `SessionEndReason::BudgetExceeded`. A broadcast lag is exposed through
-    /// [`TurnOutcome::lagged`] and, with a journal installed, permanently
-    /// invalidates the turn just as it does on the CLI path.
+    /// `SessionEndReason::BudgetExceeded`. A broadcast lag or observer wait
+    /// deadline is exposed through [`TurnOutcome::lagged`]; because the
+    /// producer journal is authoritative, observation loss never invalidates a
+    /// trace that contains every event and a durable `turn_ended` marker.
     pub async fn run_turn_request(&self, request: TurnRequest) -> Result<TurnOutcome, EngineError> {
         if self.config.acceptance().is_some() && self.dependencies.acceptance_check.is_none() {
             return Err(EngineError::MissingAcceptanceCheck);
@@ -1062,6 +1059,10 @@ impl Engine {
             Some(sink) => agent.with_event_sink(sink),
             None => agent,
         };
+        let agent = agent.with_pre_tool_gate(Arc::new(EnginePreToolGate {
+            harness: Arc::clone(&harness),
+            governance: Arc::clone(&governance),
+        }));
         let agent = match delegation_limits {
             Some(limits) if delegation_enabled => agent.with_batch_policy(Arc::new(
                 jessica_runtime::DelegationBatchPolicy::new(limits.max_concurrent_children),
@@ -1078,7 +1079,7 @@ impl Engine {
         } else {
             PumpOutput::HumanConsole
         });
-        let integrity: Arc<dyn PumpIntegrity> = journal.clone();
+        let integrity: Arc<dyn PumpIntegrity> = Arc::new(EnginePumpIntegrity);
         let pump = Arc::new(EventPump::new_with_console(
             Arc::clone(&harness),
             Arc::clone(&governance),
@@ -1480,7 +1481,7 @@ struct AttemptContext {
     agent: Arc<jessica_runtime::AgentLoop>,
     /// Harness owning middleware and the event channel.
     harness: Arc<Harness>,
-    /// Transcript renderer and guard checkpoint observer.
+    /// Rendering, protocol projection, and observer-side sensor worker.
     pump: Arc<EventPump>,
     /// Budget and policy state observed by the wrappers and pump.
     governance: Arc<GovernanceState>,
@@ -1524,7 +1525,7 @@ struct TurnSetup {
     agent: Arc<jessica_runtime::AgentLoop>,
     /// Producer-side journal shared by every emitter and the turn lifecycle.
     journal: Arc<TurnJournal>,
-    /// Transcript renderer and guard checkpoint observer.
+    /// Rendering, protocol projection, and observer-side sensor worker.
     pump: Arc<EventPump>,
     /// Background task draining the event channel into the pump.
     pump_task: tokio::task::JoinHandle<()>,
@@ -1537,6 +1538,7 @@ struct TurnSetup {
 impl TurnSetup {
     /// Stops the background tasks owned by this turn.
     async fn shutdown(self) {
+        self.pump.shutdown_sensors().await;
         self.pump_task.abort();
         self.journal.shutdown_and_wait().await;
     }
@@ -1644,37 +1646,42 @@ async fn run_attempt(
         .pump
         .register(session_id.clone(), initial_messages.clone());
 
-    let raw_reason = match start {
+    let run = match start {
         AttemptStart::Fresh { messages, .. } => {
             context
                 .harness
-                .run(
+                .run_with_output(
                     &session_id,
-                    context
-                        .agent
-                        .run(session_id.clone(), messages, context.cancel.clone()),
+                    context.agent.run_with_transcript(
+                        session_id.clone(),
+                        messages,
+                        None,
+                        context.cancel.clone(),
+                    ),
                 )
                 .await
         }
         AttemptStart::Continue { checkpoint } => {
             context
                 .harness
-                .run(
+                .run_with_output(
                     &session_id,
-                    context.agent.resume(checkpoint, context.cancel.clone()),
+                    context
+                        .agent
+                        .resume_with_transcript(checkpoint, None, context.cancel.clone()),
                 )
                 .await
         }
     };
-    let reason = if context.governance.tripped() && raw_reason != SessionEndReason::BudgetExceeded {
+    let reason = if context.governance.tripped() && run.reason != SessionEndReason::BudgetExceeded {
         SessionEndReason::BudgetExceeded
     } else {
-        raw_reason
+        run.reason
     };
 
-    // A sink failure suppresses the terminal broadcast, so the pump may never
-    // see `SessionEnded`. Race its wait against the journal's failure signal
-    // instead of waiting for the full timeout.
+    // The pump is only an observer now. Wait for it to flush the terminal
+    // output, but never use its reconstructed snapshot as the semantic
+    // transcript returned to acceptance or the caller.
     let waited = tokio::time::timeout(PUMP_TIMEOUT, async {
         tokio::select! {
             snapshot = context.pump.wait_for(&session_id) => PumpWait::Snapshot(snapshot),
@@ -1682,29 +1689,26 @@ async fn run_attempt(
         }
     })
     .await;
-    let (snapshot, pump_failed) = match waited {
-        Ok(PumpWait::Snapshot(Some(snapshot))) => (snapshot, false),
+    let observation_incomplete = match waited {
+        Ok(PumpWait::Snapshot(Some(_))) => false,
         Ok(PumpWait::Snapshot(None)) => {
             tracing::warn!(session = %session_id, "event pump lost session");
-            (fallback_snapshot(fallback_messages), true)
+            true
         }
-        Ok(PumpWait::JournalFailed) => (fallback_snapshot(fallback_messages), true),
+        Ok(PumpWait::JournalFailed) => false,
         Err(_) => {
             tracing::warn!(session = %session_id, "event pump timed out");
-            (fallback_snapshot(fallback_messages), true)
+            true
         }
     };
-    if pump_failed {
-        context.journal.fail_integrity(
-            format!("the event pump did not complete session {session_id}"),
-            true,
-        );
+    if observation_incomplete {
+        context.pump.mark_observation_incomplete();
     }
 
     SessionAttempt {
-        messages: snapshot.messages,
-        last_output: snapshot.last_output,
-        reason: if pump_failed || context.journal.integrity_failure().is_some() {
+        last_output: last_assistant_output(&run.messages),
+        messages: run.messages,
+        reason: if context.journal.integrity_failure().is_some() {
             SessionEndReason::Error
         } else {
             reason
@@ -1739,28 +1743,11 @@ async fn emit_outer_session(
     });
 
     let waited = tokio::time::timeout(PUMP_TIMEOUT, pump.wait_for(session_id)).await;
-    if journal.enabled() {
-        match waited {
-            Ok(Some(_)) => Ok(()),
-            Ok(None) => Err("the event pump did not observe the outer session".to_owned()),
-            Err(_) => Err("timed out while flushing the outer session event".to_owned()),
-        }
-    } else {
-        match waited {
-            Ok(Some(_)) => {}
-            Ok(None) => tracing::warn!("outer session was not registered with the event pump"),
-            Err(_) => tracing::warn!("timed out while flushing the outer session event"),
-        }
-        Ok(())
+    if !matches!(waited, Ok(Some(_))) {
+        pump.mark_observation_incomplete();
+        tracing::warn!("outer session observation did not complete before the deadline");
     }
-}
-
-/// Builds the fallback snapshot used when the pump cannot complete a session.
-fn fallback_snapshot(messages: Vec<Message>) -> crate::pump::SessionSnapshot {
-    crate::pump::SessionSnapshot {
-        messages,
-        last_output: String::new(),
-    }
+    Ok(())
 }
 
 /// Builds a fresh conversation in its required order.
@@ -1863,7 +1850,46 @@ impl EventSink for TraceEventSink {
     }
 }
 
+/// Synchronous control gate backed by the turn's guards and governance state.
+///
+/// The guard context is evaluated at the model-round boundary, before any
+/// requested tool is admitted. A trip reserves the single governance trip and
+/// lets [`AgentLoop`](jessica_runtime::AgentLoop) record the returned
+/// `BudgetExceeded` event through the producer sink.
+struct EnginePreToolGate {
+    harness: Arc<Harness>,
+    governance: Arc<GovernanceState>,
+}
+
+impl PreToolGate for EnginePreToolGate {
+    fn check(&self, checkpoint: &PreToolCheckpoint<'_>) -> PreToolDecision {
+        if self.governance.tripped() {
+            return PreToolDecision::Stop { event: None };
+        }
+        let mut context = jessica_core::guard::GuardContext::new(
+            checkpoint.round,
+            self.governance.tokens_used(),
+            checkpoint.last_output,
+        );
+        if let Some(call) = checkpoint.tool_calls.first() {
+            context = context.with_tool_call(call);
+        }
+        match self.harness.check_guards(&context) {
+            Some(event) => {
+                let newly_reserved = self.governance.reserve_trip();
+                PreToolDecision::Stop {
+                    event: newly_reserved.then(|| Box::new(event)),
+                }
+            }
+            None => PreToolDecision::Allow,
+        }
+    }
+}
+
 /// Pump policy for engine-owned turns: a gap is reported in the outcome.
+///
+/// Producer-side trace completeness is tracked by `TurnJournal`; this policy
+/// never converts observer loss into a trace failure.
 struct EnginePumpIntegrity;
 
 impl PumpIntegrity for EnginePumpIntegrity {
@@ -4880,5 +4906,201 @@ mod tests {
             3,
             "the scripted parent, child, and parent calls must all run"
         );
+    }
+
+    /// Provider that repeats the same text and a tool call on every round.
+    struct RepeatingToolProvider {
+        calls: AtomicU32,
+    }
+
+    #[async_trait]
+    impl LlmProvider for RepeatingToolProvider {
+        async fn stream_chat(
+            &self,
+            _messages: &[Message],
+            _tools: &[ToolSchema],
+        ) -> Result<LlmStream, LlmError> {
+            let call_number = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+            Ok(Box::pin(futures::stream::iter(vec![
+                LlmEvent::TextDelta {
+                    text: "no progress".to_owned(),
+                },
+                LlmEvent::ToolCallRequested {
+                    call: ToolCall::new(format!("call-{call_number}"), "echo", json!({"x": 1})),
+                },
+                LlmEvent::Done {
+                    usage: Some(TokenUsage::new(1, 1)),
+                },
+            ])))
+        }
+    }
+
+    #[tokio::test]
+    async fn pre_tool_guard_stops_a_stuck_loop_before_the_tripping_round_tools() {
+        let temp = TempDir::new("pre-tool-stuck");
+        let tool = Arc::new(MockTool::new("echo", "ok"));
+        let executions = Arc::clone(&tool.calls);
+        let provider = Arc::new(RepeatingToolProvider {
+            calls: AtomicU32::new(0),
+        });
+        let engine = build_engine(
+            Arc::clone(&provider) as Arc<dyn LlmProvider>,
+            Arc::new(StaticTools {
+                catalog: catalog_with("echo", tool),
+            }),
+            run_config(&["echo"], Vec::new(), 100_000).with_max_stuck_rounds(2),
+        );
+
+        let outcome = engine
+            .run_turn(TurnRequest::new("go").with_workspace_root(&temp.path))
+            .await
+            .expect("a stuck guard must end the turn deterministically");
+
+        assert_eq!(outcome.reason, SessionEndReason::BudgetExceeded);
+        assert_eq!(
+            provider.calls.load(Ordering::SeqCst),
+            3,
+            "the guard must trip at the start of the third repeated round"
+        );
+        assert_eq!(
+            executions.load(Ordering::SeqCst),
+            2,
+            "tools from the tripping round must not execute"
+        );
+    }
+
+    /// Console that blocks once so the broadcast receiver is forced to lag.
+    struct SlowOnceConsole {
+        slept: AtomicBool,
+    }
+
+    impl PumpConsole for SlowOnceConsole {
+        fn line(&self, _text: &str) {}
+
+        fn inline(&self, _text: &str) {
+            if !self.slept.swap(true, Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+
+        fn diagnostic(&self, _text: &str) {}
+    }
+
+    /// Acceptance check that requires the complete streamed answer.
+    struct CompleteOutputCheck {
+        expected_len: usize,
+        calls: AtomicU32,
+    }
+
+    #[async_trait]
+    impl AcceptanceCheck for CompleteOutputCheck {
+        fn name(&self) -> &str {
+            "complete-output"
+        }
+
+        async fn check(&self, context: &AcceptanceContext<'_>) -> AcceptanceResult {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let expected = "x".repeat(self.expected_len);
+            let assistant_complete = context
+                .messages
+                .iter()
+                .any(|message| message.role == Role::Assistant && message.content == expected);
+            if context.last_output == expected && assistant_complete {
+                AcceptanceResult::pass("complete")
+            } else {
+                AcceptanceResult::fail(format!(
+                    "incomplete output: got {} bytes, expected {}",
+                    context.last_output.len(),
+                    self.expected_len
+                ))
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn acceptance_uses_the_runtime_transcript_when_the_observer_lags() {
+        let temp = TempDir::new("runtime-transcript-authoritative");
+        let provider: Arc<dyn LlmProvider> = Arc::new(DeltaProvider {
+            texts: vec!["x".to_owned(); 2000],
+            usage: TokenUsage::new(1, 1),
+        });
+        let check = Arc::new(CompleteOutputCheck {
+            expected_len: 2000,
+            calls: AtomicU32::new(0),
+        });
+        let config =
+            run_config(&[], Vec::new(), 100_000).with_acceptance(Some(AcceptanceConfig::new(0)));
+        let engine = EngineBuilder::new()
+            .provider(provider)
+            .tool_provider(tools())
+            .config(config)
+            .acceptance_check(Arc::clone(&check) as Arc<dyn AcceptanceCheck>)
+            .console(Arc::new(SlowOnceConsole {
+                slept: AtomicBool::new(false),
+            }))
+            .build()
+            .expect("the observer-lag engine must assemble");
+
+        let outcome = engine
+            .run_turn_request(
+                TurnRequest::new("go")
+                    .with_workspace_root(&temp.path)
+                    .with_output(PumpOutput::HumanConsole),
+            )
+            .await
+            .expect("observer lag must not change the runtime transcript");
+
+        assert_eq!(outcome.reason, SessionEndReason::Completed);
+        assert_eq!(outcome.last_output, "x".repeat(2000));
+        assert_eq!(check.calls.load(Ordering::SeqCst), 1);
+        assert!(
+            outcome
+                .messages
+                .iter()
+                .any(|message| message.role == Role::Assistant
+                    && message.content == "x".repeat(2000))
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_pump_gap_does_not_invalidate_a_complete_journal_trace() {
+        let temp = TempDir::new("journal-observation-gap");
+        let journal = Arc::new(RecordingJournal::default());
+        let provider: Arc<dyn LlmProvider> = Arc::new(DeltaProvider {
+            texts: vec!["x".to_owned(); 2000],
+            usage: TokenUsage::new(1, 1),
+        });
+        let engine = e3_engine(
+            provider,
+            Arc::clone(&journal) as Arc<dyn EventJournal>,
+            e3_config(),
+        )
+        .console(Arc::new(SlowOnceConsole {
+            slept: AtomicBool::new(false),
+        }))
+        .build()
+        .expect("the observer-gap engine must assemble");
+
+        let outcome = engine
+            .run_turn_request(
+                TurnRequest::new("go")
+                    .with_workspace_root(&temp.path)
+                    .with_output(PumpOutput::HumanConsole),
+            )
+            .await
+            .expect("a pump gap must not invalidate a complete producer trace");
+
+        assert_eq!(outcome.reason, SessionEndReason::Completed);
+        assert!(
+            outcome.lagged,
+            "the slow console must expose an observer gap"
+        );
+        assert_eq!(outcome.last_output, "x".repeat(2000));
+        assert!(matches!(
+            journal.trace().last().map(|entry| &entry.payload),
+            Some(TracePayload::TurnEnded {
+                reason: SessionEndReason::Completed
+            })
+        ));
     }
 }

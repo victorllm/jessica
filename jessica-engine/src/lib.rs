@@ -17,6 +17,13 @@
 //! exposure budgets, delegation parent capabilities, and the model-visible
 //! registry are computed.
 //!
+//! Control and observation are deliberately separate. Execution-blocking
+//! guards run synchronously in the runtime's pre-tool gate before any tool
+//! side effect; the runtime's structured transcript is authoritative for
+//! acceptance and outcomes; [`EventPump`] projects events, renders output, and
+//! forwards completed tool results to a bounded sensor worker; and producer-
+//! side trace completeness is independent of observer lag.
+//!
 //! Artifact storage, bounded result management, and the [`ReadArtifactTool`]
 //! are owned here. [`ArtifactStore`] writes the CLI-compatible v1 sidecar and
 //! validates it on every read; [`ResultManager`] runs cleanup at most once per

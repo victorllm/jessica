@@ -94,16 +94,19 @@ struct StuckState {
     last_round: Option<u32>,
     /// Output observed in that round.
     last_output: String,
+    /// Last observed tool call identity: tool name plus arguments, ignoring id.
+    last_tool_call: Option<(String, serde_json::Value)>,
     /// Number of consecutive rounds without progress.
     stalled_rounds: u32,
 }
 
 /// Stops a session after consecutive rounds make no observable progress.
 ///
-/// A round makes progress when it carries a tool call or tool result, or when
-/// its output differs from the previous round's output. A round is stalled only
-/// when none of those happen. The guard trips when the number of consecutive
-/// stalled rounds reaches the configured limit.
+/// A round makes progress when its output differs from the previous round's
+/// output, when it carries a tool result, or when it introduces a tool call
+/// with a different name/arguments than the previous observed call. Repeating
+/// the same tool call with identical output is not progress. The guard trips
+/// when the number of consecutive stalled rounds reaches the configured limit.
 ///
 /// The first observed round establishes the baseline and is never counted as
 /// stalled. Repeated checks for the same round are idempotent. Rounds that move
@@ -171,7 +174,15 @@ impl Guard for StuckDetectionGuard {
             }
         }
 
-        let progressed = context.tool_call.is_some()
+        let current_call = context
+            .tool_call
+            .map(|call| (call.name.clone(), call.arguments.clone()));
+        let call_progressed = current_call.is_some() && current_call != state.last_tool_call;
+        if current_call.is_some() {
+            state.last_tool_call = current_call;
+        }
+
+        let progressed = call_progressed
             || context.tool_result.is_some()
             || context.last_output != state.last_output;
 

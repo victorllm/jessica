@@ -1,8 +1,8 @@
 //! Agent-loop state machine.
 //!
-//! The loop is intentionally free of Phase 2 governance. Only the structural
-//! round limit is enforced here; token, tool-timeout, stuck and result-size
-//! limits are added by harness guards later.
+//! The loop owns structural round and tool-call limits plus an optional
+//! synchronous pre-tool control gate. Concrete governance policies are injected
+//! by the caller; the runtime never depends on harness, engine, or storage.
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -22,6 +22,51 @@ use tokio_util::sync::CancellationToken;
 use crate::batch::BatchScope;
 use crate::delegation::DELEGATE_TASK_TOOL_NAME;
 use crate::recovery::SessionCheckpoint;
+
+/// One model round offered to a pre-tool control gate.
+///
+/// The gate runs after the model response and before any requested tool is
+/// admitted. It therefore sees the complete assistant output and every tool
+/// call in the round, while no tool side effect has happened yet.
+#[derive(Debug, Clone, Copy)]
+pub struct PreToolCheckpoint<'a> {
+    /// One-based model round number within the session.
+    pub round: u32,
+    /// Assistant text accumulated in this round.
+    pub last_output: &'a str,
+    /// Tool calls requested by this model response, in provider order.
+    pub tool_calls: &'a [ToolCall],
+}
+
+/// Decision produced by a [`PreToolGate`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum PreToolDecision {
+    /// Admission may continue and the requested tools may execute.
+    Allow,
+    /// Stop the run before any requested tool executes.
+    ///
+    /// When `event` is present, the loop records and broadcasts it before the
+    /// terminal event. `None` means the gate already recorded the stop event
+    /// through its own producer-side path.
+    Stop {
+        /// Structured budget event to record before the terminal event.
+        ///
+        /// Boxed so the common `Allow` path does not pay for the large event
+        /// payload inline.
+        event: Option<Box<AgentEvent>>,
+    },
+}
+
+/// Synchronous control checkpoint evaluated before tool execution.
+///
+/// The loop owns the execution decision: a `Stop` decision prevents every
+/// requested tool in the round from running. A gate must be deterministic and
+/// must not perform I/O; adapters that need to persist a stop event should do
+/// so through their own producer-side state before returning.
+pub trait PreToolGate: Send + Sync {
+    /// Evaluates one model round before any requested tool is admitted.
+    fn check(&self, checkpoint: &PreToolCheckpoint<'_>) -> PreToolDecision;
+}
 
 /// Decides whether a round of tool calls runs as a bounded sibling batch.
 ///
@@ -100,8 +145,9 @@ pub struct TranscriptRun {
 /// `Budget::max_rounds` is the maximum number of model calls. When the final
 /// allowed round still requests tools, those tools are executed as in any other
 /// round, and the session then ends with [`SessionEndReason::BudgetExceeded`]
-/// because the model can no longer see their results. The other budget
-/// dimensions are enforced by Phase 2 guards, not by this loop.
+/// because the model can no longer see their results. Other budget dimensions
+/// are enforced by an optional [`PreToolGate`] and by wrappers supplied by the
+/// caller, not by the loop itself.
 pub struct AgentLoop {
     provider: Arc<dyn LlmProvider>,
     tools: Arc<ToolRegistry>,
@@ -109,6 +155,7 @@ pub struct AgentLoop {
     events: broadcast::Sender<AgentEvent>,
     sink: Option<Arc<dyn EventSink>>,
     batch: Option<Arc<dyn BatchPolicy>>,
+    pre_tool_gate: Option<Arc<dyn PreToolGate>>,
 }
 
 impl AgentLoop {
@@ -130,6 +177,7 @@ impl AgentLoop {
             events,
             sink: None,
             batch: None,
+            pre_tool_gate: None,
         }
     }
 
@@ -151,6 +199,16 @@ impl AgentLoop {
     /// Without a policy every round runs tools sequentially in call order.
     pub fn with_batch_policy(mut self, policy: Arc<dyn BatchPolicy>) -> Self {
         self.batch = Some(policy);
+        self
+    }
+
+    /// Attaches the synchronous control gate evaluated before tool execution.
+    ///
+    /// Without a gate every requested tool is admitted. With a gate, a `Stop`
+    /// decision prevents every requested tool in the round from running and
+    /// ends the session with [`SessionEndReason::BudgetExceeded`].
+    pub fn with_pre_tool_gate(mut self, gate: Arc<dyn PreToolGate>) -> Self {
+        self.pre_tool_gate = Some(gate);
         self
     }
 
@@ -185,6 +243,10 @@ impl AgentLoop {
     /// Unknown tools are reported to the model as failed [`ToolResult`]s
     /// instead of terminating the session, allowing the model to correct
     /// itself.
+    ///
+    /// When a [`PreToolGate`] returns [`PreToolDecision::Stop`], no requested
+    /// tool in that round is announced or executed; an optional stop event is
+    /// recorded before the terminal `SessionEnded(BudgetExceeded)` event.
     pub async fn run(
         &self,
         session_id: SessionId,
@@ -234,13 +296,44 @@ impl AgentLoop {
         checkpoint: SessionCheckpoint,
         cancel: CancellationToken,
     ) -> SessionEndReason {
-        let (session_id, messages, rounds_completed, end_reason) = checkpoint.into_parts();
-        if let Some(reason) = end_reason {
-            return reason;
-        }
-        self.run_loop(session_id, messages, rounds_completed, false, cancel, None)
+        self.resume_with_transcript(checkpoint, None, cancel)
             .await
             .reason
+    }
+
+    /// Resumes from a checkpoint and returns the structured transcript.
+    ///
+    /// This is the transcript-preserving form of [`AgentLoop::resume`]. A
+    /// checkpoint that already contains a terminal event returns the recorded
+    /// reason and its recorded messages without emitting any event.
+    pub async fn resume_with_transcript(
+        &self,
+        checkpoint: SessionCheckpoint,
+        max_tool_calls: Option<u32>,
+        cancel: CancellationToken,
+    ) -> TranscriptRun {
+        let (session_id, messages, rounds_completed, end_reason) = checkpoint.into_parts();
+        if let Some(reason) = end_reason {
+            return TranscriptRun {
+                reason,
+                messages,
+                rounds: 0,
+                tool_calls: 0,
+                tool_errors: 0,
+                first_tool_error: None,
+                error: None,
+                tool_call_limit_hit: false,
+            };
+        }
+        self.run_loop(
+            session_id,
+            messages,
+            rounds_completed,
+            false,
+            cancel,
+            max_tool_calls,
+        )
+        .await
     }
 
     /// Runs rounds until completion, cancellation, error, or budget exhaustion.
@@ -314,6 +407,31 @@ impl AgentLoop {
                 return self
                     .finish(session_id, SessionEndReason::Completed, messages, state)
                     .await;
+            }
+
+            if let Some(gate) = &self.pre_tool_gate {
+                let checkpoint = PreToolCheckpoint {
+                    round,
+                    last_output: messages
+                        .last()
+                        .map_or("", |message| message.content.as_str()),
+                    tool_calls: &tool_calls,
+                };
+                if let PreToolDecision::Stop { event } = gate.check(&checkpoint) {
+                    if let Some(event) = event
+                        && !self.emit(*event).await
+                    {
+                        return aborted_run(messages, state);
+                    }
+                    return self
+                        .finish(
+                            session_id,
+                            SessionEndReason::BudgetExceeded,
+                            messages,
+                            state,
+                        )
+                        .await;
+                }
             }
 
             if let Some(limit) =
