@@ -4,6 +4,7 @@
 //! synchronous pre-tool control gate. Concrete governance policies are injected
 //! by the caller; the runtime never depends on harness, engine, or storage.
 
+#![allow(deprecated)]
 use std::collections::BTreeSet;
 use std::sync::Arc;
 

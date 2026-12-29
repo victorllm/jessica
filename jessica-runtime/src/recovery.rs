@@ -20,6 +20,7 @@
 //! them when present and retains the version-1 text/tool heuristic only for
 //! streams that predate the round vocabulary.
 
+#![allow(deprecated)]
 use jessica_core::types::{AgentEvent, Message, SessionEndReason, SessionId, ToolCall, ToolResult};
 use thiserror::Error;
 

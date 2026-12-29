@@ -34,10 +34,10 @@
 //! `open` constructors perform schema setup; call them during startup or from a
 //! blocking context.
 //!
-//! The same `skills.db` also contains the persistent skill-job queue. Job
-//! state is deliberately not part of the event stream; the `skill_jobs` module
-//! records the Plan B dual-source-of-truth boundary and the
-//! `TODO(reconciliation)` path to Plan A.
+//! The same `skills.db` also contains the persistent skill-job stream. Job
+//! lifecycle facts are append-only rows in `skill_job_events`, source
+//! documents are content-addressed in `skill_job_sources`, and `skill_jobs` is
+//! a materialized projection that can be rebuilt from the event stream.
 
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -230,6 +230,24 @@ CREATE TABLE IF NOT EXISTS skill_jobs (
 
 CREATE INDEX IF NOT EXISTS skill_jobs_claim_order
 ON skill_jobs (workspace_scope, status, created_at, id);
+
+CREATE TABLE IF NOT EXISTS skill_job_sources (
+    digest TEXT PRIMARY KEY,
+    source_json TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS skill_job_events (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    job_key TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    version INTEGER NOT NULL CHECK(version > 0),
+    payload_json TEXT NOT NULL,
+    occurred_at INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS skill_job_events_job_order
+ON skill_job_events (job_key, seq);
 "#;
 
 /// Columns selected for one [`Skill`], in [`RawSkill`] order.
@@ -416,6 +434,11 @@ impl NewSkill {
     pub(crate) fn workspace_scope(&self) -> &WorkspaceScope {
         &self.workspace_scope
     }
+
+    /// Returns the canonical content hash over the skill's content fields.
+    pub fn content_hash(&self) -> &str {
+        &self.content_hash
+    }
 }
 
 /// A skill read back from storage.
@@ -569,6 +592,7 @@ impl SkillLog {
         connection
             .execute_batch(SCHEMA)
             .map_err(SkillLogError::Schema)?;
+        crate::skill_jobs::migrate_skill_job_schema(&connection).map_err(SkillLogError::Schema)?;
         if found < SCHEMA_VERSION {
             connection
                 .execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))

@@ -15,12 +15,13 @@
 //! future is dropped without a result) or fails after the outer tool timeout
 //! returned an error result and the next provider call failed.
 
+#![allow(deprecated)]
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use jessica_core::trace::{TracePayload, TraceTurnMode, TurnId};
+use jessica_core::trace::{TraceTurnMode, TurnId};
 use jessica_core::types::{AgentEvent, Message, SessionEndReason, SessionId, ToolCall, ToolResult};
 use jessica_engine::replay::{ReplayError, replay_session};
 use jessica_engine::{EventRecorder, StoredSession, TurnJournal};
@@ -196,25 +197,21 @@ fn child_terminal_indices(entries: &[StoredTraceEvent], call_id: &str) -> Vec<us
         .iter()
         .enumerate()
         .filter(|(_, entry)| {
-            matches!(
-                &entry.event().payload,
-                TracePayload::Agent {
-                    event: AgentEvent::ChildSessionEnded {
+            entry.event().child_call_id().is_none()
+                && matches!(
+                    entry.event().legacy_agent_event(),
+                    Some(AgentEvent::ChildSessionEnded {
                         call_id: recorded,
                         ..
-                    }
-                } if recorded == call_id
-            )
+                    }) if recorded == call_id
+                )
         })
         .map(|(index, _)| index)
         .collect()
 }
 
 /// Asserts the bracket order and returns the parent-side terminal event.
-fn assert_bracket_closure<'a>(
-    entries: &'a [StoredTraceEvent],
-    child: &SessionId,
-) -> &'a AgentEvent {
+fn assert_bracket_closure(entries: &[StoredTraceEvent], child: &SessionId) -> AgentEvent {
     let terminals = child_terminal_indices(entries, DELEGATE_CALL);
     assert_eq!(
         terminals.len(),
@@ -225,23 +222,24 @@ fn assert_bracket_closure<'a>(
     let start_index = entries
         .iter()
         .position(|entry| {
-            matches!(
-                &entry.event().payload,
-                TracePayload::Agent {
-                    event: AgentEvent::ChildSessionStarted { child_session_id, call_id }
-                } if child_session_id == child && call_id == DELEGATE_CALL
-            )
+            entry.event().child_call_id().is_none()
+                && matches!(
+                    entry.event().legacy_agent_event(),
+                    Some(AgentEvent::ChildSessionStarted {
+                        child_session_id,
+                        call_id,
+                    }) if &child_session_id == child && call_id == DELEGATE_CALL
+                )
         })
         .expect("the parent must bracket the child start");
     let parent_end = entries
         .iter()
         .position(|entry| {
-            matches!(
-                &entry.event().payload,
-                TracePayload::Agent {
-                    event: AgentEvent::SessionEnded { .. }
-                }
-            )
+            entry.event().child_call_id().is_none()
+                && matches!(
+                    entry.event().legacy_agent_event(),
+                    Some(AgentEvent::SessionEnded { .. })
+                )
         })
         .expect("the parent terminal event must be recorded");
     assert!(
@@ -255,7 +253,7 @@ fn assert_bracket_closure<'a>(
     assert!(
         !entries[end_index + 1..]
             .iter()
-            .any(|entry| matches!(&entry.event().payload, TracePayload::ChildAgent { .. })),
+            .any(|entry| entry.event().child_call_id().is_some()),
         "no child evidence may follow the synthesized closure"
     );
 
@@ -265,10 +263,9 @@ fn assert_bracket_closure<'a>(
         envelope.session_id.as_ref(),
         Some(&SessionId::new(PARENT_SESSION))
     );
-    match &envelope.payload {
-        TracePayload::Agent { event } => event,
-        other => panic!("the closure must be a parent-side event, found {other:?}"),
-    }
+    envelope
+        .legacy_agent_event()
+        .unwrap_or_else(|| panic!("the closure must be a parent-side event: {envelope:?}"))
 }
 
 /// Rebuilds the child session from its `ChildAgent` trace lane.
@@ -276,13 +273,13 @@ fn child_stored_session(entries: &[StoredTraceEvent]) -> StoredSession {
     let mut initial_messages = Vec::new();
     let mut events = Vec::new();
     for entry in entries {
-        let TracePayload::ChildAgent { call_id, event } = &entry.event().payload else {
-            continue;
-        };
-        if call_id != DELEGATE_CALL {
+        if entry.event().child_call_id() != Some(DELEGATE_CALL) {
             continue;
         }
-        if let AgentEvent::SessionStarted { messages, .. } = event {
+        let Some(event) = entry.event().legacy_agent_event() else {
+            continue;
+        };
+        if let AgentEvent::SessionStarted { messages, .. } = &event {
             initial_messages = messages.clone();
         }
         events.push(RecordedEvent::new(entry.seq(), event.clone()));
@@ -404,9 +401,9 @@ fn a_cancelled_parent_during_a_child_model_round_closes_the_bracket() {
             tool_errors,
             ..
         } => {
-            assert_eq!(*reason, SessionEndReason::Cancelled);
+            assert_eq!(reason, SessionEndReason::Cancelled);
             assert_eq!(
-                (*rounds, *tool_calls, *tool_errors),
+                (rounds, tool_calls, tool_errors),
                 (0, 0, 0),
                 "an interrupted model round has no finished evidence"
             );
@@ -496,9 +493,9 @@ fn a_cancelled_parent_during_child_tool_execution_counts_the_started_call() {
             tool_errors,
             ..
         } => {
-            assert_eq!(*reason, SessionEndReason::Cancelled);
+            assert_eq!(reason, SessionEndReason::Cancelled);
             assert_eq!(
-                (*rounds, *tool_calls, *tool_errors),
+                (rounds, tool_calls, tool_errors),
                 (1, 1, 0),
                 "the finished round and the in-flight tool call are evidence"
             );
@@ -579,12 +576,12 @@ fn a_failed_parent_after_a_dropped_child_closes_the_bracket() {
             ..
         } => {
             assert_eq!(
-                *reason,
+                reason,
                 SessionEndReason::Cancelled,
                 "a dropped child has no recorded terminal; the journal must not pretend it errored"
             );
             assert_eq!(
-                (*rounds, *tool_calls, *tool_errors),
+                (rounds, tool_calls, tool_errors),
                 (0, 0, 0),
                 "an interrupted model round has no finished evidence"
             );

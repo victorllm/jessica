@@ -7,6 +7,8 @@ edition = "2024"
 jessica-core = { path = "../jessica-core" }
 # Task 4.1: append-only event storage in SQLite.
 rusqlite = { workspace = true }
+# Skill-job event payloads implement the jessica-core EventData serde contract.
+serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 # Task 5.1.2: the Embedder trait is async so a future HTTP or local model

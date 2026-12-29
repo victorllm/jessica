@@ -15,8 +15,10 @@
 //! readable and reports `closed = false`; it is never silently upgraded to a
 //! complete trace.
 
+#![allow(deprecated)]
 use std::collections::BTreeMap;
 
+use jessica_core::event::LegacyMirrorPolicy;
 use jessica_core::trace::{
     MIN_SUPPORTED_TRACE_SCHEMA_VERSION, TRACE_SCHEMA_VERSION, TraceEvent, TracePayload, TurnId,
     is_supported_trace_schema_version,
@@ -820,6 +822,7 @@ pub(crate) fn load_trace_turn(
                 }
                 TracePayload::Agent { .. }
                 | TracePayload::ChildAgent { .. }
+                | TracePayload::Event { .. }
                 | TracePayload::Gap { .. } => {}
             }
 
@@ -972,7 +975,8 @@ pub fn verify_exported_trace(
             TracePayload::Agent { event } | TracePayload::ChildAgent { event, .. } => {
                 Some(event_type_tag(event))
             }
-            TracePayload::Gap { .. }
+            TracePayload::Event { .. }
+            | TracePayload::Gap { .. }
             | TracePayload::TurnStarted { .. }
             | TracePayload::TurnEnded { .. } => None,
         };
@@ -1156,7 +1160,8 @@ fn chain_entry(event: &StoredTraceEvent) -> Result<ChainEntry<'_>, EventStoreErr
         TracePayload::Agent { event } | TracePayload::ChildAgent { event, .. } => {
             Some(event_type_tag(event))
         }
-        TracePayload::Gap { .. }
+        TracePayload::Event { .. }
+        | TracePayload::Gap { .. }
         | TracePayload::TurnStarted { .. }
         | TracePayload::TurnEnded { .. } => None,
     };
@@ -1344,6 +1349,42 @@ fn validate_envelope(trace: &TraceEvent) -> Result<(), EventStoreError> {
                 ));
             }
         }
+        TracePayload::Event {
+            event_kind,
+            version,
+            ..
+        } => {
+            if event_kind.as_str().is_empty() {
+                return Err(invalid_error(
+                    &turn_id,
+                    0,
+                    "a generic event payload must name its event kind",
+                ));
+            }
+            if *version == 0 {
+                return Err(invalid_error(
+                    &turn_id,
+                    0,
+                    "a generic event payload version must be non-zero",
+                ));
+            }
+            if let Some(parent_call_id) = &trace.parent_call_id {
+                if parent_call_id.is_empty() {
+                    return Err(invalid_error(
+                        &turn_id,
+                        0,
+                        "a child event must name its parent tool call",
+                    ));
+                }
+                if trace.attempt.is_none() || trace.session_id.is_none() {
+                    return Err(invalid_error(
+                        &turn_id,
+                        0,
+                        "a child event must be attributed to an attempt and session",
+                    ));
+                }
+            }
+        }
         TracePayload::Gap { skipped, .. } => {
             if *skipped == 0 {
                 return Err(invalid_error(
@@ -1353,6 +1394,18 @@ fn validate_envelope(trace: &TraceEvent) -> Result<(), EventStoreError> {
                 ));
             }
         }
+    }
+    if trace.parent_call_id.is_some()
+        && !matches!(
+            trace.payload,
+            TracePayload::Event { .. } | TracePayload::ChildAgent { .. }
+        )
+    {
+        return Err(invalid_error(
+            &turn_id,
+            0,
+            "only child event payloads may name a parent tool call",
+        ));
     }
     Ok(())
 }
@@ -1424,10 +1477,71 @@ fn validate_legacy_mirror(
             0,
             "a child-agent payload must be trace-only",
         )),
+        (TracePayload::Event { .. }, Some((session_id, legacy_event))) => {
+            if trace.parent_call_id.is_some() {
+                return Err(invalid_error(
+                    &turn_id,
+                    0,
+                    "a child event payload must be trace-only",
+                ));
+            }
+            if Some(session_id) != trace.session_id.as_ref() {
+                return Err(invalid_error(
+                    &turn_id,
+                    0,
+                    "the legacy session does not match the trace envelope",
+                ));
+            }
+            let Some(legacy_payload) = trace.payload.event_payload() else {
+                return Err(invalid_error(
+                    &turn_id,
+                    0,
+                    "a generic event payload with no event body cannot mirror a legacy event",
+                ));
+            };
+            if legacy_payload.legacy_mirror_policy() == LegacyMirrorPolicy::Forbidden {
+                return Err(invalid_error(
+                    &turn_id,
+                    0,
+                    "this domain event must be trace-only",
+                ));
+            }
+            match legacy_payload.to_legacy_agent_event() {
+                Some(event) if event == *legacy_event => Ok(()),
+                Some(_) => Err(invalid_error(
+                    &turn_id,
+                    0,
+                    "the legacy event does not match the generic event payload",
+                )),
+                None => Err(invalid_error(
+                    &turn_id,
+                    0,
+                    "only a legacy-compatible event may mirror into the legacy log",
+                )),
+            }
+        }
+        (TracePayload::Event { .. }, None) => {
+            if trace.parent_call_id.is_some() {
+                return Ok(());
+            }
+            let Some(payload) = trace.payload.event_payload() else {
+                return Ok(());
+            };
+            if payload.legacy_mirror_policy() == LegacyMirrorPolicy::Required
+                && trace.session_id.is_some()
+            {
+                return Err(invalid_error(
+                    &turn_id,
+                    0,
+                    "a session-scoped event with a required legacy mirror must be mirrored",
+                ));
+            }
+            Ok(())
+        }
         (_, Some(_)) => Err(invalid_error(
             &turn_id,
             0,
-            "only agent payloads may mirror a legacy event",
+            "only agent or generic event payloads may mirror a legacy event",
         )),
         (_, None) => Ok(()),
     }
@@ -1450,7 +1564,8 @@ fn prepare_traced_write<'a>(
         TracePayload::Agent { event } | TracePayload::ChildAgent { event, .. } => {
             Some(event_type_tag(event))
         }
-        TracePayload::Gap { .. }
+        TracePayload::Event { .. }
+        | TracePayload::Gap { .. }
         | TracePayload::TurnStarted { .. }
         | TracePayload::TurnEnded { .. } => None,
     };

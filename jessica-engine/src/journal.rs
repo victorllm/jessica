@@ -15,12 +15,16 @@
 //! its ordinary broadcast channel, and a pump lag keeps the pre-existing
 //! warn-and-continue or silent-failure behaviour.
 
+#![allow(deprecated)]
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, MutexGuard};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use jessica_core::event::{
+    EventAttribution, EventEnvelope, EventPayload, LegacyEventRouting, LegacyMirrorPolicy,
+};
 use jessica_core::events::{EventSink, EventSinkError};
 use jessica_core::trace::{TraceEvent, TracePayload, TraceTurnMode, TurnId};
 use jessica_core::types::{AgentEvent, Message, SessionEndReason, SessionId};
@@ -462,6 +466,14 @@ fn estimate_trace_bytes(trace: &TraceEvent, legacy: Option<&(SessionId, AgentEve
             .iter()
             .map(estimate_message_bytes)
             .fold(0usize, usize::saturating_add),
+        TracePayload::Event {
+            event_kind,
+            payload,
+            ..
+        } => event_kind
+            .as_str()
+            .len()
+            .saturating_add(payload.to_string().len()),
         TracePayload::TurnEnded { .. } | TracePayload::Gap { .. } => 0,
     };
     let legacy_bytes = legacy.map_or(0, |(session_id, event)| {
@@ -473,6 +485,18 @@ fn estimate_trace_bytes(trace: &TraceEvent, legacy: Option<&(SessionId, AgentEve
     ENVELOPE
         .saturating_add(payload)
         .saturating_add(legacy_bytes)
+}
+
+/// Encodes one legacy agent event into the unified v5 trace payload.
+fn trace_event_for_agent(
+    turn_id: TurnId,
+    attempt: Option<u32>,
+    session_id: Option<SessionId>,
+    event: &AgentEvent,
+) -> Result<TraceEvent, String> {
+    let payload =
+        TracePayload::from_agent_event(event.clone()).map_err(|error| error.to_string())?;
+    Ok(TraceEvent::new(turn_id, attempt, session_id, payload))
 }
 
 /// Byte and lifecycle state for the bounded journal admission budget.
@@ -887,22 +911,11 @@ impl TurnJournal {
             session_id: session_id.clone(),
             reason,
         };
-        let started_trace = TraceEvent::new(
-            turn_id.clone(),
-            None,
-            Some(session_id.clone()),
-            TracePayload::Agent {
-                event: started.clone(),
-            },
-        );
-        let ended_trace = TraceEvent::new(
-            turn_id,
-            None,
-            Some(session_id.clone()),
-            TracePayload::Agent {
-                event: ended.clone(),
-            },
-        );
+        let started_trace =
+            trace_event_for_agent(turn_id.clone(), None, Some(session_id.clone()), &started)
+                .map_err(integrity)?;
+        let ended_trace = trace_event_for_agent(turn_id, None, Some(session_id.clone()), &ended)
+            .map_err(integrity)?;
 
         self.send_trace_ack(started_trace, Some((session_id.clone(), started)))
             .await?;
@@ -1277,29 +1290,34 @@ impl TurnJournal {
             }
         }
 
-        Ok(Some(TraceEvent::new(
+        let trace = trace_event_for_agent(
             turn_id,
             Some(bracket.parent.attempt),
             Some(child_session_id.clone()),
-            TracePayload::ChildAgent {
-                call_id: call_id.to_owned(),
-                event: event.clone(),
-            },
-        )))
+            event,
+        )?;
+        Ok(Some(trace.with_parent_call_id(call_id.to_owned())))
     }
 
     /// Builds the trace envelope and legacy mirror for one event.
+    ///
+    /// Lifecycle routing comes from the legacy compatibility descriptor rather
+    /// than a second match over every [`AgentEvent`] variant. New domain
+    /// events bypass this method through [`TurnJournal::record_event_envelope`]
+    /// and therefore never grow the center of the journal.
     fn prepare_event(&self, event: &AgentEvent) -> Result<Option<PreparedEvent>, String> {
+        event.validate_legacy_payload()?;
+        let routing = event.legacy_routing();
         let mut state = self.lock_state();
         // A duplicate parent-side end for a bracket the journal already
         // synthesized is dropped, even after the turn closed: the runtime may
         // lose the cancellation race, but the trace must not gain a second
         // terminal.
-        if let AgentEvent::ChildSessionEnded {
+        if let LegacyEventRouting::ChildEnded {
             child_session_id,
             call_id,
             ..
-        } = event
+        } = &routing
             && state.children.iter().any(|((_, child, call), bracket)| {
                 child == child_session_id && call == call_id && bracket.synthesized
             })
@@ -1325,33 +1343,23 @@ impl TurnJournal {
             .clone()
             .ok_or_else(|| "an event arrived before the turn trace started".to_owned())?;
 
-        match event {
-            AgentEvent::AcceptanceFailed { attempt, .. } => {
-                if *attempt == 0 {
-                    return Err("an acceptance failure reported attempt zero".to_owned());
-                }
-                let session_id = state.attempts.get(attempt).cloned().ok_or_else(|| {
+        match routing {
+            LegacyEventRouting::AcceptanceFailure { attempt } => {
+                let session_id = state.attempts.get(&attempt).cloned().ok_or_else(|| {
                     format!("acceptance failure for attempt {attempt} has no attributed session")
                 })?;
                 Ok(Some(PreparedEvent {
                     before: Vec::new(),
-                    trace: TraceEvent::new(
-                        turn_id,
-                        Some(*attempt),
-                        Some(session_id),
-                        TracePayload::Agent {
-                            event: event.clone(),
-                        },
-                    ),
+                    trace: trace_event_for_agent(turn_id, Some(attempt), Some(session_id), event)?,
                     legacy: None,
                 }))
             }
-            AgentEvent::SessionStarted { session_id, .. } => {
-                let attempt = attempt_for_session(&state, session_id).ok_or_else(|| {
+            LegacyEventRouting::SessionStarted { session_id } => {
+                let attempt = attempt_for_session(&state, &session_id).ok_or_else(|| {
                     format!("session `{session_id}` started without an attributed attempt")
                 })?;
                 if let Some(current) = &state.current
-                    && current.session_id != *session_id
+                    && current.session_id != session_id
                 {
                     return Err(format!(
                         "session `{session_id}` started while `{}` was active",
@@ -1364,23 +1372,21 @@ impl TurnJournal {
                 });
                 Ok(Some(PreparedEvent {
                     before: Vec::new(),
-                    trace: TraceEvent::new(
+                    trace: trace_event_for_agent(
                         turn_id,
                         Some(attempt),
                         Some(session_id.clone()),
-                        TracePayload::Agent {
-                            event: event.clone(),
-                        },
-                    ),
-                    legacy: Some((session_id.clone(), event.clone())),
+                        event,
+                    )?,
+                    legacy: Some((session_id, event.clone())),
                 }))
             }
-            AgentEvent::SessionEnded { session_id, .. } => {
-                let attempt = attempt_for_session(&state, session_id).ok_or_else(|| {
+            LegacyEventRouting::SessionEnded { session_id } => {
+                let attempt = attempt_for_session(&state, &session_id).ok_or_else(|| {
                     format!("session `{session_id}` ended without an attributed attempt")
                 })?;
                 if let Some(current) = &state.current
-                    && current.session_id != *session_id
+                    && current.session_id != session_id
                 {
                     return Err(format!(
                         "session `{session_id}` ended while `{}` was active",
@@ -1392,7 +1398,7 @@ impl TurnJournal {
                     .iter()
                     .filter(|(_, bracket)| {
                         bracket.parent.attempt == attempt
-                            && bracket.parent.session_id == *session_id
+                            && bracket.parent.session_id == session_id
                             && !bracket.parent_ended
                     })
                     .map(|(key, bracket)| (bracket.started_ordinal, key.clone()))
@@ -1410,84 +1416,27 @@ impl TurnJournal {
                         let synthesized = bracket.synthesized_end(&key.1, &key.2);
                         bracket.parent_ended = true;
                         bracket.synthesized = true;
-                        before.push(TraceEvent::new(
+                        before.push(trace_event_for_agent(
                             turn_id.clone(),
                             Some(attempt),
                             Some(session_id.clone()),
-                            TracePayload::Agent { event: synthesized },
-                        ));
+                            &synthesized,
+                        )?);
                     }
                 }
                 state.current = None;
                 Ok(Some(PreparedEvent {
                     before,
-                    trace: TraceEvent::new(
+                    trace: trace_event_for_agent(
                         turn_id,
                         Some(attempt),
                         Some(session_id.clone()),
-                        TracePayload::Agent {
-                            event: event.clone(),
-                        },
-                    ),
-                    legacy: Some((session_id.clone(), event.clone())),
+                        event,
+                    )?,
+                    legacy: Some((session_id, event.clone())),
                 }))
             }
-            // Audit facts describe work whose observable effects already reach
-            // the legacy log through the surrounding tool events. Replay does
-            // not re-run permission gates or child sessions, so mirroring these
-            // would make the legacy stream impossible to reproduce exactly.
-            AgentEvent::PermissionDecided { .. } => {
-                let current = state
-                    .current
-                    .clone()
-                    .ok_or_else(|| "an event arrived with no active session".to_owned())?;
-                Ok(Some(PreparedEvent {
-                    before: Vec::new(),
-                    trace: TraceEvent::new(
-                        turn_id,
-                        Some(current.attempt),
-                        Some(current.session_id),
-                        TracePayload::Agent {
-                            event: event.clone(),
-                        },
-                    ),
-                    legacy: None,
-                }))
-            }
-            AgentEvent::ContextCompressed {
-                provider_call,
-                range_start,
-                range_end,
-                ..
-            } => {
-                if *provider_call == 0 {
-                    return Err(
-                        "context-compression evidence reported provider call zero".to_owned()
-                    );
-                }
-                if range_start >= range_end {
-                    return Err(
-                        "context-compression evidence reported an empty replaced range".to_owned(),
-                    );
-                }
-                let current = state
-                    .current
-                    .clone()
-                    .ok_or_else(|| "an event arrived with no active session".to_owned())?;
-                Ok(Some(PreparedEvent {
-                    before: Vec::new(),
-                    trace: TraceEvent::new(
-                        turn_id,
-                        Some(current.attempt),
-                        Some(current.session_id),
-                        TracePayload::Agent {
-                            event: event.clone(),
-                        },
-                    ),
-                    legacy: None,
-                }))
-            }
-            AgentEvent::ChildSessionStarted {
+            LegacyEventRouting::ChildStarted {
                 child_session_id,
                 call_id,
             } => {
@@ -1521,22 +1470,19 @@ impl TurnJournal {
                 );
                 Ok(Some(PreparedEvent {
                     before: Vec::new(),
-                    trace: TraceEvent::new(
+                    trace: trace_event_for_agent(
                         turn_id,
                         Some(current.attempt),
                         Some(current.session_id),
-                        TracePayload::Agent {
-                            event: event.clone(),
-                        },
-                    ),
+                        event,
+                    )?,
                     legacy: None,
                 }))
             }
-            AgentEvent::ChildSessionEnded {
+            LegacyEventRouting::ChildEnded {
                 child_session_id,
                 call_id,
                 reason,
-                ..
             } => {
                 let current = state
                     .current
@@ -1571,7 +1517,7 @@ impl TurnJournal {
                 // a child `session_ended`.
                 if bracket.trajectory_started
                     && !bracket.trajectory_ended
-                    && *reason != SessionEndReason::Cancelled
+                    && reason != SessionEndReason::Cancelled
                 {
                     return Err(format!(
                         "child session `{child_session_id}` for call `{call_id}` ended without \
@@ -1579,34 +1525,48 @@ impl TurnJournal {
                     ));
                 }
                 bracket.parent_ended = true;
+                let parent_attempt = bracket.parent.attempt;
+                let parent_session = bracket.parent.session_id.clone();
                 Ok(Some(PreparedEvent {
                     before: Vec::new(),
-                    trace: TraceEvent::new(
+                    trace: trace_event_for_agent(
                         turn_id,
-                        Some(bracket.parent.attempt),
-                        Some(bracket.parent.session_id.clone()),
-                        TracePayload::Agent {
-                            event: event.clone(),
-                        },
-                    ),
+                        Some(parent_attempt),
+                        Some(parent_session),
+                        event,
+                    )?,
                     legacy: None,
                 }))
             }
-            _ => {
+            LegacyEventRouting::TraceOnlyCurrent => {
                 let current = state
                     .current
                     .clone()
                     .ok_or_else(|| "an event arrived with no active session".to_owned())?;
                 Ok(Some(PreparedEvent {
                     before: Vec::new(),
-                    trace: TraceEvent::new(
+                    trace: trace_event_for_agent(
+                        turn_id,
+                        Some(current.attempt),
+                        Some(current.session_id),
+                        event,
+                    )?,
+                    legacy: None,
+                }))
+            }
+            LegacyEventRouting::Current => {
+                let current = state
+                    .current
+                    .clone()
+                    .ok_or_else(|| "an event arrived with no active session".to_owned())?;
+                Ok(Some(PreparedEvent {
+                    before: Vec::new(),
+                    trace: trace_event_for_agent(
                         turn_id,
                         Some(current.attempt),
                         Some(current.session_id.clone()),
-                        TracePayload::Agent {
-                            event: event.clone(),
-                        },
-                    ),
+                        event,
+                    )?,
                     legacy: Some((current.session_id, event.clone())),
                 }))
             }
@@ -1658,12 +1618,20 @@ impl TurnJournal {
         &self,
         event: &AgentEvent,
     ) -> Result<Option<CommandReservation<'_>>, RecorderError> {
+        let control = is_control_event(event);
+        let estimated_bytes = estimate_agent_event_bytes(event).saturating_add(256);
+        self.reserve_bytes(estimated_bytes, control).await
+    }
+
+    /// Reserves queue, byte-budget, and channel capacity for one trace record.
+    async fn reserve_bytes(
+        &self,
+        estimated_bytes: usize,
+        control: bool,
+    ) -> Result<Option<CommandReservation<'_>>, RecorderError> {
         let Some(sender) = &self.sender else {
             return Ok(None);
         };
-        let control = is_control_event(event);
-        let estimated_bytes = estimate_agent_event_bytes(event).saturating_add(256);
-
         let slot = if control {
             None
         } else {
@@ -1699,6 +1667,193 @@ impl TurnJournal {
                 Err(integrity(cause))
             }
         }
+    }
+
+    /// Records one explicitly attributed domain event in the active turn trace.
+    ///
+    /// This is the generic path for events outside the closed runtime
+    /// vocabulary. It validates the attribution against the active turn,
+    /// attempt map, and open child brackets, then writes a v5
+    /// [`TracePayload::Event`] without consulting the legacy event-variant
+    /// router. The call awaits durability so callers can treat receipt as an
+    /// ordering barrier.
+    pub async fn record_event_envelope(
+        &self,
+        envelope: EventEnvelope,
+    ) -> Result<(), RecorderError> {
+        if !self.enabled {
+            return Ok(());
+        }
+        let EventEnvelope {
+            attribution,
+            payload,
+        } = envelope;
+        let EventPayload::Domain(domain) = payload else {
+            return Err(integrity(
+                "runtime events must use the agent event sink, not the domain envelope path",
+            ));
+        };
+        if domain.kind.is_runtime() {
+            return Err(integrity(
+                "the reserved `runtime.` namespace cannot be emitted as a domain event",
+            ));
+        }
+        domain.kind.validate().map_err(integrity)?;
+        if domain.version == 0 {
+            return Err(integrity("a domain event version must be non-zero"));
+        }
+
+        let (turn_id, attempt, session_id, parent_call_id) = {
+            let state = self.lock_state();
+            if let Some(cause) = &state.failure {
+                return Err(integrity(cause));
+            }
+            if state.writes_stopped {
+                return Err(integrity("trace writes have stopped"));
+            }
+            if state.closed {
+                return Err(integrity("the turn trace is already closed"));
+            }
+            let active_turn = state
+                .turn_id
+                .clone()
+                .ok_or_else(|| integrity("a domain event arrived before the turn trace started"))?;
+            let attributed_turn = attribution.turn_id().cloned().ok_or_else(|| {
+                integrity("a work-stream event cannot be recorded in a turn trace")
+            })?;
+            if attributed_turn != active_turn {
+                return Err(integrity(format!(
+                    "domain event attributed to turn `{attributed_turn}` while `{active_turn}` is active"
+                )));
+            }
+            match &attribution {
+                EventAttribution::Turn { .. } => (active_turn, None, None, None),
+                EventAttribution::Attempt {
+                    attempt,
+                    session_id,
+                    ..
+                } => {
+                    if *attempt == 0 {
+                        return Err(integrity("domain event attempts start at one"));
+                    }
+                    match state.attempts.get(attempt) {
+                        Some(expected) if expected == session_id => {}
+                        Some(expected) => {
+                            return Err(integrity(format!(
+                                "domain event attempt {attempt} names session `{session_id}` but was attributed to `{expected}`"
+                            )));
+                        }
+                        None => {
+                            return Err(integrity(format!(
+                                "domain event attempt {attempt} has no attributed session"
+                            )));
+                        }
+                    }
+                    (active_turn, Some(*attempt), Some(session_id.clone()), None)
+                }
+                EventAttribution::Child {
+                    attempt,
+                    parent_call_id,
+                    session_id,
+                    ..
+                } => {
+                    if *attempt == 0 {
+                        return Err(integrity("domain event attempts start at one"));
+                    }
+                    if parent_call_id.is_empty() {
+                        return Err(integrity(
+                            "a child domain event must name its parent tool call",
+                        ));
+                    }
+                    let key = (*attempt, session_id.clone(), parent_call_id.clone());
+                    let Some(bracket) = state.children.get(&key) else {
+                        return Err(integrity(format!(
+                            "child domain event for session `{session_id}` has no open bracket"
+                        )));
+                    };
+                    if bracket.parent_ended {
+                        return Err(integrity(format!(
+                            "child domain event for session `{session_id}` arrived after its bracket ended"
+                        )));
+                    }
+                    (
+                        active_turn,
+                        Some(*attempt),
+                        Some(session_id.clone()),
+                        Some(parent_call_id.clone()),
+                    )
+                }
+                EventAttribution::Work { .. } => {
+                    return Err(integrity(
+                        "work-stream events are not part of the turn trace",
+                    ));
+                }
+            }
+        };
+
+        let event_kind = domain.kind.clone();
+        let event_version = domain.version;
+        let event_body = domain.payload.clone();
+        let payload = EventPayload::Domain(domain);
+        let policy = payload.legacy_mirror_policy();
+        let legacy = match (&attribution, &session_id) {
+            (EventAttribution::Child { .. }, _) => {
+                if policy == LegacyMirrorPolicy::Required {
+                    return Err(integrity(
+                        "a child domain event cannot require a legacy mirror",
+                    ));
+                }
+                None
+            }
+            (_, Some(session)) => match policy {
+                LegacyMirrorPolicy::Required => {
+                    let event = payload.to_legacy_agent_event().ok_or_else(|| {
+                        integrity(
+                            "domain event requires a legacy mirror but has no legacy projection",
+                        )
+                    })?;
+                    Some((session.clone(), event))
+                }
+                LegacyMirrorPolicy::Optional => payload
+                    .to_legacy_agent_event()
+                    .map(|event| (session.clone(), event)),
+                LegacyMirrorPolicy::Forbidden => None,
+            },
+            (_, None) => {
+                if policy == LegacyMirrorPolicy::Required {
+                    return Err(integrity(
+                        "a session-scoped legacy mirror requires session attribution",
+                    ));
+                }
+                None
+            }
+        };
+
+        let mut trace = TraceEvent::new(
+            turn_id,
+            attempt,
+            session_id,
+            TracePayload::Event {
+                event_kind,
+                version: event_version,
+                payload: event_body,
+            },
+        );
+        if let Some(parent_call_id) = parent_call_id {
+            trace = trace.with_parent_call_id(parent_call_id);
+        }
+
+        let estimated_bytes = estimate_trace_bytes(&trace, legacy.as_ref());
+        let Some(reservation) = self.reserve_bytes(estimated_bytes, false).await? else {
+            return Ok(());
+        };
+        let (ack, receiver) = oneshot::channel();
+        reservation.send(JournalCommand::Trace {
+            trace: Box::new(trace),
+            legacy: legacy.map(Box::new),
+            ack: Some(ack),
+        });
+        self.await_ack(receiver).await
     }
 
     /// Waits for a writer acknowledgement with a bounded timeout.
@@ -2126,7 +2281,8 @@ mod tests {
                 });
             }
             if self.block_agents.load(Ordering::SeqCst)
-                && matches!(trace.payload, TracePayload::Agent { .. })
+                && trace.child_call_id().is_none()
+                && trace.legacy_agent_event().is_some()
             {
                 self.entered.notify_one();
                 self.gate.notified().await;
@@ -2307,8 +2463,8 @@ mod tests {
         let payloads: Vec<&TracePayload> =
             records.iter().map(|(trace, _)| &trace.payload).collect();
         assert!(matches!(payloads[0], TracePayload::TurnStarted { .. }));
-        assert!(matches!(payloads[1], TracePayload::Agent { .. }));
-        assert!(matches!(payloads[5], TracePayload::Agent { .. }));
+        assert!(records[1].0.legacy_agent_event().is_some());
+        assert!(records[5].0.legacy_agent_event().is_some());
         assert_eq!(
             records.len(),
             11,
@@ -2484,12 +2640,9 @@ mod tests {
         let deltas = records
             .iter()
             .filter(|(trace, _)| {
-                matches!(
-                    trace.payload,
-                    TracePayload::Agent {
-                        event: AgentEvent::ModelDelta { .. }
-                    }
-                )
+                trace
+                    .legacy_agent_event()
+                    .is_some_and(|event| matches!(event, AgentEvent::ModelDelta { .. }))
             })
             .count();
         assert_eq!(deltas, 6, "every queued delta must reach the writer");
@@ -2703,12 +2856,9 @@ mod tests {
         let tails = records
             .iter()
             .filter(|(trace, _)| {
-                matches!(
-                    trace.payload,
-                    TracePayload::Agent {
-                        event: AgentEvent::ModelDelta { .. }
-                    }
-                )
+                trace
+                    .legacy_agent_event()
+                    .is_some_and(|event| matches!(event, AgentEvent::ModelDelta { .. }))
             })
             .count();
         assert_eq!(tails, 3, "all three post-gap deltas must be recorded");
@@ -2829,28 +2979,25 @@ mod tests {
             records[1].1.is_some(),
             "session_started keeps its legacy mirror"
         );
-        let audit_payloads = [
-            &records[2].0.payload,
-            &records[3].0.payload,
-            &records[4].0.payload,
-        ];
+        let audit_events: Vec<AgentEvent> = records[2..5]
+            .iter()
+            .map(|(trace, _)| {
+                trace
+                    .legacy_agent_event()
+                    .expect("trace-only audit events keep a legacy projection")
+            })
+            .collect();
         assert!(matches!(
-            audit_payloads[0],
-            TracePayload::Agent {
-                event: AgentEvent::PermissionDecided { .. }
-            }
+            audit_events[0],
+            AgentEvent::PermissionDecided { .. }
         ));
         assert!(matches!(
-            audit_payloads[1],
-            TracePayload::Agent {
-                event: AgentEvent::ChildSessionStarted { .. }
-            }
+            audit_events[1],
+            AgentEvent::ChildSessionStarted { .. }
         ));
         assert!(matches!(
-            audit_payloads[2],
-            TracePayload::Agent {
-                event: AgentEvent::ChildSessionEnded { .. }
-            }
+            audit_events[2],
+            AgentEvent::ChildSessionEnded { .. }
         ));
         for record in &records[2..5] {
             assert!(
@@ -3014,22 +3161,16 @@ mod tests {
             "turn, parent lifecycle pairs, seven child facts, turn end: {records:?}"
         );
         assert!(matches!(
-            records[1].0.payload,
-            TracePayload::Agent {
-                event: AgentEvent::SessionStarted { .. }
-            }
+            records[1].0.legacy_agent_event(),
+            Some(AgentEvent::SessionStarted { .. })
         ));
         assert!(matches!(
-            records[2].0.payload,
-            TracePayload::Agent {
-                event: AgentEvent::ChildSessionStarted { .. }
-            }
+            records[2].0.legacy_agent_event(),
+            Some(AgentEvent::ChildSessionStarted { .. })
         ));
         assert!(matches!(
-            records[10].0.payload,
-            TracePayload::Agent {
-                event: AgentEvent::ChildSessionEnded { .. }
-            }
+            records[10].0.legacy_agent_event(),
+            Some(AgentEvent::ChildSessionEnded { .. })
         ));
         assert!(
             records[2].1.is_none() && records[10].1.is_none(),
@@ -3038,15 +3179,6 @@ mod tests {
         assert_eq!(records[2].0.session_id.as_ref(), Some(&parent));
         assert_eq!(records[10].0.session_id.as_ref(), Some(&parent));
 
-        let child_events = [
-            &records[3].0.payload,
-            &records[4].0.payload,
-            &records[5].0.payload,
-            &records[6].0.payload,
-            &records[7].0.payload,
-            &records[8].0.payload,
-            &records[9].0.payload,
-        ];
         let expected = [
             "session_started",
             "round_started",
@@ -3056,15 +3188,16 @@ mod tests {
             "tool_call_finished",
             "session_ended",
         ];
-        for (index, (payload, expected)) in child_events.iter().zip(expected).enumerate() {
-            let TracePayload::ChildAgent { call_id, event } = payload else {
-                panic!("record {} must be child evidence: {payload:?}", index + 3);
-            };
-            assert_eq!(call_id, "parent-call");
+        for (index, expected) in expected.iter().enumerate() {
+            let trace = &records[index + 3].0;
+            assert_eq!(trace.child_call_id(), Some("parent-call"));
+            let event = trace
+                .legacy_agent_event()
+                .unwrap_or_else(|| panic!("record {} must be child evidence", index + 3));
             let encoded = serde_json::to_value(event).expect("child evidence serializes");
             assert_eq!(encoded["type"], serde_json::json!(expected));
-            assert_eq!(records[index + 3].0.attempt, Some(1));
-            assert_eq!(records[index + 3].0.session_id.as_ref(), Some(&child));
+            assert_eq!(trace.attempt, Some(1));
+            assert_eq!(trace.session_id.as_ref(), Some(&child));
             assert!(
                 records[index + 3].1.is_none(),
                 "child evidence never enters the legacy log"
@@ -3103,7 +3236,7 @@ mod tests {
             !recorder
                 .records()
                 .iter()
-                .any(|(trace, _)| matches!(trace.payload, TracePayload::ChildAgent { .. })),
+                .any(|(trace, _)| trace.child_call_id().is_some()),
             "no evidence may be written for an unknown child"
         );
         journal.shutdown();
@@ -3350,13 +3483,11 @@ mod tests {
         assert_eq!(trace.attempt, Some(1));
         assert_eq!(trace.session_id.as_ref(), Some(&session));
         assert!(matches!(
-            trace.payload,
-            TracePayload::Agent {
-                event: AgentEvent::ContextCompressed {
-                    provider_call: 1,
-                    ..
-                }
-            }
+            trace.legacy_agent_event(),
+            Some(AgentEvent::ContextCompressed {
+                provider_call: 1,
+                ..
+            })
         ));
         assert!(
             records[2].1.is_none(),
@@ -3459,7 +3590,7 @@ mod tests {
         assert_eq!(
             records
                 .iter()
-                .filter(|(trace, _)| matches!(trace.payload, TracePayload::ChildAgent { .. }))
+                .filter(|(trace, _)| trace.child_call_id().is_some())
                 .count(),
             2,
             "only the observed child prefix is evidence"
@@ -3579,10 +3710,8 @@ mod tests {
             .iter()
             .filter(|(trace, _)| {
                 matches!(
-                    trace.payload,
-                    TracePayload::Agent {
-                        event: AgentEvent::ChildSessionStarted { .. }
-                    }
+                    trace.legacy_agent_event(),
+                    Some(AgentEvent::ChildSessionStarted { .. })
                 )
             })
             .count();
@@ -3590,10 +3719,8 @@ mod tests {
             .iter()
             .filter(|(trace, _)| {
                 matches!(
-                    trace.payload,
-                    TracePayload::Agent {
-                        event: AgentEvent::ChildSessionEnded { .. }
-                    }
+                    trace.legacy_agent_event(),
+                    Some(AgentEvent::ChildSessionEnded { .. })
                 )
             })
             .count();
@@ -3650,10 +3777,8 @@ mod tests {
             .iter()
             .position(|(trace, _)| {
                 matches!(
-                    trace.payload,
-                    TracePayload::Agent {
-                        event: AgentEvent::SessionEnded { .. }
-                    }
+                    trace.legacy_agent_event(),
+                    Some(AgentEvent::SessionEnded { .. })
                 )
             })
             .expect("the parent session end must be recorded");
@@ -3671,14 +3796,19 @@ mod tests {
         records
             .iter()
             .enumerate()
-            .find_map(|(index, (trace, _))| match &trace.payload {
-                TracePayload::Agent {
-                    event:
-                        event @ AgentEvent::ChildSessionEnded {
+            .find_map(|(index, (trace, _))| {
+                if trace.child_call_id().is_some() {
+                    return None;
+                }
+                match trace.legacy_agent_event() {
+                    Some(event) => match &event {
+                        AgentEvent::ChildSessionEnded {
                             call_id: recorded, ..
-                        },
-                } if recorded == call_id => Some((index, trace.clone(), event.clone())),
-                _ => None,
+                        } if recorded == call_id => Some((index, trace.clone(), event)),
+                        _ => None,
+                    },
+                    None => None,
+                }
             })
             .expect("a parent-side child terminal must be recorded")
     }
@@ -3760,13 +3890,11 @@ mod tests {
             .iter()
             .position(|(trace, _)| {
                 matches!(
-                    &trace.payload,
-                    TracePayload::Agent {
-                        event: AgentEvent::SessionEnded {
-                            session_id,
-                            reason: SessionEndReason::Cancelled,
-                        }
-                    } if *session_id == parent
+                    trace.legacy_agent_event(),
+                    Some(AgentEvent::SessionEnded {
+                        session_id,
+                        reason: SessionEndReason::Cancelled,
+                    }) if session_id == parent
                 )
             })
             .expect("the parent terminal event");
@@ -3813,20 +3941,22 @@ mod tests {
         let records = recorder.records();
         let ends: Vec<(String, SessionId)> = records
             .iter()
-            .filter_map(|(trace, _)| match &trace.payload {
-                TracePayload::Agent {
-                    event:
-                        AgentEvent::ChildSessionEnded {
-                            child_session_id,
-                            call_id,
-                            reason,
-                            ..
-                        },
-                } => {
-                    assert_eq!(*reason, SessionEndReason::Cancelled);
-                    Some((call_id.clone(), child_session_id.clone()))
+            .filter_map(|(trace, _)| {
+                if trace.child_call_id().is_some() {
+                    return None;
                 }
-                _ => None,
+                match trace.legacy_agent_event() {
+                    Some(AgentEvent::ChildSessionEnded {
+                        child_session_id,
+                        call_id,
+                        reason,
+                        ..
+                    }) => {
+                        assert_eq!(reason, SessionEndReason::Cancelled);
+                        Some((call_id, child_session_id))
+                    }
+                    _ => None,
+                }
             })
             .collect();
         assert_eq!(
@@ -3839,13 +3969,11 @@ mod tests {
             .iter()
             .position(|(trace, _)| {
                 matches!(
-                    &trace.payload,
-                    TracePayload::Agent {
-                        event: AgentEvent::SessionEnded {
-                            session_id,
-                            reason: SessionEndReason::Cancelled,
-                        }
-                    } if *session_id == parent
+                    trace.legacy_agent_event(),
+                    Some(AgentEvent::SessionEnded {
+                        session_id,
+                        reason: SessionEndReason::Cancelled,
+                    }) if session_id == parent
                 )
             })
             .expect("the parent terminal event");
@@ -3853,10 +3981,8 @@ mod tests {
             .iter()
             .rposition(|(trace, _)| {
                 matches!(
-                    &trace.payload,
-                    TracePayload::Agent {
-                        event: AgentEvent::ChildSessionEnded { .. }
-                    }
+                    trace.legacy_agent_event(),
+                    Some(AgentEvent::ChildSessionEnded { .. })
                 )
             })
             .expect("both synthesized child terminals must be recorded");
@@ -4162,10 +4288,10 @@ mod tests {
         assert_eq!(
             records
                 .iter()
-                .filter(|(trace, _)| match &trace.payload {
-                    TracePayload::Agent {
-                        event: AgentEvent::ChildSessionEnded { call_id, .. },
-                    } => call_id == "parent-call",
+                .filter(|(trace, _)| match trace.legacy_agent_event() {
+                    Some(AgentEvent::ChildSessionEnded { call_id, .. }) => {
+                        call_id == "parent-call"
+                    }
                     _ => false,
                 })
                 .count(),
@@ -4412,12 +4538,11 @@ mod tests {
             recorder
                 .records()
                 .iter()
-                .filter(|(trace, _)| matches!(
-                    trace.payload,
-                    TracePayload::Agent {
-                        event: AgentEvent::ModelDelta { .. }
-                    }
-                ))
+                .filter(|(trace, _)| {
+                    trace
+                        .legacy_agent_event()
+                        .is_some_and(|event| matches!(event, AgentEvent::ModelDelta { .. }))
+                })
                 .count(),
             4
         );
@@ -4460,5 +4585,125 @@ mod tests {
             message: "failed".to_owned(),
         }));
         assert!(!is_control_event(&delta("ordinary")));
+    }
+    #[tokio::test]
+    async fn generic_domain_events_bypass_the_legacy_router_and_honor_child_brackets() {
+        use jessica_core::event::{
+            DomainEvent, EventData, EventEnvelope, EventPayload, EventRegistry,
+        };
+
+        #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+        struct SkillJobRequested {
+            job_key: String,
+            session_id: SessionId,
+        }
+
+        impl EventData for SkillJobRequested {
+            const KIND: &'static str = "skill.job.requested";
+            const VERSION: u16 = 1;
+        }
+
+        let recorder = Arc::new(RecordingJournal::default());
+        let (journal, _cancel) = active_journal(&recorder, 8);
+        let turn_id = TurnId::new("turn-domain-envelope");
+        let session = SessionId::new("domain-session");
+        let child = SessionId::new("domain-child");
+        journal
+            .begin_turn(
+                turn_id.clone(),
+                TraceTurnMode::Fresh,
+                vec![Message::user("go")],
+                session.clone(),
+            )
+            .await
+            .expect("turn must start");
+        journal
+            .begin_attempt(1, &session)
+            .expect("attempt must open");
+
+        let typed = SkillJobRequested {
+            job_key: "job-1".to_owned(),
+            session_id: session.clone(),
+        };
+        let mut registry = EventRegistry::builtin();
+        registry
+            .register::<SkillJobRequested>()
+            .expect("new domain schema must register without touching RuntimeEvent");
+        let domain = DomainEvent::from_typed(&typed).expect("typed event must encode");
+        registry
+            .validate(&domain)
+            .expect("registered schema must validate");
+
+        journal
+            .record_event_envelope(EventEnvelope::new(
+                EventAttribution::Attempt {
+                    turn_id: turn_id.clone(),
+                    attempt: 1,
+                    session_id: session.clone(),
+                },
+                EventPayload::Domain(domain.clone()),
+            ))
+            .await
+            .expect("generic domain event must persist without a legacy router branch");
+
+        let orphan_child = EventEnvelope::new(
+            EventAttribution::Child {
+                turn_id: turn_id.clone(),
+                attempt: 1,
+                parent_call_id: "parent-call".to_owned(),
+                session_id: child.clone(),
+            },
+            EventPayload::Domain(domain.clone()),
+        );
+        assert!(
+            journal.record_event_envelope(orphan_child).await.is_err(),
+            "a child domain event without an open bracket must be rejected"
+        );
+
+        let sink = journal.sink().expect("sink");
+        sink.emit(AgentEvent::ChildSessionStarted {
+            child_session_id: child.clone(),
+            call_id: "parent-call".to_owned(),
+        })
+        .await
+        .expect("child bracket must open");
+        journal
+            .record_event_envelope(EventEnvelope::new(
+                EventAttribution::Child {
+                    turn_id,
+                    attempt: 1,
+                    parent_call_id: "parent-call".to_owned(),
+                    session_id: child.clone(),
+                },
+                EventPayload::Domain(domain),
+            ))
+            .await
+            .expect("child domain event inside an open bracket must persist");
+
+        journal.flush().await.expect("records must flush");
+        journal.shutdown();
+        let records = recorder.records();
+        let parent_event = records
+            .iter()
+            .find(|(trace, _)| {
+                matches!(
+                    &trace.payload,
+                    TracePayload::Event { event_kind, version, .. }
+                        if event_kind.as_str() == "skill.job.requested" && *version == 1
+                ) && trace.child_call_id().is_none()
+            })
+            .expect("generic domain event must be recorded");
+        assert_eq!(parent_event.0.attempt, Some(1));
+        assert_eq!(parent_event.0.session_id.as_ref(), Some(&session));
+        assert!(
+            parent_event.1.is_none(),
+            "default domain events must be trace-only"
+        );
+        let child_event = records
+            .iter()
+            .find(|(trace, _)| trace.child_call_id() == Some("parent-call"))
+            .expect("child domain event must preserve its parent call id");
+        assert_eq!(child_event.0.session_id.as_ref(), Some(&child));
+        assert!(child_event.1.is_none());
     }
 }

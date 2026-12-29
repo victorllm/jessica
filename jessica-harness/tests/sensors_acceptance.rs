@@ -1,5 +1,6 @@
 //! Behaviour tests for the sensor pipeline and acceptance orchestration.
 
+#![allow(deprecated)]
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, MutexGuard};

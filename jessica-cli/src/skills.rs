@@ -12,9 +12,11 @@
 //! - Resume may enqueue a job after a governed `Completed` turn, but never
 //!   renders skill context: the recovered checkpoint already contains the
 //!   messages the first process started with.
-//! - Job state lives only in `skills.db`. Enqueue idempotency relies on the
-//!   queue's unique `(workspace_scope, session_id, turn_index)` index; the
-//!   agent event stream is neither read nor written by the worker.
+//! - Job lifecycle lives in `skills.db` as an append-only `skill_job_events`
+//!   stream with a materialized `skill_jobs` projection. Enqueue idempotency
+//!   uses the deterministic `job_key` plus the unique
+//!   `(workspace_scope, session_id, turn_index)` index; the agent trace in
+//!   `events.db` is neither read nor written by the worker.
 //! - Distillation runs on a background worker. A turn enqueues and returns
 //!   without awaiting the model call.
 //! - The worker is drained before the process exits, at most for
@@ -448,6 +450,27 @@ impl SkillJobQueue for StoreSkillQueue {
             .map_err(queue_backend)?;
         Ok(())
     }
+
+    async fn attempt_failed(
+        &self,
+        job: &SkillJob,
+        attempt: u32,
+        retryable: bool,
+        error: &str,
+        at: WorkerTimestamp,
+    ) -> Result<(), SkillQueueError> {
+        self.store
+            .record_attempt_failed(
+                jessica_memory::SkillJobId::from_raw(job.id().get()),
+                attempt,
+                retryable,
+                error,
+                Timestamp::from_millis(at.as_millis()),
+            )
+            .await
+            .map_err(queue_backend)?;
+        Ok(())
+    }
 }
 
 /// Rehydrates one stored job into the harness representation.
@@ -488,6 +511,7 @@ impl SkillSink for StoreSkillSink {
             u64::try_from(source.assistant_rounds()).unwrap_or(u64::MAX),
             u64::try_from(source.acceptance_failures()).unwrap_or(u64::MAX),
         );
+        let written_at = Timestamp::from_millis(self.clock.now().as_millis());
         let new_skill = NewSkill::new(
             self.store.workspace_scope().clone(),
             provenance,
@@ -495,14 +519,46 @@ impl SkillSink for StoreSkillSink {
             &skill.description,
             &skill.instructions,
             skill.tags.clone(),
-            Timestamp::from_millis(self.clock.now().as_millis()),
+            written_at,
         )
         .map_err(classify_sink_error)?;
+        let content_hash = new_skill.content_hash().to_owned();
         let new_skill = new_skill.with_auto_activate(self.auto_activate);
 
         match self.store.append(new_skill).await {
-            Ok(_) | Err(SkillLogError::Duplicate { .. }) => Ok(()),
-            Err(error) => Err(classify_sink_error(error)),
+            Ok(_) | Err(SkillLogError::Duplicate { .. }) => {}
+            Err(error) => return Err(classify_sink_error(error)),
+        }
+        self.store
+            .record_skill_written(
+                jessica_memory::SkillJobId::from_raw(job.id().get()),
+                &content_hash,
+                written_at,
+            )
+            .await
+            .map_err(classify_job_sink_error)
+    }
+}
+
+/// Classifies a skill-job storage failure as retryable or permanent.
+fn classify_job_sink_error(error: jessica_memory::SkillJobError) -> SkillSinkError {
+    use jessica_memory::SkillJobError;
+    let retryable = matches!(
+        error,
+        SkillJobError::Query(_)
+            | SkillJobError::Claim(_)
+            | SkillJobError::Encode(_)
+            | SkillJobError::Decode(_)
+            | SkillJobError::ConnectionPoisoned
+            | SkillJobError::TaskJoin { .. }
+    );
+    if retryable {
+        SkillSinkError::Retryable {
+            message: error.to_string(),
+        }
+    } else {
+        SkillSinkError::Permanent {
+            message: error.to_string(),
         }
     }
 }
@@ -982,8 +1038,21 @@ mod tests {
             ),
             1024,
         );
+        let stored = store
+            .enqueue_job(
+                NewSkillJob::new(
+                    store.workspace_scope().clone(),
+                    SessionId::new("idempotent-session"),
+                    0,
+                    source.to_persisted_json(),
+                    Timestamp::from_millis(1),
+                )
+                .expect("job input must validate"),
+            )
+            .await
+            .expect("job must enqueue");
         let job = SkillJob::new(
-            SkillJobId::from_raw(1),
+            SkillJobId::from_raw(stored.id().get()),
             store.workspace_scope().as_str(),
             source,
         );
@@ -1033,8 +1102,21 @@ mod tests {
             ),
             1024,
         );
+        let stored = store
+            .enqueue_job(
+                NewSkillJob::new(
+                    store.workspace_scope().clone(),
+                    SessionId::new("auto-session"),
+                    0,
+                    source.to_persisted_json(),
+                    Timestamp::from_millis(1),
+                )
+                .expect("job input must validate"),
+            )
+            .await
+            .expect("job must enqueue");
         let job = SkillJob::new(
-            SkillJobId::from_raw(1),
+            SkillJobId::from_raw(stored.id().get()),
             store.workspace_scope().as_str(),
             source,
         );

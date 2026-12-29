@@ -1,5 +1,6 @@
 //! Core data types shared by every Jessica crate.
 
+#![allow(deprecated)]
 use std::fmt;
 use std::time::Duration;
 
@@ -282,10 +283,13 @@ pub enum PermissionDecision {
     Failed,
 }
 
-/// Structured event emitted by the agent loop.
+/// Legacy compatibility union for v1–v4 traces and the runtime broadcast bus.
 ///
-/// Events are the observable trace of a session and must remain serializable:
-/// the event store persists them verbatim for replay.
+/// Runtime kernel variants remain the stable wire vocabulary. Governance,
+/// acceptance, permission, context, and delegation variants are deprecated and
+/// exist only so old traces and existing broadcast subscribers keep working;
+/// new domain semantics use [`crate::event::DomainEvent`] and
+/// [`crate::event::EventEnvelope`] instead. Do not add new domain variants.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum AgentEvent {
@@ -319,6 +323,9 @@ pub enum AgentEvent {
         result: ToolResult,
     },
     /// A policy rejected a tool call.
+    #[deprecated(
+        note = "use jessica_core::event::DomainEvent/EventPayload; AgentEvent domain variants remain only for v1-v4 trace compatibility"
+    )]
     PolicyDenied {
         /// The rejected tool call.
         call: ToolCall,
@@ -326,6 +333,9 @@ pub enum AgentEvent {
         reason: String,
     },
     /// A budget boundary was crossed.
+    #[deprecated(
+        note = "use jessica_core::event::DomainEvent/EventPayload; AgentEvent domain variants remain only for v1-v4 trace compatibility"
+    )]
     BudgetExceeded {
         /// Kind of budget that was exceeded.
         kind: BudgetKind,
@@ -333,6 +343,9 @@ pub enum AgentEvent {
         message: String,
     },
     /// An acceptance check failed.
+    #[deprecated(
+        note = "use jessica_core::event::DomainEvent/EventPayload; AgentEvent domain variants remain only for v1-v4 trace compatibility"
+    )]
     AcceptanceFailed {
         /// One-based retry attempt number.
         attempt: u32,
@@ -379,6 +392,9 @@ pub enum AgentEvent {
     /// Emitted before the tool executes (for [`PermissionDecision::Allow`]) or
     /// before the rejection result is returned. A run without a permission
     /// gate emits no such event.
+    #[deprecated(
+        note = "use jessica_core::event::DomainEvent/EventPayload; AgentEvent domain variants remain only for v1-v4 trace compatibility"
+    )]
     PermissionDecided {
         /// Tool call whose permission was requested.
         call: ToolCall,
@@ -386,6 +402,9 @@ pub enum AgentEvent {
         decision: PermissionDecision,
     },
     /// A parent session observed a delegated child session start.
+    #[deprecated(
+        note = "use jessica_core::event::DomainEvent/EventPayload; AgentEvent domain variants remain only for v1-v4 trace compatibility"
+    )]
     ChildSessionStarted {
         /// Deterministic child session identifier.
         child_session_id: SessionId,
@@ -393,6 +412,9 @@ pub enum AgentEvent {
         call_id: String,
     },
     /// A parent session observed a delegated child session end.
+    #[deprecated(
+        note = "use jessica_core::event::DomainEvent/EventPayload; AgentEvent domain variants remain only for v1-v4 trace compatibility"
+    )]
     ChildSessionEnded {
         /// Deterministic child session identifier.
         child_session_id: SessionId,
@@ -414,6 +436,9 @@ pub enum AgentEvent {
     /// never broadcast to observers, and never rewrites the runtime transcript.
     /// It carries the exact summary message and enough digests for replay to
     /// reconstruct the compressed request without calling the provider again.
+    #[deprecated(
+        note = "use jessica_core::event::DomainEvent/EventPayload; AgentEvent domain variants remain only for v1-v4 trace compatibility"
+    )]
     ContextCompressed {
         /// One-based provider-call sequence within the attempt.
         provider_call: u64,

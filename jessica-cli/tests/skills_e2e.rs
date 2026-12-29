@@ -32,9 +32,11 @@ use std::time::{Duration, Instant};
 use jessica_core::types::{AgentEvent, Message, SessionEndReason, SessionId, ToolCall, ToolResult};
 use jessica_harness::{DistillSource, DistillSourceInput, TurnSignals};
 use jessica_memory::{
-    EventStore, MemoryLog, NewMemoryEntry, NewSkill, NewSkillJob, SkillJob, SkillJobStatus,
-    SkillLog, SkillSource as StoredSkillSource, SkillStatus, SqliteMemoryStore, SqliteSkillStore,
-    Timestamp, WorkspaceScope,
+    EventStore, MemoryLog, NewMemoryEntry, NewSkill, NewSkillJob, SKILL_JOB_EVENT_ATTEMPT_FAILED,
+    SKILL_JOB_EVENT_CLAIMED, SKILL_JOB_EVENT_COMPLETED, SKILL_JOB_EVENT_ENQUEUED,
+    SKILL_JOB_EVENT_FAILED, SKILL_JOB_EVENT_SKILL_WRITTEN, SkillJob, SkillJobStatus, SkillLog,
+    SkillSource as StoredSkillSource, SkillStatus, SqliteMemoryStore, SqliteSkillStore, Timestamp,
+    WorkspaceScope,
 };
 use serde_json::{Value, json};
 
@@ -183,6 +185,28 @@ fn threshold_turn_stores_a_draft_but_never_injects_it_and_writes_no_skill_events
     );
     assert!(job.source_json().contains("\"tool_call_count\":1"));
     assert!(job.source_json().contains("\"assistant_rounds\":2"));
+
+    let log = SkillLog::open(&database).expect("skill log should reopen");
+    let job_events = log
+        .list_job_events(job.job_key())
+        .expect("skill events should list");
+    let kinds: Vec<&str> = job_events.iter().map(|event| event.kind()).collect();
+    for expected in [
+        SKILL_JOB_EVENT_ENQUEUED,
+        SKILL_JOB_EVENT_CLAIMED,
+        SKILL_JOB_EVENT_SKILL_WRITTEN,
+        SKILL_JOB_EVENT_COMPLETED,
+    ] {
+        assert!(
+            kinds.contains(&expected),
+            "the skill job stream must contain {expected}: {kinds:?}"
+        );
+    }
+    assert!(
+        log.projection_matches_events()
+            .expect("projection check must run"),
+        "the skill_jobs projection must match its event stream"
+    );
 
     let skills = list_skills(&database, &temp.path);
     assert_eq!(skills.len(), 1);
@@ -416,6 +440,24 @@ fn invalid_distillation_json_fails_the_job_without_changing_the_turn() {
         jobs[0].last_error()
     );
     assert!(list_skills(&database, &temp.path).is_empty());
+    let log = SkillLog::open(&database).expect("skill log should reopen");
+    let events = log
+        .list_job_events(jobs[0].job_key())
+        .expect("skill events should list");
+    let kinds: Vec<&str> = events.iter().map(|event| event.kind()).collect();
+    assert!(
+        kinds.contains(&SKILL_JOB_EVENT_ATTEMPT_FAILED),
+        "permanent attempt failure must be evented: {kinds:?}"
+    );
+    assert!(
+        kinds.contains(&SKILL_JOB_EVENT_FAILED),
+        "terminal failure must be evented: {kinds:?}"
+    );
+    assert!(
+        log.projection_matches_events()
+            .expect("projection check must run"),
+        "failed job projection must match its stream"
+    );
 }
 
 #[test]

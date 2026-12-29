@@ -10,6 +10,7 @@
 //! reads the host clock, generates randomness, or touches the network, so two
 //! replays of the same database produce byte-identical files.
 
+#![allow(deprecated)]
 use std::collections::{BTreeMap, VecDeque};
 use std::io;
 use std::path::PathBuf;

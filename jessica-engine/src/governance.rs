@@ -16,6 +16,7 @@
 //! error result and may adapt. Permission denial, cancellation, timeout, and
 //! delivery failure are also model-facing errors and never run the tool.
 
+#![allow(deprecated)]
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};

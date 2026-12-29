@@ -54,6 +54,7 @@
 //! content-free: they never include prompt text, tool arguments, environment
 //! values, or credentials.
 
+#![allow(deprecated)]
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};

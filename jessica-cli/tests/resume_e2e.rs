@@ -192,7 +192,7 @@ fn resume_continues_from_the_recorded_checkpoint_without_replaying_tools() {
         assert_eq!(entry.event().attempt, Some(1));
         assert_eq!(entry.event().session_id.as_ref(), Some(&session));
         assert!(
-            matches!(&entry.event().payload, TracePayload::Agent { .. }),
+            entry.event().legacy_agent_event().is_some(),
             "the recovered batch must not be replayed into the trace"
         );
     }

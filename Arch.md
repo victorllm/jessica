@@ -186,7 +186,8 @@ graph TD
 
 | 模块 | 内容 |
 | --- | --- |
-| `types` | `SessionId`、`Message`、`Role`、`ToolCall`、`ToolResult`、`TokenUsage`、`Budget`、`SessionEndReason`、`PermissionDecision`、`AgentEvent` |
+| `types` | `SessionId`、`Message`、`Role`、`ToolCall`、`ToolResult`、`TokenUsage`、`Budget`、`SessionEndReason`、`PermissionDecision`、`AgentEvent`（旧 v1–v4 兼容层） |
+| `event` | `RuntimeEvent`、`DomainEvent`、`EventEnvelope`、`EventAttribution`、`EventKind`、`EventData`、`EventRegistry`、`LegacyMirrorPolicy`、`ReplayRole` |
 | `llm` | `LlmProvider`、`LlmEvent`、`LlmError`、流式响应契约 |
 | `tool` | `Tool`、`ToolSchema`、`ToolRegistry` |
 | `guard` | `Guard`、`GuardContext`、`GuardDecision` |
@@ -207,18 +208,14 @@ graph TD
 - `Sensor` 在工具结果产生后运行；`Hook` 在生命周期节点运行。两者都是扩展点，不决定内核循环结构。
 - `EventSink` 位于广播之前：生产者必须先 `emit` 成功，再广播事件；sink 失败必须终止本轮，而不是静默丢事件。
 
-### 4.2 事件模型
+### 4.2 分层事件模型（ADR-0003）
 
-`AgentEvent` 是跨层可观察事实的唯一载体，当前包含：
+事件系统分为两层，避免一个巨型枚举同时承担运行时状态机与所有领域审计语义：
 
-- 会话：`SessionStarted`、`SessionEnded`
-- 模型轮次：`RoundStarted`、`RoundFinished`
-- 文本：`ModelDelta`
-- 工具：`ToolCallStarted`、`ToolCallFinished`
-- 治理：`PolicyDenied`、`PermissionDecided`、`BudgetExceeded`
-- 验收：`AcceptanceFailed`
-- 委派：`ChildSessionStarted`、`ChildSessionEnded`
-- 错误：`Error`
+1. **封闭运行时事件 `RuntimeEvent`**：只包含驱动 AgentLoop、恢复和确定性回放的状态机事实：`SessionStarted`、`RoundStarted`、`ModelDelta`、`RoundFinished`、`ToolCallStarted`、`ToolCallFinished`、`Error`、`SessionEnded`。该枚举可穷尽匹配，serde tag 为 `type`，是 A 级冻结契约。
+2. **开放领域事件 `EventEnvelope` / `DomainEvent`**：治理、验收、上下文、委派、技能等使用稳定 `kind`（`governance.policy.denied`、`context.compressed`、`delegation.child.started`、`skill.job.enqueued` 等）和独立 `version`。`EventAttribution` 显式记录 `Turn` / `Attempt` / `Child` / `Work` 归属；`EventData` 定义强类型载荷、legacy mirror 策略与 replay 角色；`EventRegistry` 注册并校验已知 schema。
+
+`AgentEvent` 仅作为旧 v1–v4 trace 与运行时广播的兼容解码/发射层保留。新领域能力不得向 `AgentEvent` 增加变体；既有治理、验收、上下文、委派变体已 deprecated。旧事件通过唯一兼容适配层映射到 `DomainEvent`，读取路径可无重写地读取 v1–v4 证据。
 
 事件必须可序列化，因为事件存储会逐字节保存其 JSON 表示。`SessionStarted` 携带 bootstrap messages；这是恢复与回放能够重建完整对话的原因之一。
 
@@ -742,9 +739,15 @@ CLI 仍是进程级组合根，但一轮生命周期全部委托 engine。
 
 适配器实现 `ToolProvider`、`ToolPermissionGate`、`MemoryPort`、`SkillPort`、`SessionStore`、`SystemPromptSource`、`IdSource`、`PumpConsole`、`TurnObserver`、`ToolResultManager`、`ChildToolFactory` 与 `AcceptanceCheck`；终端渲染、ACP 协议、TOML、provider/WASM/MCP 构造都留在 CLI。离线 replay 位于 `jessica_engine::replay`，CLI 子命令只负责加载与输出。
 
-### 7.8 API 冻结与版本策略
+### 7.8 分级冻结与版本策略
 
-`jessica-engine` 的公共 API 于 Task E5（2026-11-28）冻结：任何公共类型、Trait、方法、变体或字段的变更都需要单开 Task。crate 保持 `#![deny(missing_docs)]`，公共错误用 `thiserror` 结构化，`TracePolicy` 必须显式。冻结不等于不可扩展：`EngineError` 为 `#[non_exhaustive]`，调用方必须保留通配分支。
+冻结按 ADR-0003 分为三级，兼顾内核稳定性与领域演进：
+
+- **A 级（真正冻结）**：`RuntimeEvent` 既有变体与 serde 标签、`EventEnvelope` / `EventAttribution` / `TracePayload` 信封结构、`TraceEvent` 的 turn/attempt/session/parent_call_id 字段、`jessica-core` 能力 Trait、`Engine::{run_turn_request, resume_turn}` 等高层入口签名和治理不变量。
+- **B 级（版本化可扩展）**：领域事件 `kind` 与载荷、`EventSchema` / `EventRegistry`、事件元数据（mirror/replay/projection）、通过 builder 或 `#[non_exhaustive]` 扩展的配置类型。
+- **C 级（内部实现）**：`TurnJournal`、`EventPump`、`EventStore` 内部结构，trace verifier/replay/ACP projector 内部 dispatch，以及具体投影 DTO。
+
+规则：新增 `kind` 或可选字段是兼容变更；修改必填字段或语义必须提升事件自身的 `version`；修改 `RuntimeEvent`、信封结构或 `Engine` 入口才需要单独评审。`AgentEvent` 不再新增领域变体，仅保留兼容解码与运行时广播。crate 保持 `#![deny(missing_docs)]`，公共错误用 `thiserror` 结构化，`TracePolicy` 必须显式。
 
 版本遵循 semver：1.0 之前 minor 版本可含破坏性变更，patch 只含修复与文档；1.0 起按标准 semver。依赖边界与公开示例的检查命令：
 
@@ -939,29 +942,32 @@ Artifact 存储：
 
 ### 9.2 Trace schema
 
-当前生产者版本 `TRACE_SCHEMA_VERSION = 4`，可读版本 1–4。
+当前 producer 版本 `TRACE_SCHEMA_VERSION = 5`（信封结构版本），可读版本 1–5。信封版本与事件版本分离：新增领域事件的 kind 或版本不升级全局 trace 版本。
 
 `TraceEvent` 是版本化信封：
 
 - `turn_id`：一次用户可见轮次；验收的所有 attempt 共享同一个 `TurnId`；
 - `attempt`：one-based 验收尝试；子 Agent 条目指向父 attempt；
 - `session_id`：所属会话；子 Agent 条目指向子会话；
+- `parent_call_id`（v5 可选）：通用子事件指向触发委派的父工具调用；
 - `payload`：
   - `TurnStarted`
   - `TurnEnded`
-  - `Agent { event }`
-  - `ChildAgent { call_id, event }`（v3）
+  - `Event { event_kind, version, payload }`（v5）：统一运行时/领域事件载荷；外层 serde tag 已占用 `kind`，因此 JSON 字段名为 `event_kind`；
+  - `Agent { event }` / `ChildAgent { call_id, event }`：仅旧 v1–v4 兼容读取，新写入不再使用；
   - `Gap { skipped, reason }`：记录广播丢失，出现即表示证据不完整
 
-`AgentEvent::ContextCompressed`（v4）是 trace-only 证据，位于对应 provider 调用之前，记录调用序号、策略版本、被替换范围与 digest、完整摘要内容与 digest、压缩后视图 digest、前后估算 token、触发原因与摘要 provider/model。它不进入 legacy 事件流，也不广播。
+v5 的 `RuntimeEvent` 载荷保留 `type` 标签；领域事件载荷是独立 `kind`/`version` 下的 JSON body。`context.compressed`（原 v4 证据）位于对应 provider 调用之前，记录调用序号、策略版本、被替换范围与 digest、摘要内容、压缩后视图 digest、前后估算 token、触发原因与 provider/model；它不进入 legacy 事件流，也不广播。
+
+未知事件必须可保留：读取器不因未知 `kind` 或更高 `version` 拒绝 trace；存储层保留原始 payload 并继续验证哈希链；verifier 把未知事件写入 `unsupported_events` 而不是 `problems`/`corrupt`；replay 跳过未知、observe-only 与不可重放事件；`trace export`/bundle 保留并哈希原始字节。
 
 不变量：
 
-- 一个 trace 以 `turn_started` 开始；
-- 以 `turn_ended` 结束才算 closed；
-- 没有 terminal marker 的 trace 可读，但显式报告为不完整，绝不自动当作完整；
+- 一个 trace 以 `turn_started` 开始；以 `turn_ended` 结束才算 closed；
+- 没有 terminal marker 的 trace 可读，但显式报告为不完整；
 - v1 trace 不得包含 v2-only 事件；v2 不得包含 `ChildAgent`；v4 之前的 trace 不得包含 `ContextCompressed`；
-- 读取器拒绝比当前 build 更新的版本。
+- 读取器拒绝比当前 build 更新的信封版本，但必须保留未知的事件 kind/version；
+- v1–v4 旧 trace 不重写，继续可读、可验证、可导出。
 
 ### 9.3 存储与哈希链
 
@@ -1155,20 +1161,23 @@ Workspace scope 是 canonical workspace path 的 SHA-256 前 16 位十六进制�
 ```text
 完成的轮次
   → SkillTrigger 判断阈值（工具调用数、轮次数）
-  → SQLite job 入队（幂等）
-  → 后台 worker 调用受控 provider 蒸馏
+  → skills.db 追加 skill.job.enqueued（确定性 job_key 幂等）
+  → 后台 worker claim / 蒸馏 / skill_written / complete|fail
   → 生成 draft 技能
   → 人工 `jessica skills activate <id>`
   → SkillGuide 只检索 active 技能
 ```
 
-- 作业状态只存在 `skills.db`；
-- worker 不读取也不写 agent 事件流；
-- 蒸馏在后台运行，不阻塞轮次；
-- 进程退出前有界 drain，超时只告警；
-- 默认 `auto_activate = false`，新技能是 draft；
-- 技能上下文作为可选系统消息注入，有独立字节预算；
-- 技能内容明确标记为“历史任务自动提炼，仅供参考，不代表当前事实”。
+`skills.db` 内的职责与一致性边界：
+
+- **权威事件流**：`skill_job_events` 为 append-only 表，记录 `skill.job.enqueued`、`claimed`、`attempt_failed`、`reclaimed`、`skill_written`、`completed`、`failed`，每条事件带独立 `version`；
+- **内容寻址 source**：`skill_job_sources(digest PRIMARY KEY, source_json, ...)` 避免事件重复保存原始 prompt/答案；事件只保存 digest、计数与脱敏错误；
+- **物化投影**：`skill_jobs` 是投影，每个入队/claim/reclaim/complete/fail 在同一 `BEGIN IMMEDIATE` 事务中追加事件并更新投影；`rebuild_from_events()` 可重建并用 `projection_matches_events()` 校验一致性；
+- **确定性 `job_key`**：由 `(workspace_scope, session_id, turn_index)` 哈希生成，作为事件流主键和 resume 幂等键；
+- **跨库边界**：turn trace（`events.db`）与技能任务（`skills.db`）没有跨库事务。技能入队保持 fail-open/至少一次语义，依赖确定性 `job_key` 去重；若未来要求“轮次提交必然留下入队意图”，再引入 `events.db` post-turn outbox；
+- **回放隔离**：replay 不打开 `skills.db`，技能任务事件为 `ReplayRole::NonReplayable`；
+- worker 不读写 agent 事件流；蒸馏在后台运行，不阻塞轮次；进程退出前有界 drain，超时只告警；
+- 默认 `auto_activate = false`，新技能是 draft；技能上下文作为可选系统消息注入，有独立字节预算，并明确标记为“历史任务自动提炼，仅供参考，不代表当前事实”。
 
 `jessica skills` 子命令用于列表、查看、激活、停用和清理；它不装配运行时。
 
@@ -1187,7 +1196,7 @@ Workspace scope 是 canonical workspace path 的 SHA-256 前 16 位十六进制�
 5. 父侧一次审批覆盖整个子运行；子工具不再单独发权限请求。
 6. 子 Agent 无父历史、无记忆、无技能、无传感器、无验收、不能继续委派。
 7. 子工具使用父轮次解析后的 supervisor 设置和父 ResultManager。
-8. 子事件通过 `ChildEventSink` 进入 trace，使用 `TracePayload::ChildAgent` 嵌套在父 turn 链下；不会进入父 legacy 事件流。
+8. 子事件通过 `ChildEventSink` 进入 trace；v5 使用 `TracePayload::Event` 加信封 `parent_call_id` 嵌套在父 turn 链下（旧 `TracePayload::ChildAgent` 仍可读），不会进入父 legacy 事件流。
 
 限制：
 

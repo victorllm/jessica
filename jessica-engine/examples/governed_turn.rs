@@ -11,6 +11,7 @@
 //! cargo run -p jessica-engine --example governed_turn
 //! ```
 
+#![allow(deprecated)]
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -255,18 +256,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
         let permission = events.iter().any(|stored| {
             matches!(
-                &stored.event().payload,
-                TracePayload::Agent {
-                    event: AgentEvent::PermissionDecided { .. }
-                }
+                stored.event().legacy_agent_event(),
+                Some(AgentEvent::PermissionDecided { .. })
             )
         });
         let tool_call = events.iter().any(|stored| {
             matches!(
-                &stored.event().payload,
-                TracePayload::Agent {
-                    event: AgentEvent::ToolCallStarted { call }
-                } if call.name == "echo"
+                stored.event().legacy_agent_event(),
+                Some(AgentEvent::ToolCallStarted { call }) if call.name == "echo"
             )
         });
         if !started || !ended || !permission || !tool_call {

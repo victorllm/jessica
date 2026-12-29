@@ -14,7 +14,7 @@ Jessica 是一个确定性 Rust Agent 运行时，WASM 沙箱扩展，事件溯�
 
 1. 本次会话只执行 PLAN.md 中指定的一个 Task，不越界实现后续 Task。
 2. 已了解 Workspace 依赖单向规则与禁止事项。
-3. jessica-core 与 jessica-engine 的公共 API 已冻结，变更必须先询问用户并单开 Task。
+3. 按 `docs/adr/0003-narrow-freeze-scope-and-event-contract-decoupling.md` 的分级冻结策略区分 A/B/C 级公共 API；A 级变更必须先询问用户并单开 Task。
 4. Task 完成后运行验收命令、贴出结果，并更新 PLAN.md 的进度追踪。
 
 ## Workspace 布局与依赖单向规则
@@ -43,10 +43,33 @@ Workspace 使用 `resolver = "2"`，成员 crate 如下：
 
 ## 公共 API 冻结与版本策略
 
-- `jessica-core` 自 Phase 0 起冻结；`jessica-engine` 自 Task E5（2026-11-28）起冻结。二者的公共 API 变更（新增、删除、改签名或改语义）必须先停下询问用户，并单开 Task。
-- engine 的受治理入口不得用 feature 或 `doc(hidden)` 隐藏：`Engine::run_turn_request` 与 `Engine::resume_turn` 是完整 turn 入口，`Engine::run_turn` 是只绑定 `TraceStore` 的简化入口。
-- 版本遵循 semver：1.0 之前 minor 版本可含破坏性变更，patch 只含修复与文档；1.0 起按标准 semver。
-- 依赖边界用以下命令验证：
+冻结不是“所有公共类型一律不可动”，而是按 ADR-0003 分为 A/B/C 三级：
+
+- **A 级（真正冻结，变更需单开 Task 并评审）**
+  - `RuntimeEvent` 既有变体与 serde 标签；
+  - `EventEnvelope` / `EventAttribution` / `TracePayload` 的信封结构，以及 `TraceEvent` 的 `turn_id`、`attempt`、`session_id`、`parent_call_id` 归属字段；
+  - `jessica-core` 能力 Trait：`LlmProvider`、`Tool`、`Guard`、`Policy`、`MemoryStore` 等；
+  - `Engine::{run_turn_request, resume_turn}` 等高层入口签名与治理不变量。
+- **B 级（版本化可扩展）**
+  - 领域事件 `kind` 与载荷；
+  - `EventSchema` / `EventRegistry` 注册表；
+  - 事件描述符中的 legacy mirror、replay、projection 元数据；
+  - 通过 builder 与 `#[non_exhaustive]` 扩展的配置类型。
+- **C 级（内部实现，可随实现演进）**
+  - `TurnJournal`、`EventPump`、`EventStore` 内部结构；
+  - trace verifier、replay、ACP projector 的内部 dispatch；
+  - 具体投影 DTO。
+
+规则：
+
+- 新增事件 `kind` 或新增可选字段属于兼容变更；
+- 修改已有事件必填字段或语义必须提升该事件的 `version`，不得借用全局 trace 版本；
+- 修改 `RuntimeEvent`、事件信封结构或 `Engine` 入口才需要单独评审；
+- `AgentEvent` 仅作为旧 v1–v4 trace 与运行时广播的兼容解码层保留，不再新增领域变体；领域变体已标记 deprecated，新代码使用 `DomainEvent` / `EventEnvelope`。
+
+engine 的受治理入口不得用 feature 或 `doc(hidden)` 隐藏：`Engine::run_turn_request` 与 `Engine::resume_turn` 是完整 turn 入口，`Engine::run_turn` 是只绑定 `TraceStore` 的简化入口。
+
+版本遵循 semver：1.0 之前 minor 版本可含破坏性变更，patch 只含修复与文档；1.0 起按标准 semver。依赖边界用以下命令验证：
 
 ```bash
 cargo tree -p jessica-engine --edges normal
@@ -64,7 +87,7 @@ cargo tree -p jessica-engine --edges normal
 
 - 不得引入未在 Cargo.toml 中显式批准的第三方 crate；新增依赖必须先修改 workspace 的 Cargo.toml，并在对应 Task 中说明理由。
 - 不得提前实现后续 Phase 的 Trait 方法或功能（例如 Phase 0.2 只定义 Trait 骨架、不实现 Guard；Phase 1 不实现重试/熔断）。
-- 不得修改已冻结的 jessica-core 与 jessica-engine 公共 API。确需变更时，先停下询问用户，并单独开 Task。
+- 不得违反 ADR-0003 的 A 级冻结面；确需修改 A 级契约时，先停下询问用户，并单独开 Task。
 - 不得在 Task 范围外顺手重构；发现的问题记录到 PLAN.md 的 Deferred 列表，由用户决定是否单开 Task。
 - 验收命令失败时不得声明任务完成。
 
@@ -98,7 +121,7 @@ cargo run -p jessica-engine --example governed_turn
 
 1. 一次会话只做一个 Task。完成后主动运行该 Task 的所有验收命令，并把结果贴出来。
 2. 验收命令失败时不得声明完成，应修复后重跑，或明确报告阻塞点。
-3. 修改 jessica-core 或 jessica-engine 的公共 API 前必须先停下询问，因为这会破坏跨 Phase 契约。
+3. 修改 ADR-0003 定义的 A 级公共 API 前必须先停下询问；B 级领域事件按版本演进，C 级实现可自主调整。
 4. 测试必须是行为测试，不得写“调用后断言返回 Ok”这类自证式测试；mock 必须构造真实的边界条件。
 5. 不要在 Task 范围外顺手重构，发现的问题记录到 PLAN.md 的 “Deferred” 列表，由用户决定是否单开 Task。
 6. 每个 Task 结束前更新 PLAN.md：勾选完成、记录实际耗时和偏离计划的地方。

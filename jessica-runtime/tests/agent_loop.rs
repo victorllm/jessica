@@ -1,5 +1,6 @@
 //! Behaviour tests for the agent loop.
 
+#![allow(deprecated)]
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;

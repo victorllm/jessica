@@ -3,8 +3,12 @@
 //! Only model text and tool lifecycle events cross the protocol boundary.
 //! Policy denials are already represented by the failed tool result, session
 //! lifecycle events stay internal, and errors are returned on the prompt
-//! response instead of the update stream.
+//! response instead of the update stream. The mapper consumes the A-level
+//! runtime `AgentEvent` broadcast only; trace-domain kinds (`governance.*`,
+//! `context.*`, `delegation.*`, `skill.*`) never cross this boundary, so new
+//! domain events require no ACP mapper change.
 
+#![allow(deprecated)]
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};

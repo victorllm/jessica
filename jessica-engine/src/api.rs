@@ -1,5 +1,6 @@
 //! Public engine assembly and turn types.
 
+#![allow(deprecated)]
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -3447,12 +3448,8 @@ mod tests {
             .config(config)
     }
 
-    fn agent_event(entry: &TraceEvent) -> Option<&AgentEvent> {
-        match &entry.payload {
-            TracePayload::Agent { event } => Some(event),
-            TracePayload::ChildAgent { event, .. } => Some(event),
-            _ => None,
-        }
+    fn agent_event(entry: &TraceEvent) -> Option<AgentEvent> {
+        entry.legacy_agent_event()
     }
 
     #[test]
@@ -3946,7 +3943,7 @@ mod tests {
                     provider_call,
                     summary,
                     ..
-                } => Some((*provider_call, summary.clone())),
+                } => Some((provider_call, summary)),
                 _ => None,
             })
             .collect();
@@ -4132,7 +4129,7 @@ mod tests {
             .find(|entry| {
                 matches!(
                     agent_event(entry),
-                    Some(AgentEvent::AcceptanceFailed { attempt, .. }) if *attempt == 1
+                    Some(AgentEvent::AcceptanceFailed { attempt, .. }) if attempt == 1
                 )
             })
             .expect("the rejected first attempt must be traced");
@@ -4577,7 +4574,7 @@ mod tests {
         );
         assert!(
             trace.iter().any(|entry| {
-                matches!(agent_event(entry), Some(AgentEvent::RoundStarted { round }) if *round == 2)
+                matches!(agent_event(entry), Some(AgentEvent::RoundStarted { round }) if round == 2)
             }),
             "the resumed loop must start at the first missing round"
         );
@@ -5151,17 +5148,15 @@ mod tests {
         assert_eq!(outcome.reason, SessionEndReason::Completed);
         assert_eq!(outcome.last_output, "a".repeat(20));
         let trace = journal.trace();
-        let deltas: Vec<&str> = trace
+        let deltas: Vec<String> = trace
             .iter()
-            .filter_map(|entry| match &entry.payload {
-                TracePayload::Agent {
-                    event: AgentEvent::ModelDelta { text },
-                } => Some(text.as_str()),
+            .filter_map(|entry| match entry.legacy_agent_event() {
+                Some(AgentEvent::ModelDelta { text }) => Some(text),
                 _ => None,
             })
             .collect();
         assert_eq!(
-            deltas,
+            deltas.iter().map(String::as_str).collect::<Vec<_>>(),
             vec!["aaaaaaaa", "aaaaaaaa", "aaaa"],
             "20 one-byte fragments must coalesce by the deterministic count threshold"
         );

@@ -15,7 +15,12 @@
 //! A pump gap means only the observation projection is incomplete;
 //! [`PumpIntegrity`] decides whether an adapter wants to warn, keep running, or
 //! fail its own session.
+//!
+//! The pump consumes the A-level runtime [`AgentEvent`] broadcast. Domain
+//! events persisted through [`jessica_core::event::EventEnvelope`] are
+//! trace/audit facts and are ignored here unless a dedicated projector opts in.
 
+#![allow(deprecated)]
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Write};
 use std::sync::atomic::{AtomicBool, Ordering};

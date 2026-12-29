@@ -1,5 +1,6 @@
 //! Assembly of the governed CLI runtime and one-turn execution.
 
+#![allow(deprecated)]
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -2625,10 +2626,7 @@ mod tests {
 
         let agent_payloads: Vec<AgentEvent> = events
             .iter()
-            .filter_map(|stored| match &stored.event().payload {
-                TracePayload::Agent { event } => Some(event.clone()),
-                _ => None,
-            })
+            .filter_map(|stored| stored.event().legacy_agent_event())
             .collect();
         for stored in &events[1..events.len() - 1] {
             assert_eq!(
@@ -2736,10 +2734,12 @@ mod tests {
 
         let second_session = events
             .iter()
-            .find_map(|stored| match &stored.event().payload {
-                TracePayload::Agent {
-                    event: AgentEvent::SessionStarted { session_id, .. },
-                } if stored.event().attempt == Some(2) => Some(session_id.clone()),
+            .find_map(|stored| match stored.event().legacy_agent_event() {
+                Some(AgentEvent::SessionStarted { session_id, .. })
+                    if stored.event().attempt == Some(2) =>
+                {
+                    Some(session_id)
+                }
                 _ => None,
             })
             .expect("the retry must have its own session");
@@ -2750,10 +2750,10 @@ mod tests {
 
         let failures: Vec<(&TraceEvent, u32)> = events
             .iter()
-            .filter_map(|stored| match &stored.event().payload {
-                TracePayload::Agent {
-                    event: AgentEvent::AcceptanceFailed { attempt, .. },
-                } => Some((stored.event(), *attempt)),
+            .filter_map(|stored| match stored.event().legacy_agent_event() {
+                Some(AgentEvent::AcceptanceFailed { attempt, .. }) => {
+                    Some((stored.event(), attempt))
+                }
                 _ => None,
             })
             .collect();
@@ -2809,10 +2809,12 @@ mod tests {
 
         let outer_sessions: Vec<SessionId> = events
             .iter()
-            .filter_map(|stored| match &stored.event().payload {
-                TracePayload::Agent {
-                    event: AgentEvent::SessionStarted { session_id, .. },
-                } if stored.event().attempt.is_none() => Some(session_id.clone()),
+            .filter_map(|stored| match stored.event().legacy_agent_event() {
+                Some(AgentEvent::SessionStarted { session_id, .. })
+                    if stored.event().attempt.is_none() =>
+                {
+                    Some(session_id)
+                }
                 _ => None,
             })
             .collect();

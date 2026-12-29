@@ -25,9 +25,10 @@
 //! rebuild and validate the compressed view before each scripted provider call.
 //! Tampered or unused compression evidence fails the replay.
 
+#![allow(deprecated)]
 use std::collections::{BTreeMap, BTreeSet};
 
-use jessica_core::trace::{TraceEvent, TracePayload, TraceTurnMode};
+use jessica_core::trace::{TRACE_SCHEMA_VERSION, TraceEvent, TracePayload, TraceTurnMode};
 use jessica_core::types::{AgentEvent, BudgetKind, Message, SessionEndReason, SessionId};
 use jessica_engine::StoredSession;
 use jessica_engine::replay::{ReplayError, replay_resumed_session, replay_session};
@@ -321,7 +322,7 @@ fn prepare(entries: &[(u64, TraceEvent)]) -> Result<Prepared, String> {
         return Err("the trace has no entries".to_owned());
     }
     let version = entries[0].1.schema_version;
-    if !(1..=4).contains(&version) {
+    if !(1..=TRACE_SCHEMA_VERSION).contains(&version) {
         return Err(format!(
             "trace schema version {version} is not supported by replay"
         ));
@@ -363,6 +364,21 @@ fn prepare(entries: &[(u64, TraceEvent)]) -> Result<Prepared, String> {
                     .push((*seq, trace.clone())),
                 None => outer.push((*seq, trace.clone())),
             },
+            TracePayload::Event { .. } => {
+                if trace.child_call_id().is_some() || trace.legacy_agent_event().is_none() {
+                    // Child lanes are replayed separately; unknown or
+                    // non-replayable domain events are preserved in the trace
+                    // but do not participate in agent replay.
+                    continue;
+                }
+                match trace.attempt {
+                    Some(attempt) => attempts
+                        .entry(attempt)
+                        .or_default()
+                        .push((*seq, trace.clone())),
+                    None => outer.push((*seq, trace.clone())),
+                }
+            }
         }
     }
 
@@ -420,10 +436,7 @@ fn prepare(entries: &[(u64, TraceEvent)]) -> Result<Prepared, String> {
 
     let outer = outer
         .into_iter()
-        .filter_map(|(seq, trace)| match trace.payload {
-            TracePayload::Agent { event } => Some((seq, event)),
-            _ => None,
-        })
+        .filter_map(|(seq, trace)| trace.legacy_agent_event().map(|event| (seq, event)))
         .collect();
 
     Ok(Prepared {
@@ -445,6 +458,10 @@ fn prepare_attempt(
     let mut events = Vec::new();
 
     for (seq, trace) in entries {
+        let Some(event) = trace.legacy_agent_event() else {
+            // Non-legacy domain events are audit/observe-only for agent replay.
+            continue;
+        };
         let Some(envelope_session) = trace.session_id else {
             return Err(format!(
                 "attempt {number} has an agent event without a session attribution"
@@ -457,11 +474,6 @@ fn prepare_attempt(
             None => session = Some(envelope_session.clone()),
             _ => {}
         }
-        let TracePayload::Agent { event } = trace.payload else {
-            return Err(format!(
-                "attempt {number} contains a non-agent payload at sequence {seq}"
-            ));
-        };
 
         if let AgentEvent::BudgetExceeded { kind, .. } = &event
             && *kind != BudgetKind::MaxRounds
@@ -825,43 +837,43 @@ fn collect_child_lanes(entries: &[(u64, TraceEvent)]) -> Vec<ChildLane> {
         let Some(attempt) = trace.attempt else {
             continue;
         };
-        match &trace.payload {
-            TracePayload::Agent {
-                event:
-                    AgentEvent::ChildSessionStarted {
-                        child_session_id,
-                        call_id,
-                    },
-            } => {
-                brackets
-                    .entry((attempt, call_id.clone(), child_session_id.clone()))
-                    .or_default()
-                    .0 = true;
-            }
-            TracePayload::Agent {
-                event:
-                    AgentEvent::ChildSessionEnded {
-                        child_session_id,
-                        call_id,
-                        ..
-                    },
-            } => {
-                brackets
-                    .entry((attempt, call_id.clone(), child_session_id.clone()))
-                    .or_default()
-                    .1 = true;
-            }
-            TracePayload::ChildAgent { call_id, event } => {
-                let Some(child_session_id) = trace.session_id.clone() else {
-                    continue;
-                };
-                lanes
-                    .entry((attempt, call_id.clone(), child_session_id))
-                    .or_default()
-                    .push((*seq, event.clone()));
-            }
-            _ => {}
+        let event = trace.legacy_agent_event();
+        if let Some(AgentEvent::ChildSessionStarted {
+            child_session_id,
+            call_id,
+        }) = &event
+        {
+            brackets
+                .entry((attempt, call_id.clone(), child_session_id.clone()))
+                .or_default()
+                .0 = true;
+            continue;
         }
+        if let Some(AgentEvent::ChildSessionEnded {
+            child_session_id,
+            call_id,
+            ..
+        }) = &event
+        {
+            brackets
+                .entry((attempt, call_id.clone(), child_session_id.clone()))
+                .or_default()
+                .1 = true;
+            continue;
+        }
+        let Some(call_id) = trace.child_call_id() else {
+            continue;
+        };
+        let Some(event) = event else {
+            continue;
+        };
+        let Some(child_session_id) = trace.session_id.clone() else {
+            continue;
+        };
+        lanes
+            .entry((attempt, call_id.to_owned(), child_session_id))
+            .or_default()
+            .push((*seq, event));
     }
 
     let mut lanes: Vec<ChildLane> = lanes

@@ -4,6 +4,7 @@
 //! as the CLI map their own file-format configuration into them; the engine
 //! never parses TOML or constructs providers.
 
+#![allow(deprecated)]
 use std::path::PathBuf;
 use std::time::Duration;
 

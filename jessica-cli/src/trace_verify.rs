@@ -17,9 +17,11 @@
 //! module only proves that the events a trace claims to have recorded exist in
 //! the legacy log with identical timestamps and payloads.
 
+#![allow(deprecated)]
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
+use jessica_core::event::LegacyMirrorPolicy;
 use jessica_core::trace::{TraceEvent, TracePayload, TraceTurnMode, TurnId};
 use jessica_core::types::{
     AgentEvent, Message, PermissionDecision, Role, SessionEndReason, SessionId, ToolCall,
@@ -982,6 +984,7 @@ pub(crate) fn structural_failure(turn_id: String, message: String) -> TurnVerifi
         digest: None,
         status: TraceStatus::Invalid,
         problems: vec![TraceProblem::new(None, "trace_structure", message)],
+        unsupported_events: Vec::new(),
         replay: None,
         tombstone: None,
     }
@@ -1034,6 +1037,22 @@ pub(crate) fn verify_stored_turn(
     (verification, replay_entries)
 }
 
+/// Projects one trace entry to the legacy event that must be mirrored.
+///
+/// Child events, trace-only domain events, and unknown event kinds never
+/// require a legacy row. This is the single compatibility bridge used by both
+/// mirror verification and bundle export.
+fn mirrored_legacy_event(entry: &Entry) -> Option<AgentEvent> {
+    if entry.event.child_call_id().is_some() {
+        return None;
+    }
+    let payload = entry.event.payload.event_payload()?;
+    if payload.legacy_mirror_policy() == LegacyMirrorPolicy::Forbidden {
+        return None;
+    }
+    payload.to_legacy_agent_event()
+}
+
 /// Returns the legacy mirror rows that a verified trace actually consumed.
 ///
 /// The result is ordered like the trace entries and contains only the
@@ -1048,12 +1067,10 @@ pub(crate) fn exported_legacy_rows(
     let mut legacy = load_legacy_index(store, &entries)?;
     let mut rows = Vec::new();
     for entry in &entries {
-        let TracePayload::Agent { event } = &entry.event.payload else {
+        let Some(event) = mirrored_legacy_event(entry) else {
             continue;
         };
-        if is_trace_only(event) {
-            continue;
-        }
+        let event = &event;
         let Some(session) = entry.event.session_id.as_ref() else {
             continue;
         };
@@ -1082,10 +1099,7 @@ pub(crate) fn exported_legacy_rows(
 fn load_legacy_index(store: &EventStore, entries: &[Entry]) -> Result<LegacyIndex, String> {
     let mut sessions = BTreeSet::new();
     for entry in entries {
-        let TracePayload::Agent { event } = &entry.event.payload else {
-            continue;
-        };
-        if is_trace_only(event) {
+        if mirrored_legacy_event(entry).is_none() {
             continue;
         }
         let Some(session) = entry.event.session_id.as_ref() else {
@@ -1150,6 +1164,17 @@ struct SignatureOutcome {
     summary: String,
 }
 
+/// One trace event kind/version the verifier preserved but cannot interpret.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(crate) struct UnsupportedEvent {
+    /// Trace sequence number.
+    pub(crate) seq: u64,
+    /// Stable event kind.
+    pub(crate) kind: String,
+    /// Event schema version.
+    pub(crate) version: u16,
+}
+
 /// Result of verifying one turn.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub(crate) struct TurnVerification {
@@ -1165,6 +1190,9 @@ pub(crate) struct TurnVerification {
     pub(crate) status: TraceStatus,
     /// Findings that make an invalid trace invalid.
     pub(crate) problems: Vec<TraceProblem>,
+    /// Event kinds/versions that were structurally preserved but not interpreted.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(crate) unsupported_events: Vec<UnsupportedEvent>,
     /// Execution-parity result, present only when `--replay` was requested.
     pub(crate) replay: Option<ReplayVerification>,
     /// Tombstone details, present only when the turn was pruned/forgotten.
@@ -1214,6 +1242,7 @@ pub(crate) fn pruned_verification(tombstone: &TraceTombstone) -> TurnVerificatio
         digest: Some(tombstone.original_digest.clone()),
         status: TraceStatus::Pruned,
         problems: Vec::new(),
+        unsupported_events: Vec::new(),
         replay: None,
         tombstone: Some(TombstoneReport::from(tombstone)),
     }
@@ -1425,6 +1454,12 @@ pub(crate) fn print_verification_text(turns: &[TurnVerification], summary: Trace
                 tombstone.kind, tombstone.removed_at, tombstone.reason
             );
         }
+        for unsupported in &turn.unsupported_events {
+            println!(
+                "  seq {} unsupported event {} v{}",
+                unsupported.seq, unsupported.kind, unsupported.version
+            );
+        }
         for problem in &turn.problems {
             match problem.seq {
                 Some(seq) => println!("  seq {seq} [{}] {}", problem.kind, problem.message),
@@ -1505,6 +1540,7 @@ pub(crate) fn verify_entries(
         digest: None,
         status,
         problems: verifier.problems,
+        unsupported_events: verifier.unsupported_events,
         replay: None,
         tombstone: None,
     }
@@ -1518,6 +1554,8 @@ struct Verifier {
     legacy: Option<LegacyIndex>,
     /// Findings accumulated so far.
     problems: Vec<TraceProblem>,
+    /// Domain event kinds/versions preserved but outside this verifier's vocabulary.
+    unsupported_events: Vec<UnsupportedEvent>,
     /// Round lifecycle per `(attempt, session)`.
     rounds: BTreeMap<Attribution, RoundState>,
     /// Permission decisions per `(attempt, session)`.
@@ -1559,6 +1597,7 @@ impl Verifier {
             turn_mode,
             legacy,
             problems,
+            unsupported_events: Vec::new(),
             rounds: BTreeMap::new(),
             permissions: BTreeMap::new(),
             finished_calls: BTreeMap::new(),
@@ -1595,6 +1634,26 @@ impl Verifier {
                 TracePayload::Agent { event } => self.on_agent_event(entry, event),
                 TracePayload::ChildAgent { call_id, event } => {
                     self.on_child_event(entry, call_id, event);
+                }
+                TracePayload::Event { .. } => {
+                    if let Some(event) = entry.event.legacy_agent_event() {
+                        if let Some(call_id) = entry.event.child_call_id() {
+                            self.on_child_event(entry, call_id, &event);
+                        } else {
+                            self.on_agent_event(entry, &event);
+                        }
+                    } else if let TracePayload::Event {
+                        event_kind,
+                        version,
+                        ..
+                    } = &entry.event.payload
+                    {
+                        self.unsupported_events.push(UnsupportedEvent {
+                            seq: entry.seq,
+                            kind: event_kind.to_string(),
+                            version: *version,
+                        });
+                    }
                 }
             }
         }
@@ -3635,7 +3694,7 @@ mod tests {
 
         assert_eq!(result.status, TraceStatus::Ok);
         assert_eq!(result.problems, Vec::new());
-        assert_eq!(result.schema_version, Some(4));
+        assert_eq!(result.schema_version, Some(5));
         assert_eq!(result.entries, Some(10));
     }
 
@@ -4204,7 +4263,7 @@ mod tests {
     fn child_evidence_is_verified_end_to_end() {
         let result = verify(valid_child_turn(), true);
         assert_eq!(result.status, TraceStatus::Ok, "{:?}", result.problems);
-        assert_eq!(result.schema_version, Some(4));
+        assert_eq!(result.schema_version, Some(5));
     }
 
     #[test]
@@ -4729,6 +4788,7 @@ mod tests {
             digest: Some("0".repeat(64)),
             status,
             problems: Vec::new(),
+            unsupported_events: Vec::new(),
             replay: None,
             tombstone: None,
         };
@@ -4752,6 +4812,7 @@ mod tests {
                 "trace_structure",
                 "broken".to_owned(),
             )],
+            unsupported_events: Vec::new(),
             replay: None,
             tombstone: None,
         }]);

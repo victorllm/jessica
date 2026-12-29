@@ -1,5 +1,6 @@
 //! Middleware assembly around one agent run.
 
+#![allow(deprecated)]
 use std::future::Future;
 use std::sync::Arc;
 

@@ -27,9 +27,20 @@
 //! The event is ordered after that call's `RoundStarted` and before its model
 //! output, so replay can rebuild the compressed request without a provider or
 //! tool call. Version-1 through version-3 traces remain readable.
+//!
+//! Schema version 5 adds [`TracePayload::Event`], a generic versioned payload
+//! carrying an event kind, an independent per-kind version, and a JSON value.
+//! New domain events use this payload without changing the trace envelope
+//! version again. Legacy `Agent` and `ChildAgent` payloads remain readable for
+//! v1–v4 traces.
 
+#![allow(deprecated)]
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
+use crate::event::{
+    DomainEvent, EventDataError, EventKind, EventPayload, RUNTIME_EVENT_VERSION, RuntimeEvent,
+};
 use crate::types::{AgentEvent, Message, SessionEndReason, SessionId};
 
 /// Version of the trace envelope produced by this build.
@@ -37,7 +48,11 @@ use crate::types::{AgentEvent, Message, SessionEndReason, SessionId};
 /// A reader must reject envelopes whose version it does not understand rather
 /// than guessing at their semantics. See
 /// [`MIN_SUPPORTED_TRACE_SCHEMA_VERSION`] for the oldest readable version.
-pub const TRACE_SCHEMA_VERSION: u16 = 4;
+pub const TRACE_SCHEMA_VERSION: u16 = 5;
+
+/// Explicit alias for [`TRACE_SCHEMA_VERSION`] emphasizing that the constant
+/// versions the trace envelope, not the domain event vocabulary.
+pub const TRACE_ENVELOPE_VERSION: u16 = TRACE_SCHEMA_VERSION;
 
 /// Oldest trace schema version this build can read.
 ///
@@ -116,6 +131,13 @@ pub struct TraceEvent {
     /// [`TracePayload::ChildAgent`] entry names the child session. Turn-level
     /// markers leave this unset.
     pub session_id: Option<SessionId>,
+    /// Parent tool-call id for a generic child event.
+    ///
+    /// New v5 `Event` payloads use this envelope field instead of nesting a
+    /// separate child payload variant. Legacy `ChildAgent` payloads carry the
+    /// id inside the payload and leave this field unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_call_id: Option<String>,
     /// Entry payload.
     pub payload: TracePayload,
 }
@@ -133,7 +155,28 @@ impl TraceEvent {
             turn_id,
             attempt,
             session_id,
+            parent_call_id: None,
             payload,
+        }
+    }
+
+    /// Attaches the parent tool-call id for a generic child event.
+    pub fn with_parent_call_id(mut self, parent_call_id: impl Into<String>) -> Self {
+        self.parent_call_id = Some(parent_call_id.into());
+        self
+    }
+
+    /// Returns the parsed legacy event when this entry carries one.
+    pub fn legacy_agent_event(&self) -> Option<AgentEvent> {
+        self.payload.legacy_agent_event()
+    }
+
+    /// Returns the parent tool-call id for a child-scoped entry.
+    pub fn child_call_id(&self) -> Option<&str> {
+        match &self.payload {
+            TracePayload::ChildAgent { call_id, .. } => Some(call_id.as_str()),
+            TracePayload::Event { .. } => self.parent_call_id.as_deref(),
+            _ => None,
         }
     }
 }
@@ -157,6 +200,19 @@ pub enum TracePayload {
         call_id: String,
         /// Event observed inside the child session.
         event: AgentEvent,
+    },
+    /// One generic, independently versioned runtime or domain event.
+    ///
+    /// `kind` and `version` identify the event schema; `payload` is the encoded
+    /// event body. Readers must preserve unknown kinds and versions rather than
+    /// treating the trace as structurally corrupt.
+    Event {
+        /// Stable event kind (the outer serde tag already uses `kind`).
+        event_kind: EventKind,
+        /// Independent schema version of this event kind.
+        version: u16,
+        /// Serialized runtime or domain payload.
+        payload: Value,
     },
     /// The recorder observed a broadcast gap and could not persist the lost
     /// events.
@@ -192,6 +248,7 @@ impl TracePayload {
         match self {
             Self::Agent { .. } => "agent",
             Self::ChildAgent { .. } => "child_agent",
+            Self::Event { .. } => "event",
             Self::Gap { .. } => "gap",
             Self::TurnStarted { .. } => "turn_started",
             Self::TurnEnded { .. } => "turn_ended",
@@ -206,7 +263,69 @@ impl TracePayload {
         match self {
             Self::Agent { event } => event.required_trace_schema_version(),
             Self::ChildAgent { .. } => 3,
+            Self::Event { .. } => 5,
             Self::Gap { .. } | Self::TurnStarted { .. } | Self::TurnEnded { .. } => 1,
+        }
+    }
+
+    /// Encodes a legacy [`AgentEvent`] into the unified v5 event payload.
+    pub fn from_agent_event(event: AgentEvent) -> Result<Self, EventDataError> {
+        Self::from_event_payload(event.try_into_event_payload()?)
+    }
+
+    /// Encodes a layered runtime or domain payload into a v5 trace payload.
+    pub fn from_event_payload(payload: EventPayload) -> Result<Self, EventDataError> {
+        match payload {
+            EventPayload::Runtime(runtime) => {
+                let value = serde_json::to_value(&runtime).map_err(EventDataError::Serialize)?;
+                Ok(Self::Event {
+                    event_kind: runtime.kind(),
+                    version: RUNTIME_EVENT_VERSION,
+                    payload: value,
+                })
+            }
+            EventPayload::Domain(domain) => Ok(Self::Event {
+                event_kind: domain.kind,
+                version: domain.version,
+                payload: domain.payload,
+            }),
+        }
+    }
+
+    /// Returns the legacy [`AgentEvent`] representation when the payload has
+    /// one.
+    ///
+    /// Unknown or non-legacy domain events return `None` instead of pretending
+    /// to be an old event.
+    pub fn legacy_agent_event(&self) -> Option<AgentEvent> {
+        self.event_payload()?.to_legacy_agent_event()
+    }
+
+    /// Returns the layered runtime/domain payload represented by this trace
+    /// payload, when the payload carries an event.
+    pub fn event_payload(&self) -> Option<EventPayload> {
+        match self {
+            Self::Event {
+                event_kind,
+                version,
+                payload,
+            } => {
+                if *version == RUNTIME_EVENT_VERSION
+                    && let Some(runtime) = RuntimeEvent::decode(event_kind, payload)
+                {
+                    Some(EventPayload::Runtime(runtime))
+                } else {
+                    Some(EventPayload::Domain(DomainEvent {
+                        kind: event_kind.clone(),
+                        version: *version,
+                        payload: payload.clone(),
+                    }))
+                }
+            }
+            Self::Agent { event } | Self::ChildAgent { event, .. } => {
+                Some(event.clone().into_event_payload())
+            }
+            Self::Gap { .. } | Self::TurnStarted { .. } | Self::TurnEnded { .. } => None,
         }
     }
 }
@@ -251,13 +370,14 @@ mod tests {
         );
 
         assert_eq!(event.schema_version, TRACE_SCHEMA_VERSION);
-        assert_eq!(event.schema_version, 4);
+        assert_eq!(event.schema_version, 5);
         assert!(is_supported_trace_schema_version(1));
         assert!(is_supported_trace_schema_version(2));
         assert!(is_supported_trace_schema_version(3));
         assert!(is_supported_trace_schema_version(4));
+        assert!(is_supported_trace_schema_version(5));
         assert!(!is_supported_trace_schema_version(0));
-        assert!(!is_supported_trace_schema_version(5));
+        assert!(!is_supported_trace_schema_version(6));
     }
 
     #[test]
@@ -337,7 +457,7 @@ mod tests {
         );
 
         let json = serde_json::to_value(&event).expect("trace event must serialize");
-        assert_eq!(json["schema_version"], json!(4));
+        assert_eq!(json["schema_version"], json!(5));
         assert_eq!(json["turn_id"], json!("turn-9"));
         assert_eq!(json["attempt"], json!(1));
         assert_eq!(json["session_id"], json!("cli-9"));
@@ -361,7 +481,7 @@ mod tests {
         );
 
         let json = serde_json::to_value(&event).expect("trace event must serialize");
-        assert_eq!(json["schema_version"], json!(4));
+        assert_eq!(json["schema_version"], json!(5));
         assert_eq!(json["attempt"], json!(2));
         assert_eq!(json["session_id"], json!("child-1"));
         assert_eq!(json["payload"]["kind"], json!("child_agent"));
@@ -449,6 +569,34 @@ mod tests {
             },
         };
         assert_eq!(v4_payload.required_trace_schema_version(), 4);
+
+        let v5_payload = TracePayload::Event {
+            event_kind: EventKind::new("skill.job.enqueued"),
+            version: 3,
+            payload: serde_json::json!({"job_key": "job-1"}),
+        };
+        assert_eq!(v5_payload.required_trace_schema_version(), 5);
+        assert_eq!(v5_payload.kind(), "event");
+    }
+
+    #[test]
+    fn generic_event_payload_preserves_unknown_kind_and_version() {
+        let event = TraceEvent::new(
+            turn(),
+            Some(1),
+            Some(SessionId::new("cli-1")),
+            TracePayload::Event {
+                event_kind: EventKind::new("future.domain.event"),
+                version: 9,
+                payload: serde_json::json!({"opaque": true}),
+            },
+        )
+        .with_parent_call_id("call-7");
+        let json = serde_json::to_value(&event).expect("event must serialize");
+        let decoded: TraceEvent = serde_json::from_value(json).expect("event must decode");
+        assert_eq!(decoded, event);
+        assert_eq!(decoded.parent_call_id.as_deref(), Some("call-7"));
+        assert_eq!(decoded.payload.kind(), "event");
     }
 
     #[test]

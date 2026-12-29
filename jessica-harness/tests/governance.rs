@@ -1,5 +1,6 @@
 //! Behaviour tests for deterministic guards and tool policy.
 
+#![allow(deprecated)]
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 use std::time::Duration;

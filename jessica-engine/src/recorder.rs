@@ -20,6 +20,7 @@
 //! recovery requires one), and `turn_ended` in the same transactions as the
 //! canonical store. There is deliberately no second storage implementation.
 
+#![allow(deprecated)]
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};

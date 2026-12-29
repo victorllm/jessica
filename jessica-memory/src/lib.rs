@@ -44,6 +44,7 @@
 //! entries, mid-term workspace keyword matches, and long-term vector matches
 //! with reciprocal rank fusion while degrading individual failures to warnings.
 
+#![allow(deprecated)]
 #![deny(missing_docs)]
 
 mod audit;
@@ -88,8 +89,13 @@ pub use memory_log::{
 };
 pub use memory_store::{RecallRequest, SqliteMemoryStore, SqliteMemoryStoreError};
 pub use skill_jobs::{
-    MAX_LAST_ERROR_BYTES, MAX_SOURCE_JSON_BYTES, NewSkillJob, SkillJob, SkillJobError, SkillJobId,
-    SkillJobStatus,
+    MAX_LAST_ERROR_BYTES, MAX_SOURCE_JSON_BYTES, NewSkillJob, SKILL_JOB_EVENT_ATTEMPT_FAILED,
+    SKILL_JOB_EVENT_CLAIMED, SKILL_JOB_EVENT_COMPLETED, SKILL_JOB_EVENT_ENQUEUED,
+    SKILL_JOB_EVENT_FAILED, SKILL_JOB_EVENT_RECLAIMED, SKILL_JOB_EVENT_SKILL_WRITTEN,
+    SKILL_JOB_EVENT_VERSION, SkillJob, SkillJobAttemptFailedEvent, SkillJobClaimedEvent,
+    SkillJobCompletedEvent, SkillJobEnqueuedEvent, SkillJobError, SkillJobEvent,
+    SkillJobFailedEvent, SkillJobId, SkillJobReclaimedEvent, SkillJobSkillWrittenEvent,
+    SkillJobStatus, SkillProjectionRebuild, register_skill_job_event_schemas, skill_job_key,
 };
 pub use skill_log::{
     NewSkill, Skill, SkillId, SkillLog, SkillLogError, SkillSource, SkillStatus, SqliteSkillStore,
