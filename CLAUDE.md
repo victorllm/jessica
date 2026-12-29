@@ -31,15 +31,24 @@ Workspace 使用 `resolver = "2"`，成员 crate 如下：
 | `jessica-memory` | 事件存储与记忆 | `jessica-core` |
 | `jessica-engine` | 受治理 turn 生命周期、ports 与治理顺序 | `jessica-core`、`jessica-runtime`、`jessica-harness`、`jessica-memory` |
 | `jessica-tools` | 原生工具与 WASM 工具注册 | `jessica-core`（Task 3.3 起可依赖 `jessica-sandbox`） |
-| `jessica-cli` | 可执行入口与装配 | 所有实现层 |
+| `jessica-config` | 纯配置 schema、解析、校验与热加载 | 无内部依赖 |
+| `jessica-mcp` | MCP stdio 客户端与工具发现 | `jessica-core` |
+| `jessica-evidence` | trace 证据审计、replay、digest、bundle、signature、lifecycle | `jessica-core`、`jessica-memory`、`jessica-engine`、`jessica-runtime` |
+| `jessica-app` | 运行时装配、engine ports、工具/记忆/技能适配 | `jessica-core`、`jessica-config`、`jessica-engine`、`jessica-runtime`、`jessica-harness`、`jessica-providers`、`jessica-tools`、`jessica-memory` |
+| `jessica-acp` | ACP v1 服务、会话、持久化索引、事件投影、终端后端 | `jessica-core`、`jessica-engine`、`jessica-runtime`、`jessica-tools`、`jessica-mcp`、`jessica-app` |
+| `jessica-cli` | 薄命令行适配器：参数解析、模式分发、渲染、进程退出 | 上述库 crate（含 `jessica-config`、`jessica-evidence`、`jessica-app`、`jessica-acp`） |
 
 依赖规则（必须遵守）：
 
 - `jessica-core` 不得依赖任何其他内部 crate，也不得引入 wasmtime、sqlx/rusqlite、HTTP 客户端等实现层重依赖。
 - `jessica-runtime`、`jessica-sandbox`、`jessica-harness` 只依赖 `jessica-core`。
 - `jessica-engine` 只依赖 `jessica-core`、`jessica-runtime`、`jessica-harness`、`jessica-memory`；不得依赖 `jessica-cli`、`jessica-providers`、`jessica-tools`、`jessica-sandbox`。
-- `jessica-cli` 依赖所有实现层（含 `jessica-engine`），用于最终装配。
-- 任何内部依赖只能指向更低层，禁止反向依赖或循环依赖。
+- `jessica-config` 是纯配置库，不依赖 engine/harness/providers/runtime/tools；配置到运行时类型的转换由 `jessica-app::config_map` 承担。
+- `jessica-mcp` 不依赖 `jessica-cli`、`jessica-app`、`jessica-tools`；它以中性 `McpToolDescriptor` 暴露工具。
+- `jessica-evidence` 不依赖 `jessica-config`、`jessica-app`、`jessica-acp`、`jessica-cli`。
+- `jessica-app` 不依赖 `jessica-acp`、`jessica-cli`；`jessica-acp` 不依赖 `jessica-cli`，正常依赖中也不直接依赖 `jessica-config`。
+- `jessica-cli` 只保留参数解析、模式分发、输出渲染、进程信号与装配，不直接依赖 `agent-client-protocol`、`toml`、`ed25519-dalek`、`getrandom` 等实现性依赖。
+- 任何内部依赖只能指向更低层，禁止反向依赖或循环依赖；`jessica-cli/tests/architecture_boundaries.rs` 对关键边界做契约检查。
 
 ## 公共 API 冻结与版本策略
 

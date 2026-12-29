@@ -1250,22 +1250,62 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8f42a60cbdf9a97f5d2305f08a87dc4e09308d1276d28c869c684d7777685682"
 
 [[package]]
-name = "jessica-cli"
+name = "jessica-acp"
 version = "0.20.1"
 dependencies = [
  "agent-client-protocol",
  "async-trait",
- "ed25519-dalek",
+ "futures",
+ "jessica-app",
+ "jessica-config",
+ "jessica-core",
+ "jessica-engine",
+ "jessica-mcp",
+ "jessica-runtime",
+ "jessica-tools",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-util",
+ "tracing",
+]
+
+[[package]]
+name = "jessica-app"
+version = "0.20.1"
+dependencies = [
+ "async-trait",
  "futures",
  "getrandom 0.4.3",
+ "jessica-config",
  "jessica-core",
  "jessica-engine",
  "jessica-harness",
  "jessica-memory",
  "jessica-providers",
  "jessica-runtime",
- "jessica-sandbox",
  "jessica-tools",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-util",
+ "tracing",
+]
+
+[[package]]
+name = "jessica-cli"
+version = "0.20.1"
+dependencies = [
+ "jessica-acp",
+ "jessica-app",
+ "jessica-config",
+ "jessica-core",
+ "jessica-engine",
+ "jessica-evidence",
+ "jessica-harness",
+ "jessica-memory",
+ "jessica-runtime",
  "rusqlite",
  "serde",
  "serde_json",
@@ -1273,6 +1313,16 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tokio-util",
+]
+
+[[package]]
+name = "jessica-config"
+version = "0.20.1"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
  "toml",
  "tracing",
 ]
@@ -1308,6 +1358,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "jessica-evidence"
+version = "0.20.1"
+dependencies = [
+ "ed25519-dalek",
+ "getrandom 0.4.3",
+ "jessica-core",
+ "jessica-engine",
+ "jessica-memory",
+ "jessica-runtime",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror 2.0.21",
+ "tokio",
+]
+
+[[package]]
 name = "jessica-harness"
 version = "0.20.1"
 dependencies = [
@@ -1319,6 +1386,19 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tracing",
+]
+
+[[package]]
+name = "jessica-mcp"
+version = "0.20.1"
+dependencies = [
+ "async-trait",
+ "jessica-core",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-util",
 ]
 
 [[package]]

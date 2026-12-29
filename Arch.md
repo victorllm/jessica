@@ -33,10 +33,9 @@ Jessica 是一个确定性 Rust Agent 运行时，核心目标不是让模型“
 └───────────────────────────────┬──────────────────────────────────────┘
                                 │
 ┌───────────────────────────────▼──────────────────────────────────────┐
-│ jessica-cli：适配器与进程级组合根                                     │
-│  TOML/config · provider 构造 · native/WASM/MCP 工具 · 终端/ACP 输出   │
-│  sensors · acceptance check · memory/skill 装配 · 信号处理             │
-│  实现 engine ports ──► build_engine 每轮装配一个 Engine               │
+│ jessica-cli：薄命令行适配器                                           │
+│  参数解析 · 模式分发 · 文本/JSON 渲染 · 信号处理 · 进程退出           │
+│  领域能力经 jessica-config / evidence / app / acp / mcp 库调用         │
 └───────────────────────────────┬──────────────────────────────────────┘
                                 │
 ┌───────────────────────────────▼──────────────────────────────────────┐
@@ -69,7 +68,7 @@ Jessica 是一个确定性 Rust Agent 运行时，核心目标不是让模型“
 │ SQLite EventStore / TraceStore / TraceChain / Memory / Skill 存储     │
 └──────────────────────────────────────────────────────────────────────┘
 
-除 `jessica-tools → jessica-sandbox`、`jessica-engine → runtime/harness/memory` 和 `jessica-cli → 全部实现层` 外，实现层只依赖 jessica-core；engine 拥有唯一受治理 turn 路径，CLI 只做适配与最终装配。
+除 `jessica-tools → jessica-sandbox`、`jessica-engine → runtime/harness/memory` 以及 ADR-0004 定义的领域/应用库依赖外，实现层只依赖 jessica-core；engine 拥有唯一受治理 turn 路径，CLI 只做薄适配、渲染与最终进程装配。
 ```
 
 ---
@@ -88,7 +87,12 @@ Workspace 使用 `resolver = "2"`，版本单一来源为根 `Cargo.toml` 的 `[
 | `jessica-tools` | 原生工具与 WASM 工具适配 | `jessica-core`、`jessica-sandbox` | `tokio` |
 | `jessica-memory` | 事件溯源、trace 存储、分层记忆、技能库 | `jessica-core` | `rusqlite`、`sha2`、`tokio` |
 | `jessica-engine` | 受治理 turn 装配、ports、journal/pump、acceptance、resume、replay | `jessica-core`、`jessica-runtime`、`jessica-harness`、`jessica-memory` | `tokio`、`tokio-util`、`thiserror`、`sha2`、`async-trait` |
-| `jessica-cli` | 可执行入口、进程级资源装配、ACP 适配 | 所有实现层（含 `jessica-engine`） | `agent-client-protocol`、`toml`、`tokio` |
+| `jessica-config` | 纯配置 schema、TOML 解析、校验、热加载 | 无 | `serde`、`serde_json`、`toml`、`tokio`、`thiserror` |
+| `jessica-mcp` | MCP stdio 客户端、工具发现与调用 | `jessica-core` | `tokio`、`serde`、`thiserror` |
+| `jessica-evidence` | trace 证据审计、verifier、replay、digest、bundle、signature、lifecycle | `jessica-core`、`jessica-memory`、`jessica-engine`、`jessica-runtime` | `serde`、`sha2`、`ed25519-dalek`、`getrandom`、`tokio` |
+| `jessica-app` | 运行时装配、engine ports、工具目录、记忆/技能/委派适配、config map | `jessica-core`、`jessica-config`、`jessica-engine`、`jessica-runtime`、`jessica-harness`、`jessica-providers`、`jessica-tools`、`jessica-memory` | `tokio`、`async-trait`、`thiserror`、`tracing` |
+| `jessica-acp` | ACP v1 服务、会话、持久化索引、事件投影、客户端终端 | `jessica-core`、`jessica-engine`、`jessica-runtime`、`jessica-tools`、`jessica-mcp`、`jessica-app` | `agent-client-protocol`、`tokio`、`serde_json`、`thiserror` |
+| `jessica-cli` | 薄命令行适配器：参数解析、模式分发、输出渲染、进程信号 | `jessica-core`、`jessica-engine`、`jessica-memory`、`jessica-config`、`jessica-evidence`、`jessica-app`、`jessica-acp` | `tokio`、`serde_json`、`sha2`、`thiserror` |
 
 依赖规则：
 
@@ -97,7 +101,8 @@ Workspace 使用 `resolver = "2"`，版本单一来源为根 `Cargo.toml` 的 `[
 - `jessica-runtime`、`jessica-sandbox`、`jessica-harness` 只依赖 `jessica-core`。
 - `jessica-tools` 自 Task 3.3 起可依赖 `jessica-sandbox`。
 - `jessica-engine` 只依赖 `jessica-core`、`jessica-runtime`、`jessica-harness`、`jessica-memory`；不得依赖 CLI、provider、工具或沙箱实现。
-- `jessica-cli` 是唯一进程级组合根，拥有 provider、数据库、MCP、ACP 和配置等资源；但受治理 turn 只能经 `jessica-engine` 装配。
+- `jessica-config` 不依赖 engine/harness/providers/runtime/tools；`jessica-mcp` 不依赖 CLI/app/tools；`jessica-evidence` 不依赖 config/app/ACP/CLI；`jessica-app` 不依赖 ACP/CLI；`jessica-acp` 不依赖 CLI，正常依赖中不直接依赖 config。
+- `jessica-cli` 是唯一进程级组合根，但只负责命令解析、模式分发、渲染、信号与装配；CLI 领域能力分别位于 config、MCP、evidence、app 与 ACP 库 crate。
 
 这条依赖线不是形式要求，而是为了保证：
 
@@ -123,9 +128,14 @@ graph TD
         SANDBOX["jessica-sandbox<br/>wasmtime / WASI"]
         TOOLS["jessica-tools<br/>native tools / WASM adapter"]
         ENGINE["jessica-engine<br/>governed turn / ports / journal / pump"]
+        CFG["jessica-config<br/>schema / validation / hot reload"]
+        MCP["jessica-mcp<br/>stdio client / tool discovery"]
+        EVID["jessica-evidence<br/>verify / replay / digest / bundle / sign"]
     end
 
-    CLI["jessica-cli<br/>进程级组合根 + 适配器<br/>CLI / ACP / MCP / policy simulate"]
+    APP["jessica-app<br/>runtime assembly / engine ports / tool catalog"]
+    ACP["jessica-acp<br/>ACP server / session / store / events / terminal"]
+    CLI["jessica-cli<br/>薄适配器 / args / dispatch / render"]
 
     RT --> CORE
     HARNESS --> CORE
@@ -139,14 +149,32 @@ graph TD
     ENGINE --> HARNESS
     ENGINE --> MEM
 
+    MCP --> CORE
+    EVID --> CORE
+    EVID --> MEM
+    EVID --> ENGINE
+    EVID --> RT
+    APP --> CORE
+    APP --> CFG
+    APP --> ENGINE
+    APP --> RT
+    APP --> HARNESS
+    APP --> PROV
+    APP --> MEM
+    APP --> TOOLS
+    ACP --> CORE
+    ACP --> ENGINE
+    ACP --> RT
+    ACP --> TOOLS
+    ACP --> MCP
+    ACP --> APP
     CLI --> CORE
-    CLI --> RT
-    CLI --> HARNESS
-    CLI --> PROV
-    CLI --> MEM
-    CLI --> SANDBOX
-    CLI --> TOOLS
     CLI --> ENGINE
+    CLI --> MEM
+    CLI --> CFG
+    CLI --> EVID
+    CLI --> APP
+    CLI --> ACP
 
     EXT0["serde / serde_json<br/>thiserror / async-trait / futures"]:::ext
     EXT1["tokio / tokio-util"]:::ext
@@ -176,7 +204,30 @@ graph TD
 
 - `jessica-core` 只依赖轻量契约与序列化库，不接触 wasmtime、SQLite、HTTP 或 ACP。
 - 实现层内部边只有 `jessica-tools → jessica-sandbox`，以及 `jessica-engine` 对 runtime/harness/memory 的受控依赖。
-- `jessica-engine` 是唯一受治理 turn 装配点；`jessica-cli` 是唯一进程级资源汇合点，通过 engine 运行 turn。
+- `jessica-engine` 是唯一受治理 turn 装配点；`jessica-app` 承担应用装配，`jessica-cli` 只做薄适配、渲染与进程退出。
+
+### 3.3 CLI 领域能力库化（ADR-0004）
+
+P1 将 `jessica-cli` 中的领域能力与呈现逻辑分离：
+
+- `jessica-config`：配置 schema、TOML 解析、校验、热加载；不依赖 engine/provider/tools。
+- `jessica-mcp`：stdio MCP 客户端、分页工具发现、内容受限错误；以中性 `McpToolDescriptor` 暴露工具。
+- `jessica-evidence`：trace verify/replay/digest/audit/manifest/sign/bundle/lifecycle；库层不解析 CLI 参数、不调用 `process::exit`。
+- `jessica-app`：`RuntimeAssembly` / `RuntimeManager`、engine ports、工具目录、memory/skills/delegation 装配和配置转换。
+- `jessica-acp`：ACP v1 服务、会话、持久化索引、事件投影、MCP/终端适配；通过 `AcpOptions` 与 `RuntimeManager` 接收宿主能力。
+- `jessica-cli`：薄壳，保留 `main`、`args`、`dispatch`、`repl`、`data_lifecycle`、`policy_command`、信号与终端呈现。
+
+```text
+jessica-core
+  ├── jessica-config (pure; no engine/provider/tools)
+  ├── jessica-mcp (core only)
+  ├── jessica-evidence (core + memory + engine + runtime)
+  ├── jessica-app (core + config + engine + runtime + harness + providers + tools + memory)
+  ├── jessica-acp (core + engine + runtime + tools + mcp + app)
+  └── jessica-cli (thin adapter over the libraries above)
+```
+
+应用与库 crate 的边界由 `jessica-cli/tests/architecture_boundaries.rs` 固定；`jessica-cli` 不再直接依赖 `agent-client-protocol`、`toml`、`ed25519-dalek` 或 `getrandom`。
 
 ---
 
@@ -766,7 +817,7 @@ cargo run -p jessica-engine --example governed_turn
 | --- | --- | --- | --- |
 | Native | `jessica-tools` | 每轮按 workspace 重建 | 文件工具受 workspace 约束；bash/exec 受 supervisor 约束 |
 | WASM | `jessica-tools::WasmTool` + `jessica-sandbox` | 启动时编译，跨轮共享 handle | WASI p1，无网络，只读 preopen |
-| MCP | `jessica-cli::mcp` | 每个 ACP 会话独立子进程 | 宿主无法证明安全性，按外部进程处理 |
+| MCP | `jessica-mcp` + `jessica-acp` | 每个 ACP 会话独立子进程 | 宿主无法证明安全性，按外部进程处理 |
 | Delegation | `jessica-runtime::DelegateTaskTool` | 每轮构建 | 单层子 Agent，只拿原生工具子集 |
 
 ### 8.2 宿主拥有 descriptor
@@ -1470,17 +1521,17 @@ cargo clippy -p <crate> -- -D warnings
 | Engine 事件存储与离线回放 | `jessica-engine/src/{recorder,replay}.rs` |
 | Engine artifact / result / `read_artifact` | `jessica-engine/src/artifacts.rs` |
 | Embedder 示例 | `jessica-engine/examples/governed_turn.rs` |
-| CLI 组合根与端口适配 | `jessica-cli/src/{app,engine_ports}.rs` |
-| 配置 | `jessica-cli/src/config.rs` |
-| 工具目录与 descriptor | `jessica-engine/src/tooling.rs`（descriptor、`CatalogProfile`、catalog）；`jessica-cli/src/tools/{mod,catalog,descriptor}.rs`（候选装配、hidden reason 报告） |
-| CLI 审批门与 `policy simulate` | `jessica-cli/src/{governance,policy_command}.rs` |
-| 子 Agent 工厂 | `jessica-cli/src/delegation.rs` |
-| ACP | `jessica-cli/src/{acp,acp_events,acp_session,acp_store}.rs` |
-| MCP | `jessica-cli/src/mcp.rs` |
-| 回放子命令 | `jessica-cli/src/trace_replay.rs` |
-| Trace 验证/摘要/bundle | `jessica-cli/src/{trace_verify,trace_digest,trace_bundle}.rs` |
-| 热重载 | `jessica-cli/src/hot_reload.rs` |
-| 记忆/技能装配 | `jessica-cli/src/{memory,skills}.rs` |
+| 应用运行时装配与 ports | `jessica-app/src/{runtime,manager,engine_ports,provider,config_map}.rs` |
+| 配置与热加载 | `jessica-config/src/{schema,error,watch,defaults}.rs` |
+| 工具目录与 descriptor | `jessica-engine/src/tooling.rs`（descriptor/catalog）；`jessica-app/src/tools/{mod,catalog,descriptor,runner}.rs`（候选装配）；`jessica-cli/src/tools.rs`（命令输出） |
+| CLI 审批门与 `policy simulate` | `jessica-app/src/{governance,approval}.rs`；`jessica-cli/src/policy_command.rs` |
+| 子 Agent 工厂 | `jessica-app/src/delegation.rs` |
+| ACP | `jessica-acp/src/{server,options,events,session,store,terminal}.rs` |
+| MCP | `jessica-mcp/src/lib.rs` |
+| 回放与 trace 证据 | `jessica-evidence/src/{trace_verify,trace_replay,trace_digest,trace_audit,trace_bundle,trace_lifecycle,trace_manifest,trace_sign}.rs` |
+| 热加载终端呈现 | `jessica-cli/src/hot_reload.rs` |
+| 记忆/技能装配 | `jessica-app/src/{memory,skills}.rs` |
+| CLI 参数/命令/进程壳 | `jessica-cli/src/{main,args,dispatch,repl,error,acp,skills,data_lifecycle,shutdown}.rs` |
 
 ---
 

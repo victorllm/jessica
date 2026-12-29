@@ -18,9 +18,9 @@ use jessica_memory::{
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
-use crate::app::CliError;
-use crate::config::HarnessConfig;
-use crate::trace_lifecycle::{DataTracePlan, forget_data, plan_forget_data};
+use crate::error::CliError;
+use jessica_config::HarnessConfig;
+use jessica_evidence::trace_lifecycle::{DataTracePlan, forget_data, plan_forget_data};
 
 /// Version of the JSON data-lifecycle report.
 const REPORT_VERSION: u32 = 1;
@@ -273,6 +273,297 @@ struct SessionPlan {
     trace: DataTracePlan,
 }
 
+type StoreOutcome = (DataReceiptStatus, u64, Option<String>);
+
+fn outcome_from_result(result: Result<usize, String>) -> StoreOutcome {
+    match result {
+        Ok(0) => (DataReceiptStatus::AlreadyAbsent, 0, None),
+        Ok(count) => (
+            DataReceiptStatus::Deleted,
+            u64::try_from(count).unwrap_or(u64::MAX),
+            None,
+        ),
+        Err(error) => (DataReceiptStatus::Failed, 0, Some(error)),
+    }
+}
+
+fn ensure_no_active_jobs(session: &str, active: u64) -> Result<(), CliError> {
+    if active > 0 {
+        return Err(CliError::DataLifecycleFailed {
+            summary: format!(
+                "session `{session}` still has {active} active skill job(s); finish or cancel them first"
+            ),
+        });
+    }
+    Ok(())
+}
+
+async fn forget_memory_status(
+    config: &HarnessConfig,
+    root: &Path,
+    session: &str,
+    now: i64,
+) -> Result<StoreOutcome, CliError> {
+    let path = resolve(root, &config.memory.path);
+    if !path.exists() {
+        return Ok((
+            DataReceiptStatus::AlreadyAbsent,
+            0,
+            Some("memory database does not exist".to_owned()),
+        ));
+    }
+    let session_id = SessionId::new(session.to_owned());
+    let result = tokio::task::spawn_blocking(move || -> Result<usize, String> {
+        let mut log = MemoryLog::open(&path).map_err(|error| error.to_string())?;
+        log.soft_delete_session(&session_id, Timestamp::from_millis(now))
+            .map_err(|error| error.to_string())
+    })
+    .await
+    .map_err(CliError::TraceTask)?;
+    Ok(outcome_from_result(result))
+}
+
+async fn forget_skills_status(
+    config: &HarnessConfig,
+    root: &Path,
+    session: &str,
+    now: i64,
+    delete_jobs: bool,
+) -> Result<StoreOutcome, CliError> {
+    let path = resolve(root, &config.skills.path);
+    if !path.exists() {
+        return Ok((
+            DataReceiptStatus::AlreadyAbsent,
+            0,
+            Some("skill database does not exist".to_owned()),
+        ));
+    }
+    let session_id = SessionId::new(session.to_owned());
+    let result = tokio::task::spawn_blocking(move || -> Result<usize, String> {
+        let mut log = SkillLog::open(&path).map_err(|error| error.to_string())?;
+        if delete_jobs {
+            log.delete_terminal_jobs_for_session(&session_id)
+                .map_err(|error| error.to_string())
+        } else {
+            log.soft_delete_session(&session_id, Timestamp::from_millis(now))
+                .map_err(|error| error.to_string())
+        }
+    })
+    .await
+    .map_err(CliError::TraceTask)?;
+    Ok(outcome_from_result(result))
+}
+
+async fn forget_acp_status(
+    config: &HarnessConfig,
+    root: &Path,
+    session: &str,
+) -> Result<StoreOutcome, CliError> {
+    let Some(state_dir) = config.acp.state_dir.as_ref() else {
+        return Ok((
+            DataReceiptStatus::AlreadyAbsent,
+            0,
+            Some("ACP persistence is not configured".to_owned()),
+        ));
+    };
+    let state_dir = resolve(root, state_dir);
+    match jessica_acp::store::delete_index_if_present(
+        &state_dir,
+        session,
+        config.acp.max_history_messages,
+    )
+    .await
+    {
+        Ok(true) => Ok((DataReceiptStatus::Deleted, 1, None)),
+        Ok(false) => Ok((DataReceiptStatus::AlreadyAbsent, 0, None)),
+        Err(error) => Ok((DataReceiptStatus::Failed, 0, Some(error.to_string()))),
+    }
+}
+
+async fn forget_trace_status(
+    events_path: &Path,
+    session: &str,
+    reason: &str,
+    now: i64,
+) -> Result<(DataReceiptStatus, u64, u64, Option<String>), CliError> {
+    let path = events_path.to_path_buf();
+    let session_id = session.to_owned();
+    let reason = reason.to_owned();
+    let result = tokio::task::spawn_blocking(move || {
+        forget_data(&path, &session_id, &reason, Timestamp::from_millis(now))
+    })
+    .await
+    .map_err(CliError::TraceTask)?;
+    Ok(match result {
+        Ok(plan) if plan.already_absent => (DataReceiptStatus::AlreadyAbsent, 0, 0, None),
+        Ok(plan) => (DataReceiptStatus::Deleted, plan.turns, plan.bytes, None),
+        Err(error) => (DataReceiptStatus::Failed, 0, 0, Some(error.to_string())),
+    })
+}
+
+async fn begin_forget_operation(
+    events_path: &Path,
+    session: &str,
+    operation_id: &str,
+    reason: &str,
+    now: i64,
+) -> Result<(), CliError> {
+    begin_operation(
+        events_path,
+        NewDataOperation::new(
+            operation_id,
+            DataOperationKind::Forget,
+            DataForgetSelection::Session(session.to_owned()).label(),
+            reason.to_owned(),
+            Timestamp::from_millis(now),
+        )
+        .map_err(|error| CliError::DataLifecycleFailed {
+            summary: error.to_string(),
+        })?,
+    )
+    .await
+}
+
+async fn execute_forget_session(
+    config: &HarnessConfig,
+    root: &Path,
+    session: &str,
+    operation_id: &str,
+    events_path: &Path,
+    now: i64,
+    reason: &str,
+) -> Result<(Vec<StoreReport>, bool), CliError> {
+    let mut stores = Vec::new();
+    let mut failed = false;
+
+    let memory = forget_memory_status(config, root, session, now).await?;
+    failed |= matches!(memory.0, DataReceiptStatus::Failed);
+    record_store(
+        events_path,
+        operation_id,
+        DataStore::Memory,
+        session,
+        memory.0,
+        memory.1,
+        0,
+        memory.2,
+        now,
+        &mut stores,
+    )
+    .await?;
+
+    let skills = forget_skills_status(config, root, session, now, false).await?;
+    failed |= matches!(skills.0, DataReceiptStatus::Failed);
+    record_store(
+        events_path,
+        operation_id,
+        DataStore::Skills,
+        session,
+        skills.0,
+        skills.1,
+        0,
+        skills.2,
+        now,
+        &mut stores,
+    )
+    .await?;
+
+    let jobs = forget_skills_status(config, root, session, now, true).await?;
+    failed |= matches!(jobs.0, DataReceiptStatus::Failed);
+    record_store(
+        events_path,
+        operation_id,
+        DataStore::SkillJobs,
+        session,
+        jobs.0,
+        jobs.1,
+        0,
+        jobs.2,
+        now,
+        &mut stores,
+    )
+    .await?;
+
+    let acp = forget_acp_status(config, root, session).await?;
+    failed |= matches!(acp.0, DataReceiptStatus::Failed);
+    record_store(
+        events_path,
+        operation_id,
+        DataStore::Acp,
+        session,
+        acp.0,
+        acp.1,
+        0,
+        acp.2,
+        now,
+        &mut stores,
+    )
+    .await?;
+
+    record_store(
+        events_path,
+        operation_id,
+        DataStore::Artifacts,
+        session,
+        DataReceiptStatus::Skipped,
+        0,
+        0,
+        Some("artifacts are not session-scoped; use --artifact <digest> or retention".to_owned()),
+        now,
+        &mut stores,
+    )
+    .await?;
+
+    let (trace_status, trace_rows, trace_bytes, trace_detail) = if failed {
+        (
+            DataReceiptStatus::Skipped,
+            0,
+            0,
+            Some("an earlier store failed".to_owned()),
+        )
+    } else {
+        forget_trace_status(events_path, session, reason, now).await?
+    };
+    failed |= matches!(trace_status, DataReceiptStatus::Failed);
+    record_store(
+        events_path,
+        operation_id,
+        DataStore::Trace,
+        session,
+        trace_status,
+        trace_rows,
+        trace_bytes,
+        trace_detail,
+        now,
+        &mut stores,
+    )
+    .await?;
+
+    Ok((stores, failed))
+}
+
+fn render_forget_report(
+    session: &str,
+    operation_id: &str,
+    stores: Vec<StoreReport>,
+    status: &'static str,
+    dry_run: bool,
+    json: bool,
+) -> Result<(), CliError> {
+    render_report(
+        &DataReport {
+            report_version: REPORT_VERSION,
+            operation_id: operation_id.to_owned(),
+            kind: "forget",
+            selector: DataForgetSelection::Session(session.to_owned()).label(),
+            status,
+            dry_run,
+            stores,
+        },
+        json,
+    )
+}
+
 async fn forget_session(
     config: &HarnessConfig,
     root: &Path,
@@ -290,296 +581,30 @@ async fn forget_session(
 
     if options.dry_run {
         let stores = planned_session_stores(session, &plan);
-        render_report(
-            &DataReport {
-                report_version: REPORT_VERSION,
-                operation_id: operation_id.to_owned(),
-                kind: "forget",
-                selector: DataForgetSelection::Session(session.to_owned()).label(),
-                status: "planned",
-                dry_run: true,
-                stores,
-            },
-            options.json,
-        )?;
-        if plan.jobs_active > 0 {
-            return Err(CliError::DataLifecycleFailed {
-                summary: format!(
-                    "session `{session}` still has {} active skill job(s); finish or cancel them first",
-                    plan.jobs_active
-                ),
-            });
-        }
-        return Ok(());
+        render_forget_report(session, operation_id, stores, "planned", true, options.json)?;
+        return ensure_no_active_jobs(session, plan.jobs_active);
     }
 
-    if plan.jobs_active > 0 {
-        return Err(CliError::DataLifecycleFailed {
-            summary: format!(
-                "session `{session}` still has {} active skill job(s); finish or cancel them first",
-                plan.jobs_active
-            ),
-        });
-    }
-
+    ensure_no_active_jobs(session, plan.jobs_active)?;
     let now = now_millis();
-    begin_operation(
-        &events_path,
-        NewDataOperation::new(
-            operation_id,
-            DataOperationKind::Forget,
-            DataForgetSelection::Session(session.to_owned()).label(),
-            options.reason.clone(),
-            Timestamp::from_millis(now),
-        )
-        .map_err(|error| CliError::DataLifecycleFailed {
-            summary: error.to_string(),
-        })?,
-    )
-    .await?;
-
-    let mut stores = Vec::new();
-    let mut failed = false;
-
-    // Memory
-    let memory_path = resolve(root, &config.memory.path);
-    let (memory_status, memory_rows, memory_detail) = if memory_path.exists() {
-        let path = memory_path.clone();
-        let session_id = SessionId::new(session.to_owned());
-        let result = tokio::task::spawn_blocking(move || -> Result<usize, String> {
-            let mut log = MemoryLog::open(&path).map_err(|error| error.to_string())?;
-            log.soft_delete_session(&session_id, Timestamp::from_millis(now))
-                .map_err(|error| error.to_string())
-        })
-        .await
-        .map_err(CliError::TraceTask)?;
-        match result {
-            Ok(0) => (DataReceiptStatus::AlreadyAbsent, 0, None),
-            Ok(count) => (
-                DataReceiptStatus::Deleted,
-                u64::try_from(count).unwrap_or(u64::MAX),
-                None,
-            ),
-            Err(error) => {
-                failed = true;
-                (DataReceiptStatus::Failed, 0, Some(error))
-            }
-        }
-    } else {
-        (
-            DataReceiptStatus::AlreadyAbsent,
-            0,
-            Some("memory database does not exist".to_owned()),
-        )
-    };
-    record_store(
-        &events_path,
-        operation_id,
-        DataStore::Memory,
+    begin_forget_operation(&events_path, session, operation_id, &options.reason, now).await?;
+    let (stores, failed) = execute_forget_session(
+        config,
+        root,
         session,
-        memory_status,
-        memory_rows,
-        0,
-        memory_detail,
-        now,
-        &mut stores,
-    )
-    .await?;
-
-    // Skills and skill jobs share one database.
-    let skills_path = resolve(root, &config.skills.path);
-    let (skills_status, skills_rows, skills_detail) = if skills_path.exists() {
-        let path = skills_path.clone();
-        let session_id = SessionId::new(session.to_owned());
-        let result = tokio::task::spawn_blocking(move || -> Result<usize, String> {
-            let mut log = SkillLog::open(&path).map_err(|error| error.to_string())?;
-            log.soft_delete_session(&session_id, Timestamp::from_millis(now))
-                .map_err(|error| error.to_string())
-        })
-        .await
-        .map_err(CliError::TraceTask)?;
-        match result {
-            Ok(0) => (DataReceiptStatus::AlreadyAbsent, 0, None),
-            Ok(count) => (
-                DataReceiptStatus::Deleted,
-                u64::try_from(count).unwrap_or(u64::MAX),
-                None,
-            ),
-            Err(error) => {
-                failed = true;
-                (DataReceiptStatus::Failed, 0, Some(error))
-            }
-        }
-    } else {
-        (
-            DataReceiptStatus::AlreadyAbsent,
-            0,
-            Some("skill database does not exist".to_owned()),
-        )
-    };
-    record_store(
-        &events_path,
         operation_id,
-        DataStore::Skills,
-        session,
-        skills_status,
-        skills_rows,
-        0,
-        skills_detail,
-        now,
-        &mut stores,
-    )
-    .await?;
-
-    let (jobs_status, jobs_rows, jobs_detail) = if skills_path.exists() {
-        let path = skills_path.clone();
-        let session_id = SessionId::new(session.to_owned());
-        let result = tokio::task::spawn_blocking(move || -> Result<usize, String> {
-            let log = SkillLog::open(&path).map_err(|error| error.to_string())?;
-            log.delete_terminal_jobs_for_session(&session_id)
-                .map_err(|error| error.to_string())
-        })
-        .await
-        .map_err(CliError::TraceTask)?;
-        match result {
-            Ok(0) => (DataReceiptStatus::AlreadyAbsent, 0, None),
-            Ok(count) => (
-                DataReceiptStatus::Deleted,
-                u64::try_from(count).unwrap_or(u64::MAX),
-                None,
-            ),
-            Err(error) => {
-                failed = true;
-                (DataReceiptStatus::Failed, 0, Some(error))
-            }
-        }
-    } else {
-        (
-            DataReceiptStatus::AlreadyAbsent,
-            0,
-            Some("skill database does not exist".to_owned()),
-        )
-    };
-    record_store(
         &events_path,
-        operation_id,
-        DataStore::SkillJobs,
-        session,
-        jobs_status,
-        jobs_rows,
-        0,
-        jobs_detail,
         now,
-        &mut stores,
+        &options.reason,
     )
     .await?;
-
-    // ACP index
-    let (acp_status, acp_rows, acp_detail) = if let Some(state_dir) = config.acp.state_dir.as_ref()
-    {
-        let state_dir = resolve(root, state_dir);
-        match crate::acp_store::delete_index_if_present(
-            &state_dir,
-            session,
-            config.acp.max_history_messages,
-        )
-        .await
-        {
-            Ok(true) => (DataReceiptStatus::Deleted, 1, None),
-            Ok(false) => (DataReceiptStatus::AlreadyAbsent, 0, None),
-            Err(error) => {
-                failed = true;
-                (DataReceiptStatus::Failed, 0, Some(error.to_string()))
-            }
-        }
-    } else {
-        (
-            DataReceiptStatus::AlreadyAbsent,
-            0,
-            Some("ACP persistence is not configured".to_owned()),
-        )
-    };
-    record_store(
-        &events_path,
-        operation_id,
-        DataStore::Acp,
-        session,
-        acp_status,
-        acp_rows,
-        0,
-        acp_detail,
-        now,
-        &mut stores,
-    )
-    .await?;
-
-    // Artifacts have no session ownership.
-    record_store(
-        &events_path,
-        operation_id,
-        DataStore::Artifacts,
-        session,
-        DataReceiptStatus::Skipped,
-        0,
-        0,
-        Some("artifacts are not session-scoped; use --artifact <digest> or retention".to_owned()),
-        now,
-        &mut stores,
-    )
-    .await?;
-
-    // Trace last: keep the evidence until every other store has settled.
-    let (trace_status, trace_rows, trace_bytes, trace_detail) = if failed {
-        (
-            DataReceiptStatus::Skipped,
-            0,
-            0,
-            Some("an earlier store failed".to_owned()),
-        )
-    } else {
-        let path = events_path.clone();
-        let session_id = session.to_owned();
-        let reason = options.reason.clone();
-        let result = tokio::task::spawn_blocking(move || {
-            forget_data(&path, &session_id, &reason, Timestamp::from_millis(now))
-        })
-        .await
-        .map_err(CliError::TraceTask)?;
-        match result {
-            Ok(plan) if plan.already_absent => (DataReceiptStatus::AlreadyAbsent, 0, 0, None),
-            Ok(plan) => (DataReceiptStatus::Deleted, plan.turns, plan.bytes, None),
-            Err(error) => {
-                failed = true;
-                (DataReceiptStatus::Failed, 0, 0, Some(error.to_string()))
-            }
-        }
-    };
-    record_store(
-        &events_path,
-        operation_id,
-        DataStore::Trace,
-        session,
-        trace_status,
-        trace_rows,
-        trace_bytes,
-        trace_detail,
-        now,
-        &mut stores,
-    )
-    .await?;
-
     finish_operation(&events_path, operation_id, failed).await?;
-    let status = if failed { "partial" } else { "complete" };
-    render_report(
-        &DataReport {
-            report_version: REPORT_VERSION,
-            operation_id: operation_id.to_owned(),
-            kind: "forget",
-            selector: DataForgetSelection::Session(session.to_owned()).label(),
-            status,
-            dry_run: false,
-            stores,
-        },
+    render_forget_report(
+        session,
+        operation_id,
+        stores,
+        if failed { "partial" } else { "complete" },
+        false,
         options.json,
     )?;
     if failed {
@@ -592,18 +617,8 @@ async fn forget_session(
     Ok(())
 }
 
-async fn run_prune(
-    config: &HarnessConfig,
-    root: &Path,
-    options: PruneOptions,
-) -> Result<(), CliError> {
-    let selected = [
-        options.memory,
-        options.skills,
-        options.acp,
-        options.artifacts,
-    ];
-    if !selected.iter().any(|value| *value) {
+fn validate_prune_options(options: &PruneOptions) -> Result<(), CliError> {
+    if !(options.memory || options.skills || options.acp || options.artifacts) {
         return Err(CliError::InvalidDataCommand {
             message:
                 "`data prune` requires at least one of --memory, --skills, --acp, or --artifacts"
@@ -621,6 +636,244 @@ async fn run_prune(
                 .to_owned(),
         });
     }
+    Ok(())
+}
+
+async fn count_memory_before(
+    config: &HarnessConfig,
+    root: &Path,
+    older: i64,
+) -> Result<u64, CliError> {
+    let path = resolve(root, &config.memory.path);
+    if !path.exists() {
+        return Ok(0);
+    }
+    tokio::task::spawn_blocking(move || {
+        MemoryLog::open(&path)
+            .and_then(|log| log.count_live_before(Timestamp::from_millis(older)))
+            .map_err(|error| error.to_string())
+    })
+    .await
+    .map_err(CliError::TraceTask)?
+    .map_err(|summary| CliError::DataLifecycleFailed { summary })
+}
+
+async fn count_skills_before(
+    config: &HarnessConfig,
+    root: &Path,
+    older: i64,
+) -> Result<u64, CliError> {
+    let path = resolve(root, &config.skills.path);
+    if !path.exists() {
+        return Ok(0);
+    }
+    tokio::task::spawn_blocking(move || {
+        SkillLog::open(&path)
+            .and_then(|log| log.count_live_before(Timestamp::from_millis(older)))
+            .map_err(|error| error.to_string())
+    })
+    .await
+    .map_err(CliError::TraceTask)?
+    .map_err(|summary| CliError::DataLifecycleFailed { summary })
+}
+
+async fn count_acp_before(
+    config: &HarnessConfig,
+    root: &Path,
+    cutoff: i64,
+) -> Result<u64, CliError> {
+    let Some(state_dir) = config.acp.state_dir.as_ref() else {
+        return Ok(0);
+    };
+    let state_dir = resolve(root, state_dir);
+    let count = jessica_acp::store::count_indexes_before(
+        &state_dir,
+        u64::try_from(cutoff).unwrap_or(u64::MAX),
+        config.acp.max_history_messages,
+    )
+    .await
+    .map_err(CliError::from)?;
+    Ok(u64::try_from(count).unwrap_or(u64::MAX))
+}
+
+async fn plan_prune_stores(
+    config: &HarnessConfig,
+    root: &Path,
+    options: &PruneOptions,
+    cutoff: Option<i64>,
+    now: i64,
+) -> Result<Vec<StoreReport>, CliError> {
+    let mut stores = Vec::new();
+    if options.memory {
+        let count = count_memory_before(config, root, cutoff.unwrap_or(now)).await?;
+        stores.push(StoreReport {
+            store: DataStore::Memory.as_str(),
+            target: "retention".to_owned(),
+            status: "planned",
+            deleted_rows: count,
+            released_bytes: 0,
+            detail: None,
+        });
+    }
+    if options.skills {
+        let count = count_skills_before(config, root, cutoff.unwrap_or(now)).await?;
+        stores.push(StoreReport {
+            store: DataStore::Skills.as_str(),
+            target: "retention".to_owned(),
+            status: "planned",
+            deleted_rows: count,
+            released_bytes: 0,
+            detail: None,
+        });
+    }
+    if options.acp {
+        let count = count_acp_before(config, root, cutoff.unwrap_or(now)).await?;
+        stores.push(StoreReport {
+            store: DataStore::Acp.as_str(),
+            target: "acp-indexes".to_owned(),
+            status: "planned",
+            deleted_rows: count,
+            released_bytes: 0,
+            detail: None,
+        });
+    }
+    if options.artifacts {
+        stores.push(StoreReport {
+            store: DataStore::Artifacts.as_str(),
+            target: "retention".to_owned(),
+            status: "planned",
+            deleted_rows: 0,
+            released_bytes: 0,
+            detail: Some(
+                "artifact cleanup uses configured retention and byte budget; run without --dry-run to apply"
+                    .to_owned(),
+            ),
+        });
+    }
+    Ok(stores)
+}
+
+async fn prune_memory_status(
+    config: &HarnessConfig,
+    root: &Path,
+    older: TokenAge,
+) -> Result<StoreOutcome, CliError> {
+    let path = resolve(root, &config.memory.path);
+    if !path.exists() {
+        return Ok((
+            DataReceiptStatus::AlreadyAbsent,
+            0,
+            Some("memory database does not exist".to_owned()),
+        ));
+    }
+    let result = tokio::task::spawn_blocking(move || -> Result<usize, String> {
+        let mut log = MemoryLog::open(&path).map_err(|error| error.to_string())?;
+        log.soft_delete_before(Timestamp::from_millis(older.0))
+            .map_err(|error| error.to_string())
+    })
+    .await
+    .map_err(CliError::TraceTask)?;
+    Ok(outcome_from_result(result))
+}
+
+async fn prune_skills_status(
+    config: &HarnessConfig,
+    root: &Path,
+    older: TokenAge,
+) -> Result<StoreOutcome, CliError> {
+    let path = resolve(root, &config.skills.path);
+    if !path.exists() {
+        return Ok((
+            DataReceiptStatus::AlreadyAbsent,
+            0,
+            Some("skill database does not exist".to_owned()),
+        ));
+    }
+    let result = tokio::task::spawn_blocking(move || -> Result<usize, String> {
+        let mut log = SkillLog::open(&path).map_err(|error| error.to_string())?;
+        log.soft_delete_before(Timestamp::from_millis(older.0))
+            .map_err(|error| error.to_string())
+    })
+    .await
+    .map_err(CliError::TraceTask)?;
+    Ok(outcome_from_result(result))
+}
+
+async fn prune_acp_status(
+    config: &HarnessConfig,
+    root: &Path,
+    cutoff: i64,
+) -> Result<StoreOutcome, CliError> {
+    let Some(state_dir) = config.acp.state_dir.as_ref() else {
+        return Ok((
+            DataReceiptStatus::AlreadyAbsent,
+            0,
+            Some("ACP persistence is not configured".to_owned()),
+        ));
+    };
+    let state_dir = resolve(root, state_dir);
+    match jessica_acp::store::delete_indexes_before(
+        &state_dir,
+        u64::try_from(cutoff).unwrap_or(u64::MAX),
+        config.acp.max_history_messages,
+    )
+    .await
+    {
+        Ok(0) => Ok((DataReceiptStatus::AlreadyAbsent, 0, None)),
+        Ok(count) => Ok((
+            DataReceiptStatus::Deleted,
+            u64::try_from(count).unwrap_or(u64::MAX),
+            None,
+        )),
+        Err(error) => Ok((DataReceiptStatus::Failed, 0, Some(error.to_string()))),
+    }
+}
+
+async fn prune_artifacts_status(
+    config: &HarnessConfig,
+    root: &Path,
+) -> Result<(DataReceiptStatus, u64, u64, Option<String>), CliError> {
+    let store = ArtifactStore::new(
+        root.to_path_buf(),
+        config.tools.artifact_dir.clone(),
+        config.tools.max_artifact_bytes,
+    )
+    .with_retention(
+        config.tools.artifact_retention_days,
+        config.tools.artifact_max_bytes,
+    );
+    Ok(match store.cleanup().await {
+        Ok(report) => {
+            let status = if report.failed > 0 {
+                DataReceiptStatus::Failed
+            } else if report.deleted == 0 {
+                DataReceiptStatus::AlreadyAbsent
+            } else {
+                DataReceiptStatus::Deleted
+            };
+            (
+                status,
+                u64::try_from(report.deleted).unwrap_or(u64::MAX),
+                report.freed_bytes,
+                Some(format!(
+                    "scanned={} failed={} retained_bytes={}",
+                    report.scanned, report.failed, report.retained_bytes
+                )),
+            )
+        }
+        Err(error) => (DataReceiptStatus::Failed, 0, 0, Some(error.to_string())),
+    })
+}
+
+#[derive(Clone, Copy)]
+struct TokenAge(i64);
+
+async fn run_prune(
+    config: &HarnessConfig,
+    root: &Path,
+    options: PruneOptions,
+) -> Result<(), CliError> {
+    validate_prune_options(&options)?;
     let events_path = events_path(config, root)?;
     let now = now_millis();
     let cutoff = options
@@ -630,90 +883,7 @@ async fn run_prune(
     let selector = prune_selector(&options);
 
     if options.dry_run {
-        let mut stores = Vec::new();
-        if options.memory {
-            let path = resolve(root, &config.memory.path);
-            let older = cutoff.unwrap_or(now);
-            let count = if path.exists() {
-                tokio::task::spawn_blocking(move || {
-                    MemoryLog::open(&path)
-                        .and_then(|log| log.count_live_before(Timestamp::from_millis(older)))
-                        .map_err(|error| error.to_string())
-                })
-                .await
-                .map_err(CliError::TraceTask)?
-                .map_err(|error| CliError::DataLifecycleFailed { summary: error })?
-            } else {
-                0
-            };
-            stores.push(StoreReport {
-                store: DataStore::Memory.as_str(),
-                target: "retention".to_owned(),
-                status: "planned",
-                deleted_rows: count,
-                released_bytes: 0,
-                detail: None,
-            });
-        }
-        if options.skills {
-            let path = resolve(root, &config.skills.path);
-            let older = cutoff.unwrap_or(now);
-            let count = if path.exists() {
-                tokio::task::spawn_blocking(move || {
-                    SkillLog::open(&path)
-                        .and_then(|log| log.count_live_before(Timestamp::from_millis(older)))
-                        .map_err(|error| error.to_string())
-                })
-                .await
-                .map_err(CliError::TraceTask)?
-                .map_err(|error| CliError::DataLifecycleFailed { summary: error })?
-            } else {
-                0
-            };
-            stores.push(StoreReport {
-                store: DataStore::Skills.as_str(),
-                target: "retention".to_owned(),
-                status: "planned",
-                deleted_rows: count,
-                released_bytes: 0,
-                detail: None,
-            });
-        }
-        if options.acp {
-            let count = if let Some(state_dir) = config.acp.state_dir.as_ref() {
-                let state_dir = resolve(root, state_dir);
-                crate::acp_store::count_indexes_before(
-                    &state_dir,
-                    u64::try_from(cutoff.unwrap_or(now)).unwrap_or(u64::MAX),
-                    config.acp.max_history_messages,
-                )
-                .await
-                .map_err(CliError::from)?
-            } else {
-                0
-            };
-            stores.push(StoreReport {
-                store: DataStore::Acp.as_str(),
-                target: "acp-indexes".to_owned(),
-                status: "planned",
-                deleted_rows: u64::try_from(count).unwrap_or(u64::MAX),
-                released_bytes: 0,
-                detail: None,
-            });
-        }
-        if options.artifacts {
-            stores.push(StoreReport {
-                store: DataStore::Artifacts.as_str(),
-                target: "retention".to_owned(),
-                status: "planned",
-                deleted_rows: 0,
-                released_bytes: 0,
-                detail: Some(
-                    "artifact cleanup uses configured retention and byte budget; run without --dry-run to apply"
-                        .to_owned(),
-                ),
-            });
-        }
+        let stores = plan_prune_stores(config, root, &options, cutoff, now).await?;
         render_report(
             &DataReport {
                 report_version: REPORT_VERSION,
@@ -746,190 +916,75 @@ async fn run_prune(
 
     let mut stores = Vec::new();
     let mut failed = false;
+    let older = TokenAge(cutoff.unwrap_or(now));
+
     if options.memory {
-        let path = resolve(root, &config.memory.path);
-        let older = Timestamp::from_millis(cutoff.unwrap_or(now));
-        let (status, rows, detail) = if path.exists() {
-            let result = tokio::task::spawn_blocking(move || -> Result<usize, String> {
-                let mut log = MemoryLog::open(&path).map_err(|error| error.to_string())?;
-                log.soft_delete_before(older)
-                    .map_err(|error| error.to_string())
-            })
-            .await
-            .map_err(CliError::TraceTask)?;
-            match result {
-                Ok(0) => (DataReceiptStatus::AlreadyAbsent, 0, None),
-                Ok(count) => (
-                    DataReceiptStatus::Deleted,
-                    u64::try_from(count).unwrap_or(u64::MAX),
-                    None,
-                ),
-                Err(error) => {
-                    failed = true;
-                    (DataReceiptStatus::Failed, 0, Some(error))
-                }
-            }
-        } else {
-            (
-                DataReceiptStatus::AlreadyAbsent,
-                0,
-                Some("memory database does not exist".to_owned()),
-            )
-        };
+        let outcome = prune_memory_status(config, root, older).await?;
+        failed |= matches!(outcome.0, DataReceiptStatus::Failed);
         record_store(
             &events_path,
             &operation_id,
             DataStore::Memory,
             "retention",
-            status,
-            rows,
+            outcome.0,
+            outcome.1,
             0,
-            detail,
+            outcome.2,
             now,
             &mut stores,
         )
         .await?;
     }
     if options.skills {
-        let path = resolve(root, &config.skills.path);
-        let older = Timestamp::from_millis(cutoff.unwrap_or(now));
-        let (status, rows, detail) = if path.exists() {
-            let result = tokio::task::spawn_blocking(move || -> Result<usize, String> {
-                let mut log = SkillLog::open(&path).map_err(|error| error.to_string())?;
-                log.soft_delete_before(older)
-                    .map_err(|error| error.to_string())
-            })
-            .await
-            .map_err(CliError::TraceTask)?;
-            match result {
-                Ok(0) => (DataReceiptStatus::AlreadyAbsent, 0, None),
-                Ok(count) => (
-                    DataReceiptStatus::Deleted,
-                    u64::try_from(count).unwrap_or(u64::MAX),
-                    None,
-                ),
-                Err(error) => {
-                    failed = true;
-                    (DataReceiptStatus::Failed, 0, Some(error))
-                }
-            }
-        } else {
-            (
-                DataReceiptStatus::AlreadyAbsent,
-                0,
-                Some("skill database does not exist".to_owned()),
-            )
-        };
+        let outcome = prune_skills_status(config, root, older).await?;
+        failed |= matches!(outcome.0, DataReceiptStatus::Failed);
         record_store(
             &events_path,
             &operation_id,
             DataStore::Skills,
             "retention",
-            status,
-            rows,
+            outcome.0,
+            outcome.1,
             0,
-            detail,
+            outcome.2,
             now,
             &mut stores,
         )
         .await?;
     }
     if options.acp {
-        let (status, rows, detail) = if let Some(state_dir) = config.acp.state_dir.as_ref() {
-            let state_dir = resolve(root, state_dir);
-            match crate::acp_store::delete_indexes_before(
-                &state_dir,
-                u64::try_from(cutoff.unwrap_or(now)).unwrap_or(u64::MAX),
-                config.acp.max_history_messages,
-            )
-            .await
-            {
-                Ok(0) => (DataReceiptStatus::AlreadyAbsent, 0, None),
-                Ok(count) => (
-                    DataReceiptStatus::Deleted,
-                    u64::try_from(count).unwrap_or(u64::MAX),
-                    None,
-                ),
-                Err(error) => {
-                    failed = true;
-                    (DataReceiptStatus::Failed, 0, Some(error.to_string()))
-                }
-            }
-        } else {
-            (
-                DataReceiptStatus::AlreadyAbsent,
-                0,
-                Some("ACP persistence is not configured".to_owned()),
-            )
-        };
+        let outcome = prune_acp_status(config, root, cutoff.unwrap_or(now)).await?;
+        failed |= matches!(outcome.0, DataReceiptStatus::Failed);
         record_store(
             &events_path,
             &operation_id,
             DataStore::Acp,
             "acp-indexes",
-            status,
-            rows,
+            outcome.0,
+            outcome.1,
             0,
-            detail,
+            outcome.2,
             now,
             &mut stores,
         )
         .await?;
     }
     if options.artifacts {
-        let store = ArtifactStore::new(
-            root.to_path_buf(),
-            config.tools.artifact_dir.clone(),
-            config.tools.max_artifact_bytes,
+        let (status, rows, bytes, detail) = prune_artifacts_status(config, root).await?;
+        failed |= matches!(status, DataReceiptStatus::Failed);
+        record_store(
+            &events_path,
+            &operation_id,
+            DataStore::Artifacts,
+            "retention",
+            status,
+            rows,
+            bytes,
+            detail,
+            now,
+            &mut stores,
         )
-        .with_retention(
-            config.tools.artifact_retention_days,
-            config.tools.artifact_max_bytes,
-        );
-        match store.cleanup().await {
-            Ok(report) => {
-                let status = if report.failed > 0 {
-                    failed = true;
-                    DataReceiptStatus::Failed
-                } else if report.deleted == 0 {
-                    DataReceiptStatus::AlreadyAbsent
-                } else {
-                    DataReceiptStatus::Deleted
-                };
-                record_store(
-                    &events_path,
-                    &operation_id,
-                    DataStore::Artifacts,
-                    "retention",
-                    status,
-                    u64::try_from(report.deleted).unwrap_or(u64::MAX),
-                    report.freed_bytes,
-                    Some(format!(
-                        "scanned={} failed={} retained_bytes={}",
-                        report.scanned, report.failed, report.retained_bytes
-                    )),
-                    now,
-                    &mut stores,
-                )
-                .await?;
-            }
-            Err(error) => {
-                failed = true;
-                record_store(
-                    &events_path,
-                    &operation_id,
-                    DataStore::Artifacts,
-                    "retention",
-                    DataReceiptStatus::Failed,
-                    0,
-                    0,
-                    Some(error.to_string()),
-                    now,
-                    &mut stores,
-                )
-                .await?;
-            }
-        }
+        .await?;
     }
 
     finish_operation(&events_path, &operation_id, failed).await?;
@@ -1042,7 +1097,7 @@ async fn plan_session(
 
     let acp = if let Some(state_dir) = config.acp.state_dir.as_ref() {
         let state_dir = resolve(root, state_dir);
-        crate::acp_store::index_exists_if_present(
+        jessica_acp::store::index_exists_if_present(
             &state_dir,
             session,
             config.acp.max_history_messages,
@@ -1414,11 +1469,8 @@ fn now_millis() -> i64 {
 }
 
 fn generate_operation_id() -> Result<String, CliError> {
-    let mut bytes = [0_u8; 16];
-    getrandom::fill(&mut bytes).map_err(|error| CliError::DataLifecycleFailed {
-        summary: format!("system randomness is unavailable: {error}"),
-    })?;
-    Ok(hex_encode(&bytes))
+    jessica_app::ids::random_operation_id()
+        .map_err(|summary| CliError::DataLifecycleFailed { summary })
 }
 
 fn validate_operation_id(value: &str) -> Result<String, CliError> {

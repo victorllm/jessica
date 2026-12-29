@@ -1,0 +1,24 @@
+[package]
+name = "jessica-acp"
+version.workspace = true
+edition = "2024"
+
+[dependencies]
+jessica-core = { path = "../jessica-core" }
+jessica-engine = { path = "../jessica-engine" }
+jessica-runtime = { path = "../jessica-runtime" }
+jessica-tools = { path = "../jessica-tools" }
+jessica-mcp = { path = "../jessica-mcp" }
+jessica-app = { path = "../jessica-app" }
+agent-client-protocol = { workspace = true }
+async-trait = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+futures = { workspace = true }
+jessica-config = { path = "../jessica-config" }

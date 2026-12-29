@@ -11,10 +11,10 @@ use jessica_core::types::ToolCall;
 use jessica_engine::{PolicyTool, PolicyV2, PolicyVerdict};
 use serde_json::Value;
 
-use crate::app::CliError;
-use crate::config::HarnessConfig;
-use crate::engine_ports::{engine_approval, engine_policy};
-use crate::tools::{CatalogError, inspection_catalog};
+use crate::error::CliError;
+use jessica_app::engine_ports::{engine_approval, engine_policy};
+use jessica_app::tools::{CatalogError, inspection_catalog};
+use jessica_config::HarnessConfig;
 
 /// Subcommand requested under `jessica policy`.
 #[derive(Debug, Clone, PartialEq, Eq)]

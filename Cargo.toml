@@ -8,6 +8,11 @@ members = [
     "jessica-tools",
     "jessica-memory",
     "jessica-engine",
+    "jessica-config",
+    "jessica-mcp",
+    "jessica-evidence",
+    "jessica-app",
+    "jessica-acp",
     "jessica-cli",
 ]
 resolver = "2"

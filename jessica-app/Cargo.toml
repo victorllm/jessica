@@ -1,0 +1,22 @@
+[package]
+name = "jessica-app"
+version.workspace = true
+edition = "2024"
+
+[dependencies]
+jessica-core = { path = "../jessica-core" }
+jessica-config = { path = "../jessica-config" }
+jessica-engine = { path = "../jessica-engine" }
+jessica-harness = { path = "../jessica-harness" }
+jessica-providers = { path = "../jessica-providers" }
+jessica-runtime = { path = "../jessica-runtime" }
+jessica-tools = { path = "../jessica-tools" }
+jessica-memory = { path = "../jessica-memory" }
+async-trait = { workspace = true }
+futures = { workspace = true }
+getrandom = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+tracing = { workspace = true }
