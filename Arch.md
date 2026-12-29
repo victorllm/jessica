@@ -88,11 +88,13 @@ Workspace 使用 `resolver = "2"`，版本单一来源为根 `Cargo.toml` 的 `[
 | `jessica-memory` | 事件溯源、trace 存储、分层记忆、技能库 | `jessica-core` | `rusqlite`、`sha2`、`tokio` |
 | `jessica-engine` | 受治理 turn 装配、ports、journal/pump、acceptance、resume、replay | `jessica-core`、`jessica-runtime`、`jessica-harness`、`jessica-memory` | `tokio`、`tokio-util`、`thiserror`、`sha2`、`async-trait` |
 | `jessica-config` | 纯配置 schema、TOML 解析、校验、热加载 | 无 | `serde`、`serde_json`、`toml`、`tokio`、`thiserror` |
+| `jessica-observability` | 中性日志订阅器、格式化、脱敏与有界 sink（metrics 预留） | 无 | `tracing`、`tracing-subscriber`、`serde_json`、`thiserror` |
 | `jessica-mcp` | MCP stdio 客户端、工具发现与调用 | `jessica-core` | `tokio`、`serde`、`thiserror` |
 | `jessica-evidence` | trace 证据审计、verifier、replay、digest、bundle、signature、lifecycle | `jessica-core`、`jessica-memory`、`jessica-engine`、`jessica-runtime` | `serde`、`sha2`、`ed25519-dalek`、`getrandom`、`tokio` |
 | `jessica-app` | 运行时装配、engine ports、工具目录、记忆/技能/委派适配、config map | `jessica-core`、`jessica-config`、`jessica-engine`、`jessica-runtime`、`jessica-harness`、`jessica-providers`、`jessica-tools`、`jessica-memory` | `tokio`、`async-trait`、`thiserror`、`tracing` |
 | `jessica-acp` | ACP v1 服务、会话、持久化索引、事件投影、客户端终端 | `jessica-core`、`jessica-engine`、`jessica-runtime`、`jessica-tools`、`jessica-mcp`、`jessica-app` | `agent-client-protocol`、`tokio`、`serde_json`、`thiserror` |
-| `jessica-cli` | 薄命令行适配器：参数解析、模式分发、输出渲染、进程信号 | `jessica-core`、`jessica-engine`、`jessica-memory`、`jessica-config`、`jessica-evidence`、`jessica-app`、`jessica-acp` | `tokio`、`serde_json`、`sha2`、`thiserror` |
+| `jessica-cli` | 薄命令行适配器：参数解析、模式分发、输出渲染、进程信号 | `jessica-core`、`jessica-engine`、`jessica-memory`、`jessica-config`、`jessica-evidence`、`jessica-app`、`jessica-acp`、`jessica-observability` | `tokio`、`serde_json`、`sha2`、`thiserror` |
+| `xtask` | 开发/CI 依赖边界检查工具（不发布） | 无 | `serde`、`serde_json`、`toml`、`thiserror` |
 
 依赖规则：
 
@@ -103,6 +105,8 @@ Workspace 使用 `resolver = "2"`，版本单一来源为根 `Cargo.toml` 的 `[
 - `jessica-engine` 只依赖 `jessica-core`、`jessica-runtime`、`jessica-harness`、`jessica-memory`；不得依赖 CLI、provider、工具或沙箱实现。
 - `jessica-config` 不依赖 engine/harness/providers/runtime/tools；`jessica-mcp` 不依赖 CLI/app/tools；`jessica-evidence` 不依赖 config/app/ACP/CLI；`jessica-app` 不依赖 ACP/CLI；`jessica-acp` 不依赖 CLI，正常依赖中不直接依赖 config。
 - `jessica-cli` 是唯一进程级组合根，但只负责命令解析、模式分发、渲染、信号与装配；CLI 领域能力分别位于 config、MCP、evidence、app 与 ACP 库 crate。
+- `jessica-observability` 是不依赖任何领域 crate 的中性叶子 crate；只有组合根启用 `logging` feature 并安装全局 subscriber，库 crate 只发 `tracing` 事件。
+- `architecture.toml` 是内部依赖白名单和受控外部依赖归属的唯一策略文件；`xtask check-boundaries` 通过 `cargo metadata --locked` 检查实际依赖图、workspace 依赖继承和 git/通配依赖禁令，CI 的 `architecture` job 与本地验收命令强制执行。dev-only 内部边单独列在 `[internal.dev_allow]`，运行时依赖不得借用 dev 白名单。
 
 这条依赖线不是形式要求，而是为了保证：
 
@@ -227,7 +231,15 @@ jessica-core
   └── jessica-cli (thin adapter over the libraries above)
 ```
 
-应用与库 crate 的边界由 `jessica-cli/tests/architecture_boundaries.rs` 固定；`jessica-cli` 不再直接依赖 `agent-client-protocol`、`toml`、`ed25519-dalek` 或 `getrandom`。
+应用与库 crate 的边界由根目录 `architecture.toml` 固定，并由 `cargo run -p xtask -- check-boundaries --locked` 通过 `cargo metadata` 检查；`jessica-cli` 不再直接依赖 `agent-client-protocol`、`toml`、`ed25519-dalek` 或 `getrandom`。
+
+### 3.4 可观测性边界（ADR-0005）
+
+- `jessica-config` 定义可选的 `[logging]` schema；`jessica-cli/src/logging.rs` 映射为 `jessica-observability::logging` 的中性设置。
+- `jessica-observability` 的 `logging` feature 提供 subscriber、pretty/JSON 格式、stderr/file/ring sink、脱敏与 ring buffer；`jessica-cli` 在加载配置后安装一次全局 subscriber。
+- 库 crate 不初始化全局 subscriber、不写 stdout；`jessica-acp` 保持协议库无副作用，ACP 入口只允许 stderr/file sink。诊断性 `eprintln!`（memory 降级、pump 丢事件）迁移为 `tracing::warn!`；用户可见的终端渲染仍由 CLI/既有 console 适配器负责。
+- `logging.level` 与 `logging.filter`（tracing target 前缀指令，如 `jessica_acp=debug`）可热重载；`format`、`sink`、`file`、`ring_capacity`、`redact`、`file_max_bytes` 启动期固定，变更会拒绝整份配置重载。
+- 脱敏覆盖敏感字段名、bearer 凭据、敏感 key/value 赋值和 URL userinfo；默认不记录 prompt、工具参数和环境变量。
 
 ---
 
@@ -804,6 +816,7 @@ CLI 仍是进程级组合根，但一轮生命周期全部委托 engine。
 
 ```bash
 cargo tree -p jessica-engine --edges normal
+cargo run -p xtask -- check-boundaries --locked
 cargo run -p jessica-engine --example governed_turn
 ```
 
@@ -1523,6 +1536,7 @@ cargo clippy -p <crate> -- -D warnings
 | Embedder 示例 | `jessica-engine/examples/governed_turn.rs` |
 | 应用运行时装配与 ports | `jessica-app/src/{runtime,manager,engine_ports,provider,config_map}.rs` |
 | 配置与热加载 | `jessica-config/src/{schema,error,watch,defaults}.rs` |
+| 日志订阅器与脱敏 | `jessica-observability/src/logging/{mod,format,redact,writer}.rs`；`jessica-cli/src/logging.rs` |
 | 工具目录与 descriptor | `jessica-engine/src/tooling.rs`（descriptor/catalog）；`jessica-app/src/tools/{mod,catalog,descriptor,runner}.rs`（候选装配）；`jessica-cli/src/tools.rs`（命令输出） |
 | CLI 审批门与 `policy simulate` | `jessica-app/src/{governance,approval}.rs`；`jessica-cli/src/policy_command.rs` |
 | 子 Agent 工厂 | `jessica-app/src/delegation.rs` |

@@ -1,0 +1,97 @@
+# Architecture dependency policy for the Jessica workspace (ADR-0005).
+#
+# Enforced by:
+#   cargo run -p xtask -- check-boundaries --locked
+#
+# New workspace-internal edges or controlled external dependencies must be
+# added here explicitly after review. The default is deny.
+
+schema_version = 1
+
+# Workspace-internal dependencies.
+#
+# `[internal.allow]` lists allowed runtime and build edges. `[internal.dev_allow]`
+# lists additional dev-only edges; a dev dependency is accepted when it appears
+# in either the runtime allowlist or the dev allowlist for its crate.
+# Every workspace member must have an entry in `[internal.allow]`.
+[internal.allow]
+"jessica-acp" = [
+    "jessica-app",
+    "jessica-core",
+    "jessica-engine",
+    "jessica-mcp",
+    "jessica-runtime",
+    "jessica-tools",
+]
+"jessica-app" = [
+    "jessica-config",
+    "jessica-core",
+    "jessica-engine",
+    "jessica-harness",
+    "jessica-memory",
+    "jessica-providers",
+    "jessica-runtime",
+    "jessica-tools",
+]
+"jessica-cli" = [
+    "jessica-acp",
+    "jessica-app",
+    "jessica-config",
+    "jessica-core",
+    "jessica-engine",
+    "jessica-evidence",
+    "jessica-memory",
+    "jessica-observability",
+]
+"jessica-config" = []
+"jessica-core" = []
+"jessica-engine" = [
+    "jessica-core",
+    "jessica-harness",
+    "jessica-memory",
+    "jessica-runtime",
+]
+"jessica-evidence" = [
+    "jessica-core",
+    "jessica-engine",
+    "jessica-memory",
+    "jessica-runtime",
+]
+"jessica-harness" = ["jessica-core"]
+"jessica-mcp" = ["jessica-core"]
+"jessica-memory" = ["jessica-core"]
+"jessica-observability" = []
+"jessica-providers" = ["jessica-core"]
+"jessica-runtime" = ["jessica-core"]
+"jessica-sandbox" = ["jessica-core"]
+"jessica-tools" = ["jessica-core", "jessica-sandbox"]
+"xtask" = []
+
+[internal.dev_allow]
+"jessica-acp" = ["jessica-config"]
+"jessica-cli" = ["jessica-harness", "jessica-runtime"]
+
+# Controlled external dependencies.
+#
+# Runtime/build dependencies on a controlled crate are only allowed for crates
+# listed in `[external.runtime_owners]`. Dev dependencies may also be allowed
+# through `[external.dev_owners]`.
+[external.runtime_owners]
+"agent-client-protocol" = ["jessica-acp"]
+"ed25519-dalek" = ["jessica-evidence"]
+"getrandom" = ["jessica-app", "jessica-evidence"]
+"reqwest" = ["jessica-providers"]
+"rusqlite" = ["jessica-memory"]
+"sha2" = [
+    "jessica-cli",
+    "jessica-engine",
+    "jessica-evidence",
+    "jessica-memory",
+]
+"toml" = ["jessica-config", "xtask"]
+"tracing-subscriber" = ["jessica-observability"]
+"wasmtime" = ["jessica-sandbox"]
+"wasmtime-wasi" = ["jessica-sandbox"]
+
+[external.dev_owners]
+"rusqlite" = ["jessica-cli"]

@@ -18,6 +18,8 @@ event-sourced persistence.
 | `jessica-engine` | Governed turn runtime: ports, journal, pump, acceptance, resume (frozen public API) |
 | `jessica-tools` | Native file, search, git, and command tools |
 | `jessica-cli` | Adapter and composition root for the executable |
+| `jessica-observability` | Process-wide logging subscriber, sinks, formatting, and redaction |
+| `xtask` | Development/CI governance commands (not published) |
 
 See `CLAUDE.md` for project rules, `PLAN.md` for the delivery plan, and
 `CHANGELOG.md` for release notes.
@@ -30,10 +32,45 @@ CI runs the same checks as the local acceptance commands:
 cargo fmt --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace --locked
+cargo run -p xtask -- check-boundaries --locked
 sh -n install.sh
 ```
 
 The workflow is defined in `.github/workflows/ci.yml` and uses no secrets.
+
+## Logging
+
+Process-wide diagnostics use `tracing`; the CLI composition root installs the
+subscriber once after loading configuration. Normal CLI/stdout output is
+unchanged, and ACP never uses stdout as a logging sink.
+
+```toml
+[logging]
+level = "warn"          # error | warn | info | debug | trace
+format = "auto"         # auto | pretty | json
+sink = "stderr"         # stderr | file | ring
+file = ".jessica/jessica.log"
+ring_capacity = 1024
+redact = true
+file_max_bytes = 10485760
+# filter = "jessica_acp=debug,jessica_engine=info"
+```
+
+- `format = "auto"` uses pretty text when stderr is an interactive terminal and
+  JSONL otherwise; file and ring sinks use JSONL.
+- `sink = "file"` appends and rotates to a single `.1` backup at
+  `file_max_bytes`; relative paths resolve against the workspace root.
+- `sink = "ring"` keeps the latest `ring_capacity` lines in memory and is
+  intended for diagnostics/tests rather than durable retention.
+- `redact = true` masks sensitive field names and credential-shaped text
+  (bearer credentials, sensitive key/value assignments, and URL userinfo).
+  `debug`/`trace` still requires care: prompts and command arguments are not
+  logged by default, but newly added events must follow the same rule.
+- `logging.level` and target directives in `logging.filter` are hot-reloadable
+  for REPL and ACP watchers. Target directives use tracing target prefixes
+  (`jessica_acp=debug`); `level` remains the default for unlisted targets.
+  Changing `format`, `sink`, `file`, `ring_capacity`, `redact`, or
+  `file_max_bytes` requires a restart and rejects the whole reload.
 
 ## Embedding `jessica-engine`
 
@@ -83,11 +120,16 @@ durable trace using only public APIs:
 cargo run -p jessica-engine --example governed_turn
 ```
 
-Verify the dependency boundary with:
+Verify the dependency boundaries with:
 
 ```bash
 cargo tree -p jessica-engine --edges normal
+cargo run -p xtask -- check-boundaries --locked
 ```
+
+`architecture.toml` is the authoritative policy for workspace-internal edges
+and controlled external dependencies; `xtask` evaluates it against
+`cargo metadata --locked`.
 
 ## Install
 

@@ -4455,6 +4455,91 @@ async fn acp_stdout_contains_only_json_rpc_lines() {
 }
 
 #[tokio::test]
+async fn acp_stdout_stays_pure_when_debug_file_logging_is_enabled() {
+    let workspace = TempDir::new("logging-file");
+    let config = workspace.path.join("harness.toml");
+    std::fs::write(
+        &config,
+        "[logging]\nlevel = \"debug\"\nformat = \"json\"\nsink = \"file\"\nfile = \"acp.log\"\n",
+    )
+    .expect("logging configuration must be written");
+    let mut acp = AcpProcess::spawn_in(
+        Some(&workspace.path),
+        &[],
+        &["--config", config.to_str().expect("utf-8 config path")],
+    )
+    .await;
+
+    handshake(&mut acp).await;
+    let session = create_session(&mut acp, 2, &workspace.path).await;
+    assert!(!session.is_empty());
+    acp.close_stdin();
+    assert_eq!(acp.wait().await.code(), Some(0));
+
+    let rest = acp.remaining_stdout().await;
+    for line in rest.lines().filter(|line| !line.trim().is_empty()) {
+        parse_json_rpc(line);
+    }
+    assert!(
+        rest.trim().is_empty(),
+        "debug logging must not leak into ACP stdout: {rest:?}"
+    );
+
+    let log_path = workspace.path.join("acp.log");
+    let logs = std::fs::read_to_string(&log_path).expect("ACP log file must be written");
+    assert!(
+        logs.contains("\"level\":\"DEBUG\""),
+        "debug logs must be written to the configured file: {logs}"
+    );
+    assert!(
+        logs.contains("acp session created"),
+        "the session lifecycle must be observable: {logs}"
+    );
+}
+
+#[tokio::test]
+async fn acp_debug_logging_to_stderr_keeps_stdout_pure() {
+    let workspace = TempDir::new("logging-stderr");
+    let config = workspace.path.join("harness.toml");
+    std::fs::write(
+        &config,
+        "[logging]\nlevel = \"debug\"\nformat = \"json\"\nsink = \"stderr\"\n",
+    )
+    .expect("logging configuration must be written");
+    let mut acp = AcpProcess::spawn_in(
+        Some(&workspace.path),
+        &[],
+        &["--config", config.to_str().expect("utf-8 config path")],
+    )
+    .await;
+
+    handshake(&mut acp).await;
+    let session = create_session(&mut acp, 2, &workspace.path).await;
+    assert!(!session.is_empty());
+    acp.close_stdin();
+    assert_eq!(acp.wait().await.code(), Some(0));
+
+    let rest = acp.remaining_stdout().await;
+    for line in rest.lines().filter(|line| !line.trim().is_empty()) {
+        parse_json_rpc(line);
+    }
+    assert!(
+        rest.trim().is_empty(),
+        "stderr logging must not leak into ACP stdout: {rest:?}"
+    );
+
+    let stderr = acp.remaining_stderr().await;
+    assert!(
+        stderr.contains("\"level\":\"DEBUG\""),
+        "debug logs must be written to stderr: {stderr}"
+    );
+    assert!(
+        stderr.contains("acp session created"),
+        "the session lifecycle must be observable on stderr: {stderr}"
+    );
+}
+
+#[tokio::test]
 async fn acp_stdin_eof_exits_cleanly_within_timeout() {
     let mut acp = AcpProcess::spawn(&[]).await;
 

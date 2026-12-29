@@ -32,11 +32,13 @@ Workspace 使用 `resolver = "2"`，成员 crate 如下：
 | `jessica-engine` | 受治理 turn 生命周期、ports 与治理顺序 | `jessica-core`、`jessica-runtime`、`jessica-harness`、`jessica-memory` |
 | `jessica-tools` | 原生工具与 WASM 工具注册 | `jessica-core`（Task 3.3 起可依赖 `jessica-sandbox`） |
 | `jessica-config` | 纯配置 schema、解析、校验与热加载 | 无内部依赖 |
+| `jessica-observability` | 中性日志订阅器、格式化、脱敏与有界 sink | 无内部依赖 |
 | `jessica-mcp` | MCP stdio 客户端与工具发现 | `jessica-core` |
 | `jessica-evidence` | trace 证据审计、replay、digest、bundle、signature、lifecycle | `jessica-core`、`jessica-memory`、`jessica-engine`、`jessica-runtime` |
 | `jessica-app` | 运行时装配、engine ports、工具/记忆/技能适配 | `jessica-core`、`jessica-config`、`jessica-engine`、`jessica-runtime`、`jessica-harness`、`jessica-providers`、`jessica-tools`、`jessica-memory` |
 | `jessica-acp` | ACP v1 服务、会话、持久化索引、事件投影、终端后端 | `jessica-core`、`jessica-engine`、`jessica-runtime`、`jessica-tools`、`jessica-mcp`、`jessica-app` |
 | `jessica-cli` | 薄命令行适配器：参数解析、模式分发、渲染、进程退出 | 上述库 crate（含 `jessica-config`、`jessica-evidence`、`jessica-app`、`jessica-acp`） |
+| `xtask` | 开发/CI 依赖边界检查工具（不发布） | 无内部依赖 |
 
 依赖规则（必须遵守）：
 
@@ -48,7 +50,9 @@ Workspace 使用 `resolver = "2"`，成员 crate 如下：
 - `jessica-evidence` 不依赖 `jessica-config`、`jessica-app`、`jessica-acp`、`jessica-cli`。
 - `jessica-app` 不依赖 `jessica-acp`、`jessica-cli`；`jessica-acp` 不依赖 `jessica-cli`，正常依赖中也不直接依赖 `jessica-config`。
 - `jessica-cli` 只保留参数解析、模式分发、输出渲染、进程信号与装配，不直接依赖 `agent-client-protocol`、`toml`、`ed25519-dalek`、`getrandom` 等实现性依赖。
-- 任何内部依赖只能指向更低层，禁止反向依赖或循环依赖；`jessica-cli/tests/architecture_boundaries.rs` 对关键边界做契约检查。
+- `jessica-observability` 不依赖任何领域 crate；只有组合根启用 `logging` feature 并安装全局 subscriber，`jessica-acp` 等库 crate 不得写 stdout 或初始化全局订阅器。
+- 日志配置 `logging.level` 和 `logging.filter` target 指令可热重载；`format`、`sink`、`file`、`ring_capacity`、`redact`、`file_max_bytes` 为启动期设置，变更会拒绝配置重载。
+- 任何内部依赖只能指向更低层，禁止反向依赖或循环依赖；根目录 `architecture.toml` 是依赖策略唯一来源，`cargo run -p xtask -- check-boundaries --locked` 通过 `cargo metadata` 检查内部依赖白名单、受控外部依赖归属和 workspace 依赖继承。
 
 ## 公共 API 冻结与版本策略
 
@@ -82,6 +86,7 @@ engine 的受治理入口不得用 feature 或 `doc(hidden)` 隐藏：`Engine::r
 
 ```bash
 cargo tree -p jessica-engine --edges normal
+cargo run -p xtask -- check-boundaries --locked
 ```
 
 ## 编码纪律
@@ -90,7 +95,7 @@ cargo tree -p jessica-engine --edges normal
 - 错误处理使用 `thiserror` 定义结构化 enum；禁止 `unwrap`/`expect`（测试代码除外）；库代码不得把 panic 当作控制流。
 - 异步统一使用 Tokio；禁止在 async 上下文中混入阻塞调用（`std::fs`、`std::thread::sleep`、阻塞 IO 等），确需阻塞时使用 `spawn_blocking`。
 - 测试必须是行为测试：构造真实边界条件并断言可观察行为；禁止“调用后断言返回 Ok”这类自证式测试；mock 必须构造真实的边界条件。
-- 运行时结构化日志使用 `tracing`，禁止用 `println!` 输出运行时日志（CLI 面向用户的输出除外）。
+- 运行时结构化日志使用 `tracing` 并通过 `jessica-observability` 组合；库 crate 禁止用 `println!` / `eprintln!` 输出诊断信息（CLI 面向用户的输出除外），ACP stdout 永远不是日志 sink。
 
 ## 禁止事项
 

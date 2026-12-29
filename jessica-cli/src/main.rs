@@ -6,6 +6,7 @@ mod data_lifecycle;
 mod dispatch;
 mod error;
 mod hot_reload;
+mod logging;
 mod policy_command;
 mod repl;
 mod shutdown;

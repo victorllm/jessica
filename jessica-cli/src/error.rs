@@ -20,6 +20,9 @@ pub(crate) enum CliError {
     /// The harness configuration could not be loaded or validated.
     #[error("configuration error: {0}")]
     Config(#[from] ConfigError),
+    /// The process-wide logger could not be initialized or reconfigured.
+    #[error("logging error: {0}")]
+    Logging(#[from] jessica_observability::logging::LoggingError),
     /// The tool catalog could not be built or queried.
     #[error("tool catalog error: {0}")]
     ToolCatalog(#[from] CatalogError),

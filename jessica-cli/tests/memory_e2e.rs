@@ -293,9 +293,14 @@ fn memory_open_failure_degrades_without_changing_the_exit_code() {
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stdout.contains("still works"), "stdout:\n{stdout}");
+    let warned = stderr.lines().any(|line| {
+        serde_json::from_str::<serde_json::Value>(line).is_ok_and(|value| {
+            value["level"] == "WARN" && value["message"] == "memory disabled for this run"
+        })
+    });
     assert!(
-        stderr.contains("[warn] memory disabled"),
-        "an open failure must be warned about:\n{stderr}"
+        warned,
+        "an open failure must be warned about as structured logging:\n{stderr}"
     );
     assert_eq!(requests.len(), 1);
     assert!(!requests[0].contains(MEMORY_TITLE));

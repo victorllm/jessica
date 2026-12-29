@@ -10,6 +10,7 @@ use jessica_config::HarnessConfig;
 use jessica_core::types::{SessionEndReason, SessionId};
 use jessica_engine::replay;
 use jessica_evidence::trace_verify::run_command as run_trace_command;
+use jessica_observability::logging::LogHandle;
 
 use crate::acp;
 use crate::args::{Mode, Options, evidence_paths, parse_args, watched_config_path};
@@ -69,6 +70,10 @@ pub(crate) async fn run() -> RunOutcome {
         Err(error) => return RunOutcome::error(CliError::CurrentDirTask(error)),
     };
     let watch_path = watched_config_path(&mode, &config_path);
+    let log_handle = match crate::logging::init(&config.logging, &root) {
+        Ok(handle) => handle,
+        Err(error) => return RunOutcome::error(error),
+    };
 
     match mode {
         Mode::Replay { session, out } => {
@@ -183,7 +188,10 @@ pub(crate) async fn run() -> RunOutcome {
             // store is opened. Turns never install their own listener.
             let shutdown = Arc::new(ShutdownController::new());
             let listener = SignalListener::spawn(Arc::clone(&shutdown));
-            let result = run_turn_mode(config, root, watch_path, resume, prompt, &shutdown).await;
+            let result = run_turn_mode(
+                config, root, watch_path, resume, prompt, &shutdown, log_handle,
+            )
+            .await;
             let signal = shutdown.signal();
             // A forced exit happened inside the listener and never reaches
             // this point. On the normal path the listener is now quiescent.
@@ -199,7 +207,8 @@ pub(crate) async fn run() -> RunOutcome {
             // snapshot.
             let shutdown = Arc::new(ShutdownController::new());
             let listener = SignalListener::spawn(Arc::clone(&shutdown));
-            let result = acp::run(config, root, watch_path, Arc::clone(&shutdown)).await;
+            let result =
+                acp::run(config, root, watch_path, Arc::clone(&shutdown), log_handle).await;
             let signal = shutdown.signal();
             drop(listener);
             RunOutcome {
@@ -221,6 +230,7 @@ async fn run_turn_mode(
     resume: Option<SessionId>,
     prompt: Option<String>,
     shutdown: &Arc<ShutdownController>,
+    log_handle: LogHandle,
 ) -> Result<Option<SessionEndReason>, CliError> {
     let (runtime, config_sender) =
         jessica_app::assemble_runtime(Arc::new(config), root, Arc::clone(shutdown)).await?;
@@ -243,7 +253,9 @@ async fn run_turn_mode(
                 // branch, so they never start a configuration watcher or read
                 // the file a second time.
                 let watcher = match watch_path {
-                    Some(path) => Some(crate::hot_reload::spawn(path, config_sender).await),
+                    Some(path) => {
+                        Some(crate::hot_reload::spawn(path, config_sender, log_handle).await)
+                    }
                     None => None,
                 };
                 let outcome = repl(&runtime, shutdown).await;

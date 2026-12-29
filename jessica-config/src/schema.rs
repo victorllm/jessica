@@ -130,6 +130,10 @@ const DEFAULT_ACP_MAX_PROMPT_BYTES: usize = 1024 * 1024;
 const DEFAULT_ACP_MAX_HISTORY_MESSAGES: usize = 200;
 /// Default maximum serialized byte length of ACP session history.
 const DEFAULT_ACP_MAX_HISTORY_BYTES: usize = 2 * 1024 * 1024;
+/// Default number of retained lines for the in-memory logging ring sink.
+const DEFAULT_LOG_RING_CAPACITY: usize = 1024;
+/// Default maximum size of one log file before rotation.
+const DEFAULT_LOG_FILE_MAX_BYTES: u64 = 10 * 1024 * 1024;
 
 /// Built-in configuration preset.
 ///
@@ -933,6 +937,132 @@ fn validate_tool_limits(
     Ok(())
 }
 
+/// Minimum severity emitted by the process-wide logger.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LogLevel {
+    /// Only errors are emitted.
+    Error,
+    /// Warnings and errors are emitted. This is the default.
+    #[default]
+    Warn,
+    /// Informational messages and above are emitted.
+    Info,
+    /// Debug diagnostics and above are emitted.
+    Debug,
+    /// All trace events are emitted.
+    Trace,
+}
+
+/// Output format used by the process-wide logger.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LogFormat {
+    /// Pretty text when stderr is a terminal; JSONL otherwise.
+    #[default]
+    Auto,
+    /// Human-readable text lines.
+    Pretty,
+    /// One JSON object per line.
+    Json,
+}
+
+/// Destination for process-wide logs.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LogSinkKind {
+    /// Standard error. This is the default.
+    #[default]
+    Stderr,
+    /// Append to a file, rotating to a single `.1` backup.
+    File,
+    /// Retain recent lines in an in-memory ring buffer.
+    Ring,
+}
+
+/// Process-wide logging settings.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct LoggingConfig {
+    /// Minimum severity to emit.
+    pub level: LogLevel,
+    /// Output format.
+    pub format: LogFormat,
+    /// Output destination.
+    pub sink: LogSinkKind,
+    /// Log file path when `sink = "file"`; relative paths resolve against the workspace root.
+    pub file: Option<PathBuf>,
+    /// Maximum retained lines for `sink = "ring"`.
+    pub ring_capacity: usize,
+    /// Whether sensitive fields and credential-shaped text are redacted.
+    pub redact: bool,
+    /// Maximum size of one log file before rotation, in bytes.
+    pub file_max_bytes: u64,
+    /// Optional comma-separated tracing target directives, such as
+    /// `jessica_acp=debug,jessica_engine=info`.
+    pub filter: Option<String>,
+}
+
+impl Default for LoggingConfig {
+    fn default() -> Self {
+        Self {
+            level: LogLevel::Warn,
+            format: LogFormat::Auto,
+            sink: LogSinkKind::Stderr,
+            file: None,
+            ring_capacity: DEFAULT_LOG_RING_CAPACITY,
+            redact: true,
+            file_max_bytes: DEFAULT_LOG_FILE_MAX_BYTES,
+            filter: None,
+        }
+    }
+}
+
+impl LoggingConfig {
+    /// Rejects sink-specific settings that cannot be used to initialize logging.
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        if self.ring_capacity == 0 {
+            return Err(invalid("logging.ring_capacity must be at least 1"));
+        }
+        if self.file_max_bytes == 0 {
+            return Err(invalid("logging.file_max_bytes must be at least 1"));
+        }
+        if self
+            .file
+            .as_ref()
+            .is_some_and(|path| path.as_os_str().is_empty())
+        {
+            return Err(invalid("logging.file must not be empty when present"));
+        }
+        if self.sink == LogSinkKind::File && self.file.is_none() {
+            return Err(invalid(
+                "logging.file is required when logging.sink = \"file\"",
+            ));
+        }
+        if self
+            .filter
+            .as_ref()
+            .is_some_and(|filter| filter.trim().is_empty())
+        {
+            return Err(invalid("logging.filter must not be empty when present"));
+        }
+        Ok(())
+    }
+
+    /// Returns whether format, sink, or redaction settings require a restart.
+    ///
+    /// Only `logging.level` is hot-reloadable; changing any other field
+    /// rejects the whole configuration reload.
+    pub(crate) fn has_immutable_change_from(&self, next: &Self) -> bool {
+        self.format != next.format
+            || self.sink != next.sink
+            || self.file != next.file
+            || self.ring_capacity != next.ring_capacity
+            || self.redact != next.redact
+            || self.file_max_bytes != next.file_max_bytes
+    }
+}
+
 /// Complete harness configuration loaded from a TOML file.
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
@@ -967,6 +1097,8 @@ pub struct HarnessConfig {
     pub skills: SkillsConfig,
     /// Session and prompt limits for the ACP server.
     pub acp: AcpConfig,
+    /// Process-wide logging settings.
+    pub logging: LoggingConfig,
 }
 
 impl HarnessConfig {
@@ -1121,6 +1253,7 @@ impl HarnessConfig {
         }
         self.skills.validate()?;
         self.acp.validate()?;
+        self.logging.validate()?;
         if self.acp.state_dir.is_some() && self.events.path.is_none() {
             return Err(invalid(
                 "acp.state_dir requires trace persistence and an events.path",
@@ -1134,11 +1267,12 @@ impl HarnessConfig {
 ///
 /// The REPL may hot-reload `budget`, `context`, `policy`, `tools`,
 /// `delegation`, `sensor`, and `acceptance` because each turn rebuilds those
-/// components from its snapshot. The remaining sections own long-lived
-/// resources, limits, or startup
-/// resolution created once at startup (the profile, event recorder, memory and
-/// skill databases, wasm modules, the provider reliability wrapper, and ACP
-/// session limits), so any change to them rejects the whole reload. The
+/// components from its snapshot. `logging.level` is also reloadable through the
+/// logging filter; changing the logging format, sink, or file path rejects the
+/// whole reload. The remaining sections own long-lived resources, limits, or
+/// startup resolution created once at startup (the profile, event recorder,
+/// memory and skill databases, wasm modules, the provider reliability wrapper,
+/// and ACP session limits), so any change to them rejects the whole reload. The
 /// returned name is used verbatim in the rejection log.
 pub fn changed_immutable_section(
     current: &HarnessConfig,
@@ -1158,6 +1292,8 @@ pub fn changed_immutable_section(
         Some("reliability")
     } else if current.acp != next.acp {
         Some("acp")
+    } else if current.logging.has_immutable_change_from(&next.logging) {
+        Some("logging")
     } else {
         None
     }
@@ -3596,5 +3732,79 @@ mod tests {
         let unknown = HarnessConfig::from_toml_str("[approval]\nmode = \"sometimes\"\n")
             .expect_err("unknown approval mode must fail");
         assert!(unknown.to_string().contains("sometimes"));
+    }
+
+    #[test]
+    fn logging_defaults_to_warn_stderr_with_redaction() {
+        let default = HarnessConfig::from_toml_str("").expect("empty config must parse");
+        assert_eq!(default.logging.level, LogLevel::Warn);
+        assert_eq!(default.logging.format, LogFormat::Auto);
+        assert_eq!(default.logging.sink, LogSinkKind::Stderr);
+        assert_eq!(default.logging.file, None);
+        assert_eq!(default.logging.ring_capacity, DEFAULT_LOG_RING_CAPACITY);
+        assert!(default.logging.redact);
+        assert_eq!(default.logging.file_max_bytes, DEFAULT_LOG_FILE_MAX_BYTES);
+        assert_eq!(default.logging.filter, None);
+    }
+
+    #[test]
+    fn logging_config_parses_and_rejects_invalid_sink_settings() {
+        let config = HarnessConfig::from_toml_str(
+            "[logging]\nlevel = \"debug\"\nformat = \"json\"\nsink = \"file\"\n\
+             file = \"jessica.log\"\nring_capacity = 64\nredact = false\n\
+             file_max_bytes = 2048\nfilter = \"jessica_acp=debug\"\n",
+        )
+        .expect("valid logging config must parse");
+        assert_eq!(config.logging.level, LogLevel::Debug);
+        assert_eq!(config.logging.format, LogFormat::Json);
+        assert_eq!(config.logging.sink, LogSinkKind::File);
+        assert_eq!(config.logging.file, Some(PathBuf::from("jessica.log")));
+        assert_eq!(config.logging.ring_capacity, 64);
+        assert!(!config.logging.redact);
+        assert_eq!(config.logging.file_max_bytes, 2048);
+        assert_eq!(config.logging.filter.as_deref(), Some("jessica_acp=debug"));
+
+        let missing_file = HarnessConfig::from_toml_str("[logging]\nsink = \"file\"\n")
+            .expect_err("file sink without a path must fail");
+        assert!(missing_file.to_string().contains("logging.file"));
+
+        let empty_file = HarnessConfig::from_toml_str("[logging]\nsink = \"file\"\nfile = \"\"\n")
+            .expect_err("empty log path must fail");
+        assert!(empty_file.to_string().contains("logging.file"));
+
+        let zero_ring = HarnessConfig::from_toml_str("[logging]\nring_capacity = 0\n")
+            .expect_err("zero ring capacity must fail");
+        assert!(zero_ring.to_string().contains("logging.ring_capacity"));
+
+        let zero_file_bytes = HarnessConfig::from_toml_str("[logging]\nfile_max_bytes = 0\n")
+            .expect_err("zero file rotation size must fail");
+        assert!(
+            zero_file_bytes
+                .to_string()
+                .contains("logging.file_max_bytes")
+        );
+
+        let unknown_level = HarnessConfig::from_toml_str("[logging]\nlevel = \"loud\"\n")
+            .expect_err("unknown level must fail");
+        assert!(unknown_level.to_string().contains("loud"));
+
+        let blank_filter = HarnessConfig::from_toml_str("[logging]\nfilter = \"  \"\n")
+            .expect_err("blank filter must fail");
+        assert!(blank_filter.to_string().contains("logging.filter"));
+    }
+
+    #[test]
+    fn logging_level_is_reloadable_but_format_is_immutable() {
+        let current = HarnessConfig::default();
+        let level_only = HarnessConfig::from_toml_str("[logging]\nlevel = \"debug\"\n")
+            .expect("level config must parse");
+        assert_eq!(changed_immutable_section(&current, &level_only), None);
+
+        let format_changed = HarnessConfig::from_toml_str("[logging]\nformat = \"json\"\n")
+            .expect("format config must parse");
+        assert_eq!(
+            changed_immutable_section(&current, &format_changed),
+            Some("logging")
+        );
     }
 }

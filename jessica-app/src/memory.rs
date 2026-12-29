@@ -91,11 +91,14 @@ impl MemoryAssembly {
                 })
             }
             Ok(Err(error)) => {
-                eprintln!("[warn] memory disabled for this run: {error}");
+                tracing::warn!(error = %error, "memory disabled for this run");
                 None
             }
             Err(error) => {
-                eprintln!("[warn] memory disabled for this run: memory open task failed: {error}");
+                tracing::warn!(
+                    error = %error,
+                    "memory disabled for this run: memory open task failed"
+                );
                 None
             }
         }
@@ -109,7 +112,7 @@ impl MemoryAssembly {
         match self.guide.render(session, query).await {
             Ok(message) => message,
             Err(error) => {
-                eprintln!("[warn] memory recall failed: {error}");
+                tracing::warn!(error = %error, "memory recall failed");
                 None
             }
         }

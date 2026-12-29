@@ -88,3 +88,16 @@ args = [
   "grep -q 'deterministic Rust agent runtime' examples/typo.md || { echo 'examples/typo.md still contains the misspelled word; expected phrase: deterministic Rust agent runtime'; exit 1; }",
 ]
 max_retries = 2
+
+# Process-wide structured logging. Defaults to warnings on stderr with
+# redaction enabled; ACP never uses stdout as a logging sink.
+#
+# [logging]
+# level = "warn"          # error | warn | info | debug | trace
+# format = "auto"         # auto | pretty | json (auto: pretty on TTY, JSONL otherwise)
+# sink = "stderr"         # stderr | file | ring
+# file = ".jessica/jessica.log"
+# ring_capacity = 1024
+# redact = true
+# file_max_bytes = 10485760
+# filter = "jessica_acp=debug,jessica_engine=info"

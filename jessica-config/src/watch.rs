@@ -22,7 +22,7 @@ use tokio::task::JoinHandle;
 use tokio::time::MissedTickBehavior;
 
 use crate::changed_immutable_section;
-use crate::schema::HarnessConfig;
+use crate::schema::{HarnessConfig, LoggingConfig};
 
 /// Observer callback for configuration reload outcomes.
 pub type ConfigObserver = Arc<dyn Fn(ConfigWatchEvent) + Send + Sync>;
@@ -31,7 +31,11 @@ pub type ConfigObserver = Arc<dyn Fn(ConfigWatchEvent) + Send + Sync>;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConfigWatchEvent {
     /// A valid reloadable configuration was published.
-    Reloaded,
+    Reloaded {
+        /// Logging settings from the published configuration; hosts may apply
+        /// the reloadable `level` to their logging handle.
+        logging: LoggingConfig,
+    },
     /// An immutable section changed and the whole reload was rejected.
     Rejected {
         /// Name of the non-reloadable section.
@@ -47,7 +51,7 @@ fn notify(observer: &Option<ConfigObserver>, event: ConfigWatchEvent) {
         observer(event);
     } else {
         match event {
-            ConfigWatchEvent::Reloaded => tracing::info!("configuration reloaded"),
+            ConfigWatchEvent::Reloaded { .. } => tracing::info!("configuration reloaded"),
             ConfigWatchEvent::Rejected { section } => {
                 tracing::warn!(section, "configuration reload rejected");
             }
@@ -177,12 +181,13 @@ async fn watch_loop(
                     notify(&observer, ConfigWatchEvent::Rejected { section });
                     continue;
                 }
+                let logging = next_config.logging.clone();
                 if sender.send(Arc::new(next_config)).is_err() {
                     // The REPL dropped its receiver; there is nothing to
                     // publish to and the task can stop.
                     break;
                 }
-                notify(&observer, ConfigWatchEvent::Reloaded);
+                notify(&observer, ConfigWatchEvent::Reloaded { logging });
             }
             Err(error) => notify(
                 &observer,
@@ -220,6 +225,8 @@ async fn read_fingerprint(path: &Path) -> Fingerprint {
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
+
+    use crate::schema::LogLevel;
 
     use super::*;
 
@@ -330,6 +337,34 @@ enabled = false
         assert_eq!(snapshot.budget.max_rounds, 7);
         assert_eq!(snapshot.budget.tool_timeout_ms, 4000);
         assert_eq!(snapshot.policy.allowed_tools, vec!["read_file"]);
+    }
+
+    #[tokio::test]
+    async fn logging_level_is_reloadable_but_format_change_is_rejected() {
+        let dir = TempDir::new("logging");
+        let path = dir.config_path();
+        write_atomic(&path, BASE)
+            .await
+            .expect("base config should be written");
+        let (_watcher, mut receiver) = watch(&path).await;
+
+        let level_only = format!("{BASE}\n[logging]\nlevel = \"debug\"\n");
+        write_atomic(&path, &level_only)
+            .await
+            .expect("level config should be written");
+        let snapshot = next_snapshot(&mut receiver).await;
+        assert_eq!(snapshot.logging.level, LogLevel::Debug);
+
+        let format_change = format!("{BASE}\n[logging]\nformat = \"json\"\n");
+        write_atomic(&path, &format_change)
+            .await
+            .expect("format config should be written");
+        tokio::time::sleep(SETTLE).await;
+        assert!(
+            !receiver.has_changed().expect("channel should stay open"),
+            "a logging format change must reject the whole reload"
+        );
+        assert_eq!(receiver.borrow().logging.level, LogLevel::Debug);
     }
 
     #[tokio::test]

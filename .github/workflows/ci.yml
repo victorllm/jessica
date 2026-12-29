@@ -4,6 +4,7 @@
 #   cargo fmt --check
 #   cargo clippy --workspace --all-targets -- -D warnings
 #   cargo test --workspace --locked
+#   cargo run -p xtask -- check-boundaries --locked
 #   sh -n install.sh
 #
 # The workflow uses only GitHub-owned actions, requires no secrets, and never
@@ -28,6 +29,20 @@ env:
   RUST_BACKTRACE: 1
 
 jobs:
+  architecture:
+    name: dependency boundaries
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        run: rustup toolchain install --profile minimal
+
+      - name: Check dependency boundaries
+        run: cargo run -p xtask --locked -- check-boundaries --locked
+
   checks:
     name: fmt, clippy, test
     runs-on: ubuntu-24.04

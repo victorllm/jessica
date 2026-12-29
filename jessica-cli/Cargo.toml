@@ -17,6 +17,7 @@ jessica-config = { path = "../jessica-config" }
 jessica-evidence = { path = "../jessica-evidence" }
 jessica-app = { path = "../jessica-app" }
 jessica-acp = { path = "../jessica-acp" }
+jessica-observability = { path = "../jessica-observability", features = ["logging"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }

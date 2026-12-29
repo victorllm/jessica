@@ -397,7 +397,7 @@ impl EventPump {
                         // corrupt transcript.
                         LagHandling::FailSession => self.mark_lagged(),
                         LagHandling::Warn => {
-                            eprintln!("[warn] skipped {skipped} events");
+                            tracing::warn!(skipped, "event pump skipped events");
                         }
                     }
                 }
