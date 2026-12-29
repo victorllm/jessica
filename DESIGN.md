@@ -2,7 +2,7 @@
 
 > 本文档解释 Jessica 的总体架构、核心契约，以及已完成 Task 的设计决策。
 >
-> **历史设计说明**：本文前段保留 Phase 0–4 的历史设计与当时的事件泵/guard 描述。当前实现中的控制面/观察面边界（guard 同步前置、Runtime Transcript 权威化、sensor 隔离、观察 lag 不使生产者 trace 失效）以 `Arch.md` 和 `docs/adr/0001-separate-control-and-observation-planes.md` 为准。
+> **历史设计说明**：本文前段保留 Phase 0–4 的历史设计与当时的事件泵/guard 描述。当前实现中的控制面/观察面边界以 `Arch.md` 和 `docs/adr/0001-separate-control-and-observation-planes.md` 为准；持久化批处理、双预算背压、ACP 有界输出与确定性 delta 合并以 `docs/adr/0002-persistence-batching-and-backpressure.md` 为准。
 >
 > - `CLAUDE.md`：跨会话约束（做什么、不做什么）。
 > - `PLAN.md`：任务清单与进度。

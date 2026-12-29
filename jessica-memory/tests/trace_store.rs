@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use jessica_core::trace::{TraceEvent, TraceGapReason, TracePayload, TraceTurnMode, TurnId};
 use jessica_core::types::{AgentEvent, Message, SessionEndReason, SessionId};
-use jessica_memory::{EventStore, EventStoreError, Timestamp};
+use jessica_memory::{EventStore, EventStoreError, Timestamp, TracedWrite};
 use rusqlite::{Connection, params};
 use serde_json::json;
 
@@ -1964,5 +1964,253 @@ fn a_read_only_open_rejects_a_newer_schema_without_touching_it() {
             }
         ),
         "unexpected error: {error:?}"
+    );
+}
+
+#[test]
+fn batch_append_matches_single_append_sequence_chain_and_legacy_mirror() {
+    let turn = TurnId::new("turn-batch-parity");
+    let session = SessionId::new("session-batch-parity");
+    let session_started = AgentEvent::SessionStarted {
+        session_id: session.clone(),
+        messages: Vec::new(),
+    };
+    let first = AgentEvent::ModelDelta {
+        text: "one".to_owned(),
+    };
+    let second = AgentEvent::ModelDelta {
+        text: "two".to_owned(),
+    };
+    let session_ended = AgentEvent::SessionEnded {
+        session_id: session.clone(),
+        reason: SessionEndReason::Completed,
+    };
+    let traces = [
+        started(&turn, &session),
+        agent(&turn, 1, &session, session_started.clone()),
+        agent(&turn, 1, &session, first.clone()),
+        agent(&turn, 1, &session, second.clone()),
+        agent(&turn, 1, &session, session_ended.clone()),
+        ended(&turn, SessionEndReason::Completed),
+    ];
+    let timestamps: Vec<Timestamp> = (10..16).map(Timestamp::from_millis).collect();
+
+    let mut single = EventStore::open_in_memory().expect("single store must open");
+    single
+        .append_traced(&traces[0], None, timestamps[0])
+        .expect("turn_started");
+    single
+        .append_traced(
+            &traces[1],
+            Some((&session, &session_started)),
+            timestamps[1],
+        )
+        .expect("session_started");
+    single
+        .append_traced(&traces[2], Some((&session, &first)), timestamps[2])
+        .expect("first delta");
+    single
+        .append_traced(&traces[3], Some((&session, &second)), timestamps[3])
+        .expect("second delta");
+    single
+        .append_traced(&traces[4], Some((&session, &session_ended)), timestamps[4])
+        .expect("session_ended");
+    single
+        .append_traced(&traces[5], None, timestamps[5])
+        .expect("turn_ended");
+
+    let mut batch = EventStore::open_in_memory().expect("batch store must open");
+    let writes = [
+        TracedWrite {
+            trace: &traces[0],
+            legacy: None,
+            timestamp: timestamps[0],
+        },
+        TracedWrite {
+            trace: &traces[1],
+            legacy: Some((&session, &session_started)),
+            timestamp: timestamps[1],
+        },
+        TracedWrite {
+            trace: &traces[2],
+            legacy: Some((&session, &first)),
+            timestamp: timestamps[2],
+        },
+        TracedWrite {
+            trace: &traces[3],
+            legacy: Some((&session, &second)),
+            timestamp: timestamps[3],
+        },
+        TracedWrite {
+            trace: &traces[4],
+            legacy: Some((&session, &session_ended)),
+            timestamp: timestamps[4],
+        },
+        TracedWrite {
+            trace: &traces[5],
+            legacy: None,
+            timestamp: timestamps[5],
+        },
+    ];
+    batch
+        .append_traced_batch(&writes)
+        .expect("batch must commit atomically");
+
+    let single_trace = single
+        .trace_turn(&turn)
+        .expect("single trace read")
+        .expect("single trace exists");
+    let batch_trace = batch
+        .trace_turn(&turn)
+        .expect("batch trace read")
+        .expect("batch trace exists");
+    assert_eq!(single_trace.closed(), batch_trace.closed());
+    assert_eq!(single_trace.events().len(), batch_trace.events().len());
+    for (left, right) in single_trace.events().iter().zip(batch_trace.events()) {
+        assert_eq!(left.seq(), right.seq());
+        assert_eq!(left.payload_json(), right.payload_json());
+        assert_eq!(left.timestamp(), right.timestamp());
+    }
+    assert_eq!(
+        single
+            .events(&session)
+            .expect("single legacy events")
+            .iter()
+            .map(|event| (event.seq(), event.event()))
+            .collect::<Vec<_>>(),
+        batch
+            .events(&session)
+            .expect("batch legacy events")
+            .iter()
+            .map(|event| (event.seq(), event.event()))
+            .collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn batch_append_rolls_back_all_entries_when_one_entry_is_invalid() {
+    let mut store = EventStore::open_in_memory().expect("store must open");
+    let turn = TurnId::new("turn-batch-rollback");
+    let session = SessionId::new("session-batch-rollback");
+    store
+        .append_traced(&started(&turn, &session), None, Timestamp::from_millis(1))
+        .expect("turn_started must commit");
+
+    let delta = AgentEvent::ModelDelta {
+        text: "should roll back".to_owned(),
+    };
+    let duplicate_start = started(&turn, &session);
+    let writes = [
+        TracedWrite {
+            trace: &agent(&turn, 1, &session, delta.clone()),
+            legacy: Some((&session, &delta)),
+            timestamp: Timestamp::from_millis(2),
+        },
+        TracedWrite {
+            trace: &duplicate_start,
+            legacy: None,
+            timestamp: Timestamp::from_millis(3),
+        },
+    ];
+    let error = store
+        .append_traced_batch(&writes)
+        .expect_err("duplicate turn_started must fail the whole batch");
+    assert!(
+        matches!(error, EventStoreError::TraceLifecycle { .. }),
+        "unexpected error: {error:?}"
+    );
+
+    let trace = store
+        .trace_turn(&turn)
+        .expect("trace read")
+        .expect("trace exists");
+    assert_eq!(
+        trace.events().len(),
+        1,
+        "only committed turn_started remains"
+    );
+    assert!(
+        store.events(&session).expect("legacy read").is_empty(),
+        "the failed batch must not leave a legacy mirror row"
+    );
+}
+
+#[test]
+fn batch_append_allocates_independent_legacy_sequences_for_multiple_sessions() {
+    let mut store = EventStore::open_in_memory().expect("store must open");
+    let turn = TurnId::new("turn-batch-sessions");
+    let first_session = SessionId::new("session-a");
+    let second_session = SessionId::new("session-b");
+    let first = AgentEvent::ModelDelta {
+        text: "a1".to_owned(),
+    };
+    let second = AgentEvent::ModelDelta {
+        text: "a2".to_owned(),
+    };
+    let other = AgentEvent::ModelDelta {
+        text: "b1".to_owned(),
+    };
+    let traces = [
+        started(&turn, &first_session),
+        agent(&turn, 1, &first_session, first.clone()),
+        agent(&turn, 1, &first_session, second.clone()),
+        agent(&turn, 1, &second_session, other.clone()),
+        ended(&turn, SessionEndReason::Completed),
+    ];
+    let writes = [
+        TracedWrite {
+            trace: &traces[0],
+            legacy: None,
+            timestamp: Timestamp::from_millis(10),
+        },
+        TracedWrite {
+            trace: &traces[1],
+            legacy: Some((&first_session, &first)),
+            timestamp: Timestamp::from_millis(11),
+        },
+        TracedWrite {
+            trace: &traces[2],
+            legacy: Some((&first_session, &second)),
+            timestamp: Timestamp::from_millis(12),
+        },
+        TracedWrite {
+            trace: &traces[3],
+            legacy: Some((&second_session, &other)),
+            timestamp: Timestamp::from_millis(13),
+        },
+        TracedWrite {
+            trace: &traces[4],
+            legacy: None,
+            timestamp: Timestamp::from_millis(14),
+        },
+    ];
+    store
+        .append_traced_batch(&writes)
+        .expect("batch must commit");
+
+    let first_events = store.events(&first_session).expect("first session events");
+    let second_events = store
+        .events(&second_session)
+        .expect("second session events");
+    assert_eq!(
+        first_events
+            .iter()
+            .map(|event| event.seq())
+            .collect::<Vec<_>>(),
+        vec![1, 2]
+    );
+    assert_eq!(
+        second_events
+            .iter()
+            .map(|event| event.seq())
+            .collect::<Vec<_>>(),
+        vec![1]
+    );
+    assert!(
+        store
+            .trace_turn(&turn)
+            .expect("trace read")
+            .expect("trace exists")
+            .closed()
     );
 }

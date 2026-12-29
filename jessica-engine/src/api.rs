@@ -47,6 +47,12 @@ use crate::tooling::{
 /// Maximum time to wait for the pump to observe a session's terminal event.
 const PUMP_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Deterministic byte threshold for coalescing consecutive model text deltas.
+const DELTA_COALESCE_BYTES: usize = 1024;
+
+/// Deterministic fragment-count threshold for coalescing model text deltas.
+const DELTA_COALESCE_DELTAS: usize = 8;
+
 /// Input for one governed turn.
 ///
 /// Fields are private on purpose: the `with_*` methods are the only way to
@@ -478,6 +484,11 @@ impl Engine {
         let agent = match &sink {
             Some(sink) => agent.with_event_sink(Arc::clone(sink)),
             None => agent,
+        };
+        let agent = if self.config.delta_coalescing() {
+            agent.with_delta_coalescing(DELTA_COALESCE_BYTES, DELTA_COALESCE_DELTAS)
+        } else {
+            agent
         };
         let agent = agent.with_pre_tool_gate(Arc::new(EnginePreToolGate {
             harness: Arc::clone(&harness),
@@ -1058,6 +1069,11 @@ impl Engine {
         let agent = match journal.sink() {
             Some(sink) => agent.with_event_sink(sink),
             None => agent,
+        };
+        let agent = if self.config.delta_coalescing() {
+            agent.with_delta_coalescing(DELTA_COALESCE_BYTES, DELTA_COALESCE_DELTAS)
+        } else {
+            agent
         };
         let agent = agent.with_pre_tool_gate(Arc::new(EnginePreToolGate {
             harness: Arc::clone(&harness),
@@ -3208,6 +3224,7 @@ mod tests {
 
     fn run_config(allowed: &[&str], rules: Vec<PolicyRule>, max_tokens: u64) -> EngineConfig {
         EngineConfig::new(TracePolicy::Disabled)
+            .with_delta_coalescing(false)
             .with_budget(Budget::new(max_tokens, Duration::from_secs(1), 4))
             .with_policy(PolicyConfig {
                 allowed_tools: allowed.iter().map(|name| (*name).to_owned()).collect(),
@@ -3384,6 +3401,7 @@ mod tests {
 
     fn required_config() -> EngineConfig {
         EngineConfig::default()
+            .with_delta_coalescing(false)
             .with_budget(Budget::new(100, Duration::from_secs(1), 4))
             .with_policy(PolicyConfig {
                 allowed_tools: Vec::new(),
@@ -3408,6 +3426,7 @@ mod tests {
 
     fn e3_config() -> EngineConfig {
         EngineConfig::new(TracePolicy::Required)
+            .with_delta_coalescing(false)
             .with_budget(Budget::new(10_000, Duration::from_secs(2), 8))
             .with_tools(ToolExecutionConfig {
                 timeout: Duration::from_secs(1),
@@ -5102,5 +5121,50 @@ mod tests {
                 reason: SessionEndReason::Completed
             })
         ));
+    }
+
+    #[tokio::test]
+    async fn engine_coalesces_model_deltas_deterministically_before_persistence() {
+        let temp = TempDir::new("delta-coalescing");
+        let journal = Arc::new(RecordingJournal::default());
+        let provider: Arc<dyn LlmProvider> = Arc::new(DeltaProvider {
+            texts: vec!["a".to_owned(); 20],
+            usage: TokenUsage::new(1, 1),
+        });
+        let engine = e3_engine(
+            provider,
+            Arc::clone(&journal) as Arc<dyn EventJournal>,
+            e3_config().with_delta_coalescing(true),
+        )
+        .build()
+        .expect("the coalescing engine must assemble");
+
+        let outcome = engine
+            .run_turn_request(
+                TurnRequest::new("go")
+                    .with_workspace_root(&temp.path)
+                    .with_output(PumpOutput::Silent),
+            )
+            .await
+            .expect("the coalesced turn must complete");
+
+        assert_eq!(outcome.reason, SessionEndReason::Completed);
+        assert_eq!(outcome.last_output, "a".repeat(20));
+        let trace = journal.trace();
+        let deltas: Vec<&str> = trace
+            .iter()
+            .filter_map(|entry| match &entry.payload {
+                TracePayload::Agent {
+                    event: AgentEvent::ModelDelta { text },
+                } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            deltas,
+            vec!["aaaaaaaa", "aaaaaaaa", "aaaa"],
+            "20 one-byte fragments must coalesce by the deterministic count threshold"
+        );
+        assert_eq!(deltas.concat(), "a".repeat(20));
     }
 }

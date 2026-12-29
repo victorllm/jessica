@@ -20,10 +20,9 @@ use agent_client_protocol::v1::schema::{
 };
 use async_trait::async_trait;
 use jessica_tools::{CommandError, CommandOutput, CommandRequest, CommandRunner, CommandStream};
-use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-use crate::acp::WriterMessage;
+use crate::acp::AcpOutputQueue;
 
 /// Environment-variable names that must never be forwarded to a client
 /// terminal by this backend.
@@ -140,8 +139,8 @@ pub(crate) struct AcpTerminalCommandRunner {
     session_id: AcpSessionId,
     /// Cancellation token for the prompt using this backend.
     cancel: CancellationToken,
-    /// FIFO writer used for terminal tool-call content.
-    updates: mpsc::UnboundedSender<WriterMessage>,
+    /// Bounded writer used for terminal tool-call content.
+    updates: AcpOutputQueue,
     /// Session-owned terminal registry.
     registry: Arc<TerminalRegistry>,
 }
@@ -152,7 +151,7 @@ impl AcpTerminalCommandRunner {
         connection: ConnectionTo<Client>,
         session_id: AcpSessionId,
         cancel: CancellationToken,
-        updates: mpsc::UnboundedSender<WriterMessage>,
+        updates: AcpOutputQueue,
         registry: Arc<TerminalRegistry>,
     ) -> Arc<Self> {
         Arc::new(Self {
@@ -198,9 +197,7 @@ impl AcpTerminalCommandRunner {
             self.session_id.clone(),
             SessionUpdate::ToolCallUpdate(update),
         );
-        let _ = self
-            .updates
-            .send(WriterMessage::Update(Box::new(notification)));
+        let _ = self.updates.try_publish_update(notification);
     }
 
     /// Reads the terminal's bounded output.

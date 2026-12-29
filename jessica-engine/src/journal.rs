@@ -2,18 +2,21 @@
 //!
 //! [`TurnJournal`] sits on the event producer path rather than behind the
 //! bounded broadcast channel. Producers await [`jessica_core::events::EventSink::emit`]
-//! before broadcasting, and a single writer task appends the optional legacy
-//! event and its trace entry in one SQLite transaction.
+//! before broadcasting, and a single writer task coalesces consecutive trace
+//! writes into barrier-aware SQLite batch transactions.
 //!
-//! The queue is bounded: a full queue applies backpressure instead of dropping
-//! events. A successful turn is only reported after the writer has committed
-//! every queued event and the terminal `turn_ended` marker.
+//! Admission is bounded by both event slots and estimated bytes. Data events
+//! use the normal budget while terminal/control events can use reserved
+//! headroom, so backpressure never silently drops an accepted event and a
+//! healthy writer can always receive a terminal event. A successful turn is
+//! only reported after the writer commits every queued event and `turn_ended`.
 //!
 //! When persistence is disabled the journal is inert. The runtime still uses
 //! its ordinary broadcast channel, and a pump lag keeps the pre-existing
 //! warn-and-continue or silent-failure behaviour.
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, MutexGuard};
 use std::time::Duration;
 
@@ -22,14 +25,32 @@ use jessica_core::events::{EventSink, EventSinkError};
 use jessica_core::trace::{TraceEvent, TracePayload, TraceTurnMode, TurnId};
 use jessica_core::types::{AgentEvent, Message, SessionEndReason, SessionId};
 use jessica_runtime::ChildEventSink;
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
 use tokio_util::sync::CancellationToken;
 
 use crate::pump::{LagHandling, PumpIntegrity, PumpOutput};
-use crate::recorder::{EventJournal, RecorderError};
+use crate::recorder::{EventJournal, RecorderError, TracedRecord};
 
-/// Maximum number of journal commands waiting for the writer.
+/// Maximum number of data commands waiting for the writer.
 const JOURNAL_QUEUE_CAPACITY: usize = 1024;
+
+/// Extra command slots reserved for terminal/control events.
+const JOURNAL_CONTROL_RESERVE_EVENTS: usize = 4;
+
+/// Maximum estimated bytes queued (including the reserved control headroom).
+const JOURNAL_QUEUE_BYTES: usize = 8 * 1024 * 1024;
+
+/// Reserved byte headroom for terminal/control events.
+const JOURNAL_CONTROL_RESERVE_BYTES: usize = 256 * 1024;
+
+/// Maximum number of trace records coalesced into one commit.
+const BATCH_MAX_EVENTS: usize = 128;
+
+/// Estimated byte ceiling for one coalesced commit.
+const BATCH_MAX_BYTES: usize = 512 * 1024;
+
+/// Maximum time the writer waits to gather additional queued records.
+const BATCH_LINGER: Duration = Duration::from_millis(2);
 
 /// Maximum time to wait for a writer acknowledgement.
 const JOURNAL_TIMEOUT: Duration = Duration::from_secs(30);
@@ -42,9 +63,13 @@ pub struct TurnJournal {
     /// Whether a real backing journal was configured.
     enabled: bool,
     /// Bounded command queue to the single writer, absent when disabled.
-    sender: Option<mpsc::Sender<JournalCommand>>,
+    sender: Option<mpsc::Sender<JournalEnvelope>>,
     /// State shared with the writer task.
     shared: Arc<JournalShared>,
+    /// Byte budget shared with the writer.
+    budget: Arc<JournalBudget>,
+    /// Data-command slots; control/terminal commands use the channel reserve.
+    data_slots: Arc<Semaphore>,
     /// Cancels the agent when recording cannot continue.
     cancel: CancellationToken,
     /// Writer task, aborted when the turn is torn down.
@@ -57,6 +82,8 @@ struct JournalShared {
     state: StdMutex<JournalState>,
     /// Publishes the first failure to tasks waiting on the journal.
     failure: watch::Sender<Option<String>>,
+    /// Aggregated commit/batch/backpressure counters.
+    metrics: JournalMetrics,
 }
 
 impl JournalShared {
@@ -66,8 +93,43 @@ impl JournalShared {
         Self {
             state: StdMutex::new(JournalState::default()),
             failure,
+            metrics: JournalMetrics::default(),
         }
     }
+}
+
+/// Internal counters exposed through the crate-internal stats snapshot.
+#[derive(Default)]
+struct JournalMetrics {
+    /// Number of batches committed successfully.
+    commits: AtomicU64,
+    /// Number of trace records committed.
+    trace_events: AtomicU64,
+    /// Estimated bytes committed.
+    estimated_bytes: AtomicU64,
+    /// Largest observed batch event count.
+    max_batch_events: AtomicU64,
+    /// Largest observed batch byte estimate.
+    max_batch_bytes: AtomicU64,
+}
+
+/// Snapshot of one journal's batching and backpressure counters.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct JournalStats {
+    /// Successfully committed batches.
+    pub(crate) commits: u64,
+    /// Trace records committed.
+    pub(crate) trace_events: u64,
+    /// Estimated bytes committed.
+    pub(crate) estimated_bytes: u64,
+    /// Largest committed batch event count.
+    pub(crate) max_batch_events: u64,
+    /// Largest committed batch byte estimate.
+    pub(crate) max_batch_bytes: u64,
+    /// Number of admissions that had to wait for byte budget.
+    pub(crate) backpressure_waits: u64,
+    /// Estimated bytes currently admitted but not yet committed.
+    pub(crate) queued_bytes: u64,
 }
 
 /// Mutable state protected by the journal mutex.
@@ -230,6 +292,349 @@ enum JournalCommand {
     Shutdown,
 }
 
+/// One accepted trace write waiting for the next batch commit.
+struct PendingWrite {
+    /// Trace envelope to persist.
+    trace: TraceEvent,
+    /// Optional legacy mirror written in the same transaction.
+    legacy: Option<(SessionId, AgentEvent)>,
+    /// Optional acknowledgement sent after the batch commits.
+    ack: Option<Ack>,
+}
+
+/// Coalesced trace writes waiting for the writer to commit them.
+struct PendingBatch {
+    /// Maximum number of writes admitted to this batch.
+    max_events: usize,
+    /// Writes in exact producer order.
+    writes: Vec<PendingWrite>,
+    /// Admission resources retained until this batch commits.
+    resources: Vec<JournalResources>,
+    /// Conservative byte estimate for this batch.
+    estimated_bytes: usize,
+}
+
+impl PendingBatch {
+    /// Creates an empty batch with the given event ceiling.
+    fn new(max_events: usize) -> Self {
+        Self {
+            max_events: max_events.max(1),
+            writes: Vec::new(),
+            resources: Vec::new(),
+            estimated_bytes: 0,
+        }
+    }
+
+    /// Returns whether no writes are queued.
+    fn is_empty(&self) -> bool {
+        self.writes.is_empty()
+    }
+
+    /// Returns whether the batch has reached an event or byte limit.
+    fn is_full(&self) -> bool {
+        self.writes.len() >= self.max_events || self.estimated_bytes >= BATCH_MAX_BYTES
+    }
+
+    /// Adds one write and returns whether the batch should commit now.
+    fn push(
+        &mut self,
+        trace: TraceEvent,
+        legacy: Option<(SessionId, AgentEvent)>,
+        ack: Option<Ack>,
+        resources: JournalResources,
+    ) -> bool {
+        let estimated = estimate_trace_bytes(&trace, legacy.as_ref());
+        self.estimated_bytes = self.estimated_bytes.saturating_add(estimated);
+        self.writes.push(PendingWrite { trace, legacy, ack });
+        self.resources.push(resources);
+        self.is_full()
+    }
+
+    /// Drains queued writes into storage records, acks, and admission resources.
+    fn drain(&mut self) -> (Vec<TracedRecord>, Vec<Ack>, Vec<JournalResources>) {
+        let writes = std::mem::take(&mut self.writes);
+        let resources = std::mem::take(&mut self.resources);
+        self.estimated_bytes = 0;
+        let mut records = Vec::with_capacity(writes.len());
+        let mut acks = Vec::new();
+        for write in writes {
+            if let Some(ack) = write.ack {
+                acks.push(ack);
+            }
+            records.push(TracedRecord {
+                trace: write.trace,
+                legacy: write.legacy,
+            });
+        }
+        (records, acks, resources)
+    }
+}
+
+/// Returns a conservative byte estimate for one agent event.
+fn estimate_agent_event_bytes(event: &AgentEvent) -> usize {
+    const BASE: usize = 256;
+    match event {
+        AgentEvent::SessionStarted { messages, .. } => BASE.saturating_add(
+            messages
+                .iter()
+                .map(estimate_message_bytes)
+                .fold(0usize, usize::saturating_add),
+        ),
+        AgentEvent::ModelDelta { text } => BASE.saturating_add(text.len()),
+        AgentEvent::ToolCallStarted { call } => BASE.saturating_add(estimate_tool_call_bytes(call)),
+        AgentEvent::ToolCallFinished { result } => BASE
+            .saturating_add(result.tool_call_id.len())
+            .saturating_add(result.content.len()),
+        AgentEvent::PolicyDenied { call, reason } => BASE
+            .saturating_add(estimate_tool_call_bytes(call))
+            .saturating_add(reason.len()),
+        AgentEvent::BudgetExceeded { message, .. } => BASE.saturating_add(message.len()),
+        AgentEvent::AcceptanceFailed { feedback, .. } => BASE.saturating_add(feedback.len()),
+        AgentEvent::Error { message } => BASE.saturating_add(message.len()),
+        AgentEvent::SessionEnded { .. }
+        | AgentEvent::RoundStarted { .. }
+        | AgentEvent::RoundFinished { .. } => BASE,
+        AgentEvent::PermissionDecided { call, .. } => {
+            BASE.saturating_add(estimate_tool_call_bytes(call))
+        }
+        AgentEvent::ChildSessionStarted {
+            child_session_id,
+            call_id,
+        } => BASE
+            .saturating_add(child_session_id.as_str().len())
+            .saturating_add(call_id.len()),
+        AgentEvent::ChildSessionEnded {
+            child_session_id,
+            call_id,
+            ..
+        } => BASE
+            .saturating_add(child_session_id.as_str().len())
+            .saturating_add(call_id.len()),
+        AgentEvent::ContextCompressed {
+            replaced_digest,
+            summary,
+            summary_digest,
+            view_digest,
+            trigger,
+            summary_provider,
+            summary_model,
+            ..
+        } => BASE
+            .saturating_add(replaced_digest.len())
+            .saturating_add(summary.len())
+            .saturating_add(summary_digest.len())
+            .saturating_add(view_digest.len())
+            .saturating_add(trigger.len())
+            .saturating_add(summary_provider.len())
+            .saturating_add(summary_model.as_ref().map_or(0, String::len)),
+    }
+}
+
+/// Returns a conservative byte estimate for one message.
+fn estimate_message_bytes(message: &Message) -> usize {
+    const BASE: usize = 128;
+    let calls = message
+        .tool_calls
+        .iter()
+        .map(estimate_tool_call_bytes)
+        .fold(0usize, usize::saturating_add);
+    BASE.saturating_add(message.content.len())
+        .saturating_add(message.tool_call_id.as_ref().map_or(0, String::len))
+        .saturating_add(calls)
+}
+
+/// Returns a conservative byte estimate for one tool call.
+fn estimate_tool_call_bytes(call: &jessica_core::types::ToolCall) -> usize {
+    const BASE: usize = 96;
+    BASE.saturating_add(call.id.len())
+        .saturating_add(call.name.len())
+        .saturating_add(call.arguments.to_string().len())
+}
+
+/// Returns a conservative byte estimate for one trace envelope and legacy mirror.
+fn estimate_trace_bytes(trace: &TraceEvent, legacy: Option<&(SessionId, AgentEvent)>) -> usize {
+    const ENVELOPE: usize = 256;
+    let payload = match &trace.payload {
+        TracePayload::Agent { event } | TracePayload::ChildAgent { event, .. } => {
+            estimate_agent_event_bytes(event)
+        }
+        TracePayload::TurnStarted { messages, .. } => messages
+            .iter()
+            .map(estimate_message_bytes)
+            .fold(0usize, usize::saturating_add),
+        TracePayload::TurnEnded { .. } | TracePayload::Gap { .. } => 0,
+    };
+    let legacy_bytes = legacy.map_or(0, |(session_id, event)| {
+        session_id
+            .as_str()
+            .len()
+            .saturating_add(estimate_agent_event_bytes(event))
+    });
+    ENVELOPE
+        .saturating_add(payload)
+        .saturating_add(legacy_bytes)
+}
+
+/// Byte and lifecycle state for the bounded journal admission budget.
+struct JournalBudget {
+    /// Hard byte ceiling including control reserve.
+    max_bytes: usize,
+    /// Byte headroom reserved for control/terminal events.
+    reserve_bytes: usize,
+    /// Current admission state.
+    state: StdMutex<BudgetState>,
+    /// Wakes producers when bytes are released or the budget closes.
+    notify: Notify,
+    /// Number of admissions that had to wait for capacity.
+    backpressure_waits: AtomicU64,
+}
+
+/// Mutable byte-budget state.
+#[derive(Default)]
+struct BudgetState {
+    /// Estimated bytes admitted but not yet committed.
+    used_bytes: usize,
+    /// Whether the writer has stopped accepting events.
+    closed: bool,
+}
+
+/// RAII reservation for admitted bytes.
+struct JournalBudgetGuard {
+    /// Budget to release on drop.
+    budget: Arc<JournalBudget>,
+    /// Estimated bytes reserved by this guard.
+    bytes: usize,
+}
+
+impl Drop for JournalBudgetGuard {
+    fn drop(&mut self) {
+        {
+            let mut state = self
+                .budget
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.used_bytes = state.used_bytes.saturating_sub(self.bytes);
+        }
+        self.budget.notify.notify_waiters();
+    }
+}
+
+impl JournalBudget {
+    /// Creates a byte budget with optional control-event headroom.
+    fn new(max_bytes: usize, reserve_bytes: usize) -> Arc<Self> {
+        Arc::new(Self {
+            max_bytes,
+            reserve_bytes: reserve_bytes.min(max_bytes),
+            state: StdMutex::new(BudgetState::default()),
+            notify: Notify::new(),
+            backpressure_waits: AtomicU64::new(0),
+        })
+    }
+
+    /// Waits for enough capacity and returns an RAII reservation.
+    async fn acquire(
+        self: &Arc<Self>,
+        bytes: usize,
+        control: bool,
+    ) -> Result<JournalBudgetGuard, RecorderError> {
+        loop {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            {
+                let mut state = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if state.closed {
+                    return Err(integrity("the journal writer is not accepting events"));
+                }
+                let limit = if control {
+                    self.max_bytes
+                } else {
+                    self.max_bytes.saturating_sub(self.reserve_bytes)
+                };
+                let fits = state.used_bytes.saturating_add(bytes) <= limit
+                    || (state.used_bytes == 0 && bytes > limit);
+                if fits {
+                    state.used_bytes = state.used_bytes.saturating_add(bytes);
+                    return Ok(JournalBudgetGuard {
+                        budget: Arc::clone(self),
+                        bytes,
+                    });
+                }
+            }
+            self.backpressure_waits.fetch_add(1, Ordering::SeqCst);
+            notified.await;
+        }
+    }
+
+    /// Returns the estimated bytes currently admitted but not committed.
+    fn used_bytes(&self) -> u64 {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .used_bytes as u64
+    }
+
+    /// Stops accepting events and wakes all blocked producers.
+    fn close(&self) {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .closed = true;
+        self.notify.notify_waiters();
+    }
+}
+
+/// Resources owned by one admitted command until the writer finishes it.
+#[derive(Default)]
+struct JournalResources {
+    /// Byte reservation released after commit/failure.
+    _budget: Option<JournalBudgetGuard>,
+    /// Data queue slot released after commit/failure.
+    _slot: Option<OwnedSemaphorePermit>,
+}
+
+/// Command plus its admission resources.
+struct JournalEnvelope {
+    /// Journal command to process.
+    command: JournalCommand,
+    /// Admission resources retained until the command is committed or fails.
+    resources: JournalResources,
+}
+
+/// A reserved channel slot and admission resources ready to receive a command.
+struct CommandReservation<'a> {
+    /// Reserved queue slot.
+    permit: mpsc::Permit<'a, JournalEnvelope>,
+    /// Admission resources transferred with the command.
+    resources: JournalResources,
+}
+
+impl CommandReservation<'_> {
+    /// Enqueues `command` with its reserved resources.
+    fn send(self, command: JournalCommand) {
+        self.permit.send(JournalEnvelope {
+            command,
+            resources: self.resources,
+        });
+    }
+}
+
+/// Returns whether an event may use the reserved control/terminal capacity.
+fn is_control_event(event: &AgentEvent) -> bool {
+    matches!(
+        event,
+        AgentEvent::SessionEnded { .. }
+            | AgentEvent::BudgetExceeded { .. }
+            | AgentEvent::Error { .. }
+            | AgentEvent::AcceptanceFailed { .. }
+            | AgentEvent::ChildSessionEnded { .. }
+    )
+}
+
 impl TurnJournal {
     /// Creates a journal for one turn.
     ///
@@ -248,16 +653,36 @@ impl TurnJournal {
         cancel: CancellationToken,
         capacity: usize,
     ) -> Arc<Self> {
+        Self::with_limits(journal, cancel, capacity, JOURNAL_QUEUE_BYTES)
+    }
+
+    /// Creates a journal with explicit command-slot and byte ceilings.
+    ///
+    /// Small limits are used by behavior tests to force byte or slot
+    /// backpressure without allocating large payloads.
+    pub(crate) fn with_limits(
+        journal: Option<Arc<dyn EventJournal>>,
+        cancel: CancellationToken,
+        capacity: usize,
+        max_bytes: usize,
+    ) -> Arc<Self> {
         let enabled = journal.is_some();
         let shared = Arc::new(JournalShared::new());
+        let data_capacity = capacity.max(1);
+        let budget = JournalBudget::new(max_bytes, JOURNAL_CONTROL_RESERVE_BYTES);
+        let data_slots = Arc::new(Semaphore::new(data_capacity));
         let (sender, writer) = match journal {
             Some(journal) => {
-                let (sender, receiver) = mpsc::channel(capacity.max(1));
+                let (sender, receiver) =
+                    mpsc::channel(data_capacity.saturating_add(JOURNAL_CONTROL_RESERVE_EVENTS));
                 let handle = tokio::spawn(writer_loop(
                     journal,
                     receiver,
                     Arc::clone(&shared),
                     cancel.clone(),
+                    BATCH_MAX_EVENTS.min(data_capacity),
+                    Arc::clone(&budget),
+                    Arc::clone(&data_slots),
                 ));
                 (Some(sender), Some(handle))
             }
@@ -267,6 +692,8 @@ impl TurnJournal {
             enabled,
             sender,
             shared,
+            budget,
+            data_slots,
             cancel,
             writer: StdMutex::new(writer),
         })
@@ -294,6 +721,20 @@ impl TurnJournal {
     /// Returns the first integrity failure, if any.
     pub fn integrity_failure(&self) -> Option<String> {
         self.lock_state().failure.clone()
+    }
+
+    /// Returns a crate-internal snapshot of batching and backpressure metrics.
+    pub(crate) fn stats(&self) -> JournalStats {
+        let metrics = &self.shared.metrics;
+        JournalStats {
+            commits: metrics.commits.load(Ordering::SeqCst),
+            trace_events: metrics.trace_events.load(Ordering::SeqCst),
+            estimated_bytes: metrics.estimated_bytes.load(Ordering::SeqCst),
+            max_batch_events: metrics.max_batch_events.load(Ordering::SeqCst),
+            max_batch_bytes: metrics.max_batch_bytes.load(Ordering::SeqCst),
+            backpressure_waits: self.budget.backpressure_waits.load(Ordering::SeqCst),
+            queued_bytes: self.budget.used_bytes(),
+        }
     }
 
     /// Completes when the journal has recorded its first failure.
@@ -531,8 +972,13 @@ impl TurnJournal {
     /// Successful turns have already received their terminal acknowledgement.
     /// Failure paths flush first when they want to preserve captured events.
     pub fn shutdown(&self) {
+        self.budget.close();
+        self.data_slots.close();
         if let Some(sender) = &self.sender {
-            let _ = sender.try_send(JournalCommand::Shutdown);
+            let _ = sender.try_send(JournalEnvelope {
+                command: JournalCommand::Shutdown,
+                resources: JournalResources::default(),
+            });
         }
         let mut writer = self
             .writer
@@ -553,7 +999,10 @@ impl TurnJournal {
     /// so the future is dropped before the caller returns.
     pub async fn shutdown_and_wait(&self) {
         if let Some(sender) = &self.sender {
-            let _ = sender.try_send(JournalCommand::Shutdown);
+            let _ = sender.try_send(JournalEnvelope {
+                command: JournalCommand::Shutdown,
+                resources: JournalResources::default(),
+            });
         }
         let handle = {
             let mut writer = self
@@ -570,6 +1019,17 @@ impl TurnJournal {
             handle.abort();
             let _ = handle.await;
         }
+        let stats = self.stats();
+        tracing::debug!(
+            commits = stats.commits,
+            trace_events = stats.trace_events,
+            estimated_bytes = stats.estimated_bytes,
+            max_batch_events = stats.max_batch_events,
+            max_batch_bytes = stats.max_batch_bytes,
+            backpressure_waits = stats.backpressure_waits,
+            queued_bytes = stats.queued_bytes,
+            "turn journal shutdown"
+        );
     }
 
     /// Attributes and enqueues one agent event.
@@ -584,7 +1044,7 @@ impl TurnJournal {
         if !self.enabled {
             return Ok(());
         }
-        let Some(permit) = self.reserve_command().await? else {
+        let Some(reservation) = self.reserve_command(&event).await? else {
             return Ok(());
         };
 
@@ -621,7 +1081,7 @@ impl TurnJournal {
                 legacy: legacy.map(Box::new),
             }
         };
-        permit.send(command);
+        reservation.send(command);
         Ok(())
     }
 
@@ -641,7 +1101,7 @@ impl TurnJournal {
         if !self.enabled {
             return Ok(());
         }
-        let Some(permit) = self.reserve_command().await? else {
+        let Some(reservation) = self.reserve_command(&event).await? else {
             return Ok(());
         };
 
@@ -656,7 +1116,7 @@ impl TurnJournal {
             }
         };
 
-        permit.send(JournalCommand::Trace {
+        reservation.send(JournalCommand::Trace {
             trace: Box::new(trace),
             legacy: None,
             ack: None,
@@ -1174,29 +1634,65 @@ impl TurnJournal {
         let Some(sender) = &self.sender else {
             return Ok(());
         };
-        sender.send(command).await.map_err(|_| {
-            let cause = "the journal writer is not running".to_owned();
-            self.fail_integrity(cause.clone(), true);
-            integrity(cause)
-        })
+        sender
+            .send(JournalEnvelope {
+                command,
+                resources: JournalResources::default(),
+            })
+            .await
+            .map_err(|_| {
+                let cause = "the journal writer is not running".to_owned();
+                self.fail_integrity(cause.clone(), true);
+                integrity(cause)
+            })
     }
 
-    /// Reserves a queue slot before an event is prepared.
+    /// Reserves data capacity and byte budget before an event is prepared.
     ///
     /// Reserving first makes preparation and enqueueing atomic with respect to
     /// the producer: once bracket state is updated, the matching trace command
-    /// is guaranteed to occupy the slot even if the emitting future is dropped
-    /// while waiting for capacity. Waiting ignores the cancellation token for
-    /// the same reason a cancelled turn must still emit its terminal event; if
-    /// the writer has stopped, the closed channel reports that immediately.
+    /// is guaranteed to have both a queue slot and byte budget. Control and
+    /// terminal events bypass the data-slot semaphore and use the channel's
+    /// reserved slots and byte headroom.
     async fn reserve_command(
         &self,
-    ) -> Result<Option<mpsc::Permit<'_, JournalCommand>>, RecorderError> {
+        event: &AgentEvent,
+    ) -> Result<Option<CommandReservation<'_>>, RecorderError> {
         let Some(sender) = &self.sender else {
             return Ok(None);
         };
+        let control = is_control_event(event);
+        let estimated_bytes = estimate_agent_event_bytes(event).saturating_add(256);
+
+        let slot = if control {
+            None
+        } else {
+            match Arc::clone(&self.data_slots).acquire_owned().await {
+                Ok(permit) => Some(permit),
+                Err(_) => {
+                    let cause = "the journal data queue is closed".to_owned();
+                    self.fail_integrity(cause.clone(), true);
+                    return Err(integrity(cause));
+                }
+            }
+        };
+
+        let budget = match self.budget.acquire(estimated_bytes, control).await {
+            Ok(guard) => guard,
+            Err(error) => {
+                self.fail_integrity(error.to_string(), true);
+                return Err(error);
+            }
+        };
+
         match sender.reserve().await {
-            Ok(permit) => Ok(Some(permit)),
+            Ok(permit) => Ok(Some(CommandReservation {
+                permit,
+                resources: JournalResources {
+                    _budget: Some(budget),
+                    _slot: slot,
+                },
+            })),
             Err(_) => {
                 let cause = "the journal writer is not running".to_owned();
                 self.fail_integrity(cause.clone(), true);
@@ -1283,19 +1779,73 @@ impl PumpIntegrity for TurnJournal {
 }
 
 /// Single writer that turns commands into trace/legacy transactions.
+///
+/// Consecutive trace commands are coalesced into one storage batch. Ordering
+/// barriers (`SessionStart`, `Finish`, `Flush`, `Shutdown`) and ack-bearing
+/// trace commands are never reordered; `Finish` appends `turn_ended` to the
+/// final batch and only acknowledges after that batch commits.
 async fn writer_loop(
     journal: Arc<dyn EventJournal>,
-    mut receiver: mpsc::Receiver<JournalCommand>,
+    mut receiver: mpsc::Receiver<JournalEnvelope>,
     shared: Arc<JournalShared>,
     cancel: CancellationToken,
+    batch_max_events: usize,
+    budget: Arc<JournalBudget>,
+    data_slots: Arc<Semaphore>,
 ) {
-    while let Some(command) = receiver.recv().await {
+    let mut pending = PendingBatch::new(batch_max_events);
+
+    'writer: loop {
+        let envelope = if pending.is_empty() {
+            match receiver.recv().await {
+                Some(envelope) => envelope,
+                None => break,
+            }
+        } else if pending.is_full() {
+            if commit_pending(&journal, &shared, &cancel, &mut pending)
+                .await
+                .is_err()
+            {
+                break;
+            }
+            continue;
+        } else {
+            match tokio::time::timeout(BATCH_LINGER, receiver.recv()).await {
+                Ok(Some(envelope)) => envelope,
+                Ok(None) => {
+                    let _ = commit_pending(&journal, &shared, &cancel, &mut pending).await;
+                    break;
+                }
+                Err(_) => {
+                    if commit_pending(&journal, &shared, &cancel, &mut pending)
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                    continue;
+                }
+            }
+        };
+        let JournalEnvelope { command, resources } = envelope;
+
         match command {
             JournalCommand::SessionStart {
                 session_id,
                 messages,
                 ack,
             } => {
+                drop(resources);
+                if !pending.is_empty()
+                    && commit_pending(&journal, &shared, &cancel, &mut pending)
+                        .await
+                        .is_err()
+                {
+                    let _ = ack.send(Err(integrity(
+                        "the pending trace batch failed before session metadata",
+                    )));
+                    break;
+                }
                 let result = journal.record_session_start(&session_id, &messages).await;
                 if let Err(error) = &result {
                     record_failure(
@@ -1305,32 +1855,19 @@ async fn writer_loop(
                         true,
                     );
                     let _ = ack.send(result);
-                    break;
+                    break 'writer;
                 }
                 let _ = ack.send(Ok(()));
             }
             JournalCommand::Trace { trace, legacy, ack } => {
-                let result = journal
-                    .record_traced(*trace, legacy.map(|legacy| *legacy))
-                    .await;
-                match result {
-                    Ok(()) => {
-                        if let Some(ack) = ack {
-                            let _ = ack.send(Ok(()));
-                        }
-                    }
-                    Err(error) => {
-                        record_failure(
-                            &shared,
-                            &cancel,
-                            format!("failed to record an event for the turn trace: {error}"),
-                            true,
-                        );
-                        if let Some(ack) = ack {
-                            let _ = ack.send(Err(error));
-                        }
-                        break;
-                    }
+                let is_barrier = ack.is_some();
+                let full = pending.push(*trace, legacy.map(|legacy| *legacy), ack, resources);
+                if (is_barrier || full)
+                    && commit_pending(&journal, &shared, &cancel, &mut pending)
+                        .await
+                        .is_err()
+                {
+                    break 'writer;
                 }
             }
             JournalCommand::TraceBatch {
@@ -1338,28 +1875,25 @@ async fn writer_loop(
                 trace,
                 legacy,
             } => {
-                let mut failure = None;
-                for entry in before {
-                    if let Err(error) = journal.record_traced(entry, None).await {
-                        failure = Some(error);
-                        break;
-                    }
-                }
-                if failure.is_none()
-                    && let Err(error) = journal
-                        .record_traced(*trace, legacy.map(|legacy| *legacy))
+                // A TraceBatch is an atomic ordering unit: synthesized child
+                // closures must stay immediately before the parent event.
+                if !pending.is_empty()
+                    && commit_pending(&journal, &shared, &cancel, &mut pending)
                         .await
+                        .is_err()
                 {
-                    failure = Some(error);
+                    break 'writer;
                 }
-                if let Some(error) = failure {
-                    record_failure(
-                        &shared,
-                        &cancel,
-                        format!("failed to record an event for the turn trace: {error}"),
-                        true,
-                    );
-                    break;
+                let mut unit = PendingBatch::new(usize::MAX);
+                for entry in before {
+                    unit.push(entry, None, None, JournalResources::default());
+                }
+                unit.push(*trace, legacy.map(|legacy| *legacy), None, resources);
+                if commit_pending(&journal, &shared, &cancel, &mut unit)
+                    .await
+                    .is_err()
+                {
+                    break 'writer;
                 }
             }
             JournalCommand::Finish {
@@ -1367,28 +1901,99 @@ async fn writer_loop(
                 reason,
                 ack,
             } => {
+                drop(resources);
                 let trace =
                     TraceEvent::new(turn_id, None, None, TracePayload::TurnEnded { reason });
-                match journal.record_traced(trace, None).await {
+                pending.push(trace, None, Some(ack), JournalResources::default());
+                if commit_pending(&journal, &shared, &cancel, &mut pending)
+                    .await
+                    .is_err()
+                {
+                    break 'writer;
+                }
+            }
+            JournalCommand::Flush { ack } => {
+                drop(resources);
+                match commit_pending(&journal, &shared, &cancel, &mut pending).await {
                     Ok(()) => {
                         let _ = ack.send(Ok(()));
                     }
                     Err(error) => {
-                        record_failure(
-                            &shared,
-                            &cancel,
-                            format!("failed to close the turn trace: {error}"),
-                            true,
-                        );
                         let _ = ack.send(Err(error));
-                        break;
+                        break 'writer;
                     }
                 }
             }
-            JournalCommand::Flush { ack } => {
+            JournalCommand::Shutdown => {
+                drop(resources);
+                let _ = commit_pending(&journal, &shared, &cancel, &mut pending).await;
+                break 'writer;
+            }
+        }
+    }
+
+    if !pending.is_empty() {
+        let _ = commit_pending(&journal, &shared, &cancel, &mut pending).await;
+    }
+    budget.close();
+    data_slots.close();
+}
+
+/// Commits one coalesced batch and resolves all acknowledgements it carried.
+async fn commit_pending(
+    journal: &Arc<dyn EventJournal>,
+    shared: &Arc<JournalShared>,
+    cancel: &CancellationToken,
+    pending: &mut PendingBatch,
+) -> Result<(), RecorderError> {
+    if pending.is_empty() {
+        return Ok(());
+    }
+    let batch_events = pending.writes.len() as u64;
+    let batch_bytes = pending.estimated_bytes as u64;
+    let (records, acks, resources) = pending.drain();
+    let result = journal.record_traced_batch(records).await;
+    drop(resources);
+    match result {
+        Ok(()) => {
+            shared.metrics.commits.fetch_add(1, Ordering::SeqCst);
+            shared
+                .metrics
+                .trace_events
+                .fetch_add(batch_events, Ordering::SeqCst);
+            shared
+                .metrics
+                .estimated_bytes
+                .fetch_add(batch_bytes, Ordering::SeqCst);
+            shared
+                .metrics
+                .max_batch_events
+                .fetch_max(batch_events, Ordering::SeqCst);
+            shared
+                .metrics
+                .max_batch_bytes
+                .fetch_max(batch_bytes, Ordering::SeqCst);
+            for ack in acks {
                 let _ = ack.send(Ok(()));
             }
-            JournalCommand::Shutdown => break,
+            Ok(())
+        }
+        Err(error) => {
+            let cause = error.to_string();
+            record_failure(
+                shared,
+                cancel,
+                format!("failed to record a trace batch: {cause}"),
+                true,
+            );
+            let mut first = Some(error);
+            for ack in acks {
+                let failure = first.take().unwrap_or_else(|| RecorderError::Integrity {
+                    message: cause.clone(),
+                });
+                let _ = ack.send(Err(failure));
+            }
+            Err(RecorderError::Integrity { message: cause })
         }
     }
 }
@@ -1530,6 +2135,57 @@ mod tests {
                 .lock()
                 .expect("records mutex poisoned")
                 .push((trace, legacy));
+            Ok(())
+        }
+    }
+
+    /// EventJournal double that records whole batch calls.
+    #[derive(Default)]
+    struct BatchRecordingJournal {
+        batches: StdMutex<Vec<Vec<TraceEvent>>>,
+        sessions: StdMutex<Vec<(SessionId, Vec<Message>)>>,
+    }
+
+    impl BatchRecordingJournal {
+        fn batches(&self) -> Vec<Vec<TraceEvent>> {
+            self.batches.lock().expect("batches mutex poisoned").clone()
+        }
+    }
+
+    #[async_trait]
+    impl EventJournal for BatchRecordingJournal {
+        async fn record_session_start(
+            &self,
+            session_id: &SessionId,
+            messages: &[Message],
+        ) -> Result<(), RecorderError> {
+            self.sessions
+                .lock()
+                .expect("sessions mutex poisoned")
+                .push((session_id.clone(), messages.to_vec()));
+            Ok(())
+        }
+
+        async fn record_traced(
+            &self,
+            trace: TraceEvent,
+            _legacy: Option<(SessionId, AgentEvent)>,
+        ) -> Result<(), RecorderError> {
+            self.batches
+                .lock()
+                .expect("batches mutex poisoned")
+                .push(vec![trace]);
+            Ok(())
+        }
+
+        async fn record_traced_batch(
+            &self,
+            records: Vec<TracedRecord>,
+        ) -> Result<(), RecorderError> {
+            self.batches
+                .lock()
+                .expect("batches mutex poisoned")
+                .push(records.into_iter().map(|record| record.trace).collect());
             Ok(())
         }
     }
@@ -3603,5 +4259,206 @@ mod tests {
             "unexpected error: {error}"
         );
         journal.shutdown();
+    }
+
+    #[tokio::test]
+    async fn trace_events_are_grouped_into_bounded_commits_and_turn_end_shares_the_last_batch() {
+        let recorder = Arc::new(BatchRecordingJournal::default());
+        let cancel = CancellationToken::new();
+        let journal = TurnJournal::with_capacity(
+            Some(Arc::clone(&recorder) as Arc<dyn EventJournal>),
+            cancel,
+            JOURNAL_QUEUE_CAPACITY,
+        );
+        let session = SessionId::new("group-commit");
+        journal
+            .begin_turn(
+                TurnId::new("turn-group-commit"),
+                TraceTurnMode::Fresh,
+                vec![Message::user("go")],
+                session.clone(),
+            )
+            .await
+            .expect("turn must start");
+        journal.begin_attempt(1, &session).expect("attempt");
+        journal
+            .record_session_start(&session, &[])
+            .await
+            .expect("session metadata");
+        let sink = journal.sink().expect("sink must exist");
+        sink.emit(AgentEvent::SessionStarted {
+            session_id: session.clone(),
+            messages: Vec::new(),
+        })
+        .await
+        .expect("session_started");
+        for index in 0..300 {
+            sink.emit(delta(&format!("delta-{index}")))
+                .await
+                .expect("delta must be admitted");
+        }
+        journal
+            .finish_turn(SessionEndReason::Completed)
+            .await
+            .expect("finish must commit the final batch");
+        journal.shutdown_and_wait().await;
+
+        let stats = journal.stats();
+        assert_eq!(stats.trace_events, 303);
+        assert!(stats.commits >= 4);
+        assert!(stats.max_batch_events > 1);
+        assert!(stats.max_batch_bytes > 0);
+        assert_eq!(stats.queued_bytes, 0);
+
+        let batches = recorder.batches();
+        let total: usize = batches.iter().map(Vec::len).sum();
+        assert_eq!(
+            total, 303,
+            "turn_started + session_started + 300 deltas + turn_ended"
+        );
+        assert!(
+            batches.len() <= 5,
+            "the 300 streamed deltas must be coalesced, got {} batches",
+            batches.len()
+        );
+        assert!(
+            batches.iter().all(|batch| batch.len() <= BATCH_MAX_EVENTS),
+            "each committed batch must stay within the event limit"
+        );
+        assert!(
+            batches.iter().any(|batch| batch.len() > 1),
+            "the writer must coalesce consecutive trace events"
+        );
+        assert!(matches!(
+            batches
+                .last()
+                .and_then(|batch| batch.last())
+                .map(|event| &event.payload),
+            Some(TracePayload::TurnEnded {
+                reason: SessionEndReason::Completed
+            })
+        ));
+    }
+
+    #[tokio::test]
+    async fn byte_budget_backpressures_data_until_the_writer_releases_capacity() {
+        let recorder = Arc::new(RecordingJournal::default());
+        let cancel = CancellationToken::new();
+        let journal = TurnJournal::with_limits(
+            Some(Arc::clone(&recorder) as Arc<dyn EventJournal>),
+            cancel,
+            16,
+            JOURNAL_CONTROL_RESERVE_BYTES + 4096,
+        );
+        let session = SessionId::new("byte-budget");
+        journal
+            .begin_turn(
+                TurnId::new("turn-byte-budget"),
+                TraceTurnMode::Fresh,
+                vec![Message::user("go")],
+                session.clone(),
+            )
+            .await
+            .expect("turn must start");
+        journal.begin_attempt(1, &session).expect("attempt");
+        journal
+            .record_session_start(&session, &[])
+            .await
+            .expect("metadata");
+
+        recorder.block_agents();
+        let sink = journal.sink().expect("sink must exist");
+        let producer = tokio::spawn({
+            let sink = Arc::clone(&sink);
+            async move {
+                let mut results = Vec::new();
+                for index in 0..4 {
+                    let text = format!("{index}{}", "a".repeat(3000));
+                    results.push(sink.emit(delta(&text)).await);
+                }
+                results
+            }
+        });
+        timeout(Duration::from_secs(2), recorder.entered.notified())
+            .await
+            .expect("the writer must enter the blocked commit");
+        assert!(
+            timeout(Duration::from_millis(50), async {
+                while !producer.is_finished() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .is_err(),
+            "the byte budget must block the producer instead of growing without bound"
+        );
+
+        recorder.release_agents();
+        let results = timeout(Duration::from_secs(2), producer)
+            .await
+            .expect("producer must finish after capacity returns")
+            .expect("producer task must not panic");
+        assert!(results.iter().all(Result::is_ok));
+        journal
+            .finish_turn(SessionEndReason::Completed)
+            .await
+            .expect("turn must close");
+        journal.shutdown_and_wait().await;
+        assert!(
+            journal.stats().backpressure_waits >= 1,
+            "the byte budget must record producer backpressure"
+        );
+        assert_eq!(
+            recorder
+                .records()
+                .iter()
+                .filter(|(trace, _)| matches!(
+                    trace.payload,
+                    TracePayload::Agent {
+                        event: AgentEvent::ModelDelta { .. }
+                    }
+                ))
+                .count(),
+            4
+        );
+    }
+
+    #[tokio::test]
+    async fn byte_budget_reserves_headroom_for_control_events() {
+        let budget = JournalBudget::new(1024, 256);
+        let data = budget
+            .acquire(700, false)
+            .await
+            .expect("data budget must be available");
+        let mut blocked = Box::pin(budget.acquire(100, false));
+        assert!(
+            timeout(Duration::from_millis(50), &mut blocked)
+                .await
+                .is_err(),
+            "data admission must wait once the non-reserved budget is exhausted"
+        );
+        let control = timeout(Duration::from_millis(50), budget.acquire(200, true))
+            .await
+            .expect("control headroom must remain available")
+            .expect("control admission must succeed");
+        drop(control);
+        drop(data);
+    }
+
+    #[test]
+    fn terminal_and_control_events_are_classified_for_reserved_admission() {
+        let session = SessionId::new("control-classification");
+        assert!(is_control_event(&AgentEvent::SessionEnded {
+            session_id: session.clone(),
+            reason: SessionEndReason::Completed,
+        }));
+        assert!(is_control_event(&AgentEvent::BudgetExceeded {
+            kind: jessica_core::types::BudgetKind::Stuck,
+            message: "stopped".to_owned(),
+        }));
+        assert!(is_control_event(&AgentEvent::Error {
+            message: "failed".to_owned(),
+        }));
+        assert!(!is_control_event(&delta("ordinary")));
     }
 }

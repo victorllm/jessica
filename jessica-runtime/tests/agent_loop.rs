@@ -1162,3 +1162,145 @@ async fn pre_tool_gate_stops_a_delegation_batch_before_any_child_dispatches() {
             .any(|event| matches!(event, AgentEvent::ToolCallStarted { .. }))
     );
 }
+
+#[tokio::test]
+async fn deterministic_delta_coalescing_merges_until_fragment_threshold_and_flushes_before_done() {
+    let provider = Arc::new(MockProvider::new(vec![Response::Events(vec![
+        LlmEvent::TextDelta {
+            text: "a".to_owned(),
+        },
+        LlmEvent::TextDelta {
+            text: "b".to_owned(),
+        },
+        LlmEvent::TextDelta {
+            text: "c".to_owned(),
+        },
+        LlmEvent::TextDelta {
+            text: "d".to_owned(),
+        },
+        LlmEvent::TextDelta {
+            text: "e".to_owned(),
+        },
+        LlmEvent::Done { usage: None },
+    ])]));
+    let (events, mut receiver) = broadcast::channel(64);
+    let agent = AgentLoop::new(
+        provider,
+        Arc::new(ToolRegistry::new()),
+        test_budget(2),
+        events,
+    )
+    .with_delta_coalescing(1024, 3);
+
+    let run = agent
+        .run_with_transcript(
+            session_id(),
+            vec![Message::user("go")],
+            None,
+            CancellationToken::new(),
+        )
+        .await;
+
+    assert_eq!(run.reason, SessionEndReason::Completed);
+    assert_eq!(run.messages.last(), Some(&Message::assistant("abcde")));
+    let emitted = drain(&mut receiver);
+    let deltas: Vec<&str> = emitted
+        .iter()
+        .filter_map(|event| match event {
+            AgentEvent::ModelDelta { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(deltas, vec!["abc", "de"]);
+}
+
+#[tokio::test]
+async fn deterministic_delta_coalescing_flushes_on_byte_threshold_and_terminal() {
+    let provider = Arc::new(MockProvider::new(vec![Response::Events(vec![
+        LlmEvent::TextDelta {
+            text: "ab".to_owned(),
+        },
+        LlmEvent::TextDelta {
+            text: "cd".to_owned(),
+        },
+        LlmEvent::TextDelta {
+            text: "ef".to_owned(),
+        },
+        LlmEvent::TextDelta {
+            text: "gh".to_owned(),
+        },
+        LlmEvent::TextDelta {
+            text: "ij".to_owned(),
+        },
+        LlmEvent::Done { usage: None },
+    ])]));
+    let (events, mut receiver) = broadcast::channel(64);
+    let agent = AgentLoop::new(
+        provider,
+        Arc::new(ToolRegistry::new()),
+        test_budget(2),
+        events,
+    )
+    .with_delta_coalescing(4, 100);
+
+    let run = agent
+        .run_with_transcript(
+            session_id(),
+            vec![Message::user("go")],
+            None,
+            CancellationToken::new(),
+        )
+        .await;
+
+    assert_eq!(run.reason, SessionEndReason::Completed);
+    let emitted = drain(&mut receiver);
+    let deltas: Vec<&str> = emitted
+        .iter()
+        .filter_map(|event| match event {
+            AgentEvent::ModelDelta { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(deltas, vec!["abcd", "efgh", "ij"]);
+}
+
+#[tokio::test]
+async fn deterministic_delta_coalescing_flushes_partial_text_on_cancellation() {
+    let provider = Arc::new(MockProvider::new(vec![Response::EventsThenPending(vec![
+        LlmEvent::TextDelta {
+            text: "partial".to_owned(),
+        },
+    ])]));
+    let (events, mut receiver) = broadcast::channel(64);
+    let cancel = CancellationToken::new();
+    let agent = AgentLoop::new(
+        provider,
+        Arc::new(ToolRegistry::new()),
+        test_budget(4),
+        events,
+    )
+    .with_delta_coalescing(1024, 8);
+    let task_cancel = cancel.clone();
+
+    let handle = tokio::spawn(async move {
+        agent
+            .run_with_transcript(session_id(), vec![Message::user("go")], None, task_cancel)
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    cancel.cancel();
+    let run = tokio::time::timeout(Duration::from_secs(1), handle)
+        .await
+        .expect("the agent must stop after cancellation")
+        .expect("the agent task must not panic");
+
+    assert_eq!(run.reason, SessionEndReason::Cancelled);
+    let emitted = drain(&mut receiver);
+    assert!(
+        emitted.contains(&AgentEvent::ModelDelta {
+            text: "partial".to_owned()
+        }),
+        "buffered text must be flushed before the terminal event: {emitted:?}"
+    );
+    assert_eq!(emitted.last(), Some(&ended(SessionEndReason::Cancelled)));
+}

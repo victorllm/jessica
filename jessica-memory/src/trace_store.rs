@@ -1,9 +1,12 @@
 //! Versioned trace storage layered beside the legacy event log.
 //!
 //! A turn trace is identified by a [`TurnId`] and consists of one-based,
-//! contiguous entries. [`EventStore::append_traced`] writes an optional legacy
-//! [`AgentEvent`] and the trace entry in the same SQLite transaction, so a
+//! contiguous entries. [`EventStore::append_traced`] writes one entry and
+//! [`EventStore::append_traced_batch`] writes a batch in one SQLite
+//! transaction, together with optional legacy [`AgentEvent`] mirrors, so a
 //! trace can never claim an event that the legacy log rejected, or vice versa.
+//! Batch writes cache per-turn heads, chain hashes, and per-session legacy
+//! sequence numbers and roll back as a whole on any failure.
 //!
 //! Reads validate the stored rows rather than trusting them: sequence numbers
 //! must be contiguous, the envelope must agree with every mirrored column, the
@@ -11,6 +14,8 @@
 //! the last entry is `turn_ended`. A trace with no `turn_ended` remains
 //! readable and reports `closed = false`; it is never silently upgraded to a
 //! complete trace.
+
+use std::collections::BTreeMap;
 
 use jessica_core::trace::{
     MIN_SUPPORTED_TRACE_SCHEMA_VERSION, TRACE_SCHEMA_VERSION, TraceEvent, TracePayload, TurnId,
@@ -22,7 +27,10 @@ use rusqlite::{Connection, OptionalExtension, params};
 use crate::trace_chain::{
     ChainEntry, GENESIS_HASH, decode_hex_32, encode_hex, entry_hash, turn_digest,
 };
-use crate::{EventStore, EventStoreError, Timestamp, append_in_transaction, event_type_tag};
+use crate::{
+    EventStore, EventStoreError, Timestamp, append_in_transaction_with_sequence, event_type_tag,
+    next_legacy_sequence,
+};
 
 /// Trace tables and their append-only guards.
 ///
@@ -89,6 +97,51 @@ pub(crate) fn install(connection: &Connection) -> Result<(), EventStoreError> {
     connection
         .execute_batch(TRACE_SCHEMA)
         .map_err(EventStoreError::Schema)
+}
+
+/// One trace entry and optional legacy mirror in a batch write.
+#[derive(Debug, Clone, Copy)]
+pub struct TracedWrite<'a> {
+    /// Trace envelope to append.
+    pub trace: &'a TraceEvent,
+    /// Optional legacy event mirror committed in the same transaction.
+    pub legacy: Option<(&'a SessionId, &'a AgentEvent)>,
+    /// Caller-supplied timestamp for both trace and legacy rows.
+    pub timestamp: Timestamp,
+}
+
+/// Prevalidated, serialized batch entry ready for one transaction.
+struct PreparedTracedWrite<'a> {
+    /// Original trace envelope.
+    trace: &'a TraceEvent,
+    /// Turn identifier as a string.
+    turn_id: String,
+    /// Exact JSON text persisted in `trace_events.payload_json`.
+    payload_json: String,
+    /// Stable payload kind.
+    payload_kind: &'static str,
+    /// Agent event kind, when the payload carries an event.
+    event_type: Option<&'static str>,
+    /// Optional legacy mirror.
+    legacy: Option<(&'a SessionId, &'a AgentEvent)>,
+    /// Caller-supplied timestamp.
+    timestamp: Timestamp,
+}
+
+/// Mutable per-turn state cached for the duration of one batch transaction.
+struct TurnCursor {
+    /// Next one-based trace sequence number.
+    next_seq: u64,
+    /// Previous chain hash, or genesis for a new turn.
+    previous_hash: [u8; 32],
+    /// Whether the turn has already been closed by `turn_ended`.
+    closed: bool,
+    /// Schema version already used by the stored trace, when known.
+    schema_version: Option<i64>,
+    /// Timestamp of the first row, used only when inserting a new head.
+    created_at: i64,
+    /// Whether this cursor already describes at least one stored/queued entry.
+    has_entries: bool,
 }
 
 /// One trace entry recovered from the store.
@@ -286,218 +339,239 @@ impl EventStore {
         legacy: Option<(&SessionId, &AgentEvent)>,
         timestamp: Timestamp,
     ) -> Result<StoredTraceEvent, EventStoreError> {
-        validate_envelope(trace)?;
-        let turn_id = trace.turn_id.to_string();
-        let payload_json =
-            serde_json::to_string(trace).map_err(|source| EventStoreError::TraceSerialize {
-                turn_id: turn_id.clone(),
-                source,
-            })?;
-        let payload_kind = trace.payload.kind();
-        let event_type = match &trace.payload {
-            TracePayload::Agent { event } | TracePayload::ChildAgent { event, .. } => {
-                Some(event_type_tag(event))
-            }
-            TracePayload::Gap { .. }
-            | TracePayload::TurnStarted { .. }
-            | TracePayload::TurnEnded { .. } => None,
-        };
-        validate_legacy_mirror(trace, legacy)?;
+        let mut stored = self.append_traced_batch(&[TracedWrite {
+            trace,
+            legacy,
+            timestamp,
+        }])?;
+        stored.pop().ok_or_else(|| {
+            lifecycle_error(
+                &trace.turn_id.to_string(),
+                "the trace batch returned no stored entry",
+            )
+        })
+    }
+
+    /// Appends a batch of trace entries in one SQLite transaction.
+    ///
+    /// All entries are prevalidated and serialized before the transaction
+    /// starts. Within the transaction, per-turn heads, chain hashes, and
+    /// per-session legacy sequences are cached in memory and advanced in input
+    /// order. Any failure rolls back the whole batch, leaving previously
+    /// committed batches untouched.
+    ///
+    /// The returned entries carry the allocated sequence number and exact JSON
+    /// text persisted for each input, in the same order.
+    pub fn append_traced_batch(
+        &mut self,
+        writes: &[TracedWrite<'_>],
+    ) -> Result<Vec<StoredTraceEvent>, EventStoreError> {
+        if writes.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let prepared: Vec<PreparedTracedWrite<'_>> = writes
+            .iter()
+            .map(|write| prepare_traced_write(write))
+            .collect::<Result<_, _>>()?;
 
         let transaction = self
             .connection
             .transaction()
             .map_err(|source| EventStoreError::TraceDatabase { source })?;
-        let head = transaction
-            .query_row(
-                "SELECT last_seq, closed FROM trace_heads WHERE turn_id = ?1",
-                [turn_id.as_str()],
-                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
-            )
-            .optional()
-            .map_err(|source| store_error(&turn_id, source))?;
+        let mut turns: BTreeMap<String, TurnCursor> = BTreeMap::new();
+        let mut legacy_next: BTreeMap<SessionId, i64> = BTreeMap::new();
+        let mut stored = Vec::with_capacity(prepared.len());
 
-        if head.is_some() {
-            let previous_version: Option<i64> = transaction
-                .query_row(
-                    "SELECT schema_version FROM trace_events \
-                     WHERE turn_id = ?1 ORDER BY seq DESC LIMIT 1",
-                    [turn_id.as_str()],
-                    |row| row.get(0),
-                )
-                .optional()
-                .map_err(|source| store_error(&turn_id, source))?;
-            if let Some(previous_version) = previous_version
-                && previous_version != i64::from(trace.schema_version)
-            {
-                return Err(lifecycle_error(
-                    &turn_id,
-                    "every entry in a turn trace must use the same schema version",
-                ));
-            }
-        }
+        for entry in prepared {
+            let turn_id = entry.turn_id.clone();
+            let cursor = match turns.get_mut(&turn_id) {
+                Some(cursor) => cursor,
+                None => {
+                    let cursor =
+                        match load_turn_cursor(&transaction, &turn_id, entry.trace.schema_version)?
+                        {
+                            Some(cursor) => cursor,
+                            None => {
+                                if !matches!(&entry.trace.payload, TracePayload::TurnStarted { .. })
+                                {
+                                    return Err(lifecycle_error(
+                                        &turn_id,
+                                        "the first trace entry must be `turn_started`",
+                                    ));
+                                }
+                                TurnCursor {
+                                    next_seq: 1,
+                                    previous_hash: GENESIS_HASH,
+                                    closed: false,
+                                    schema_version: Some(i64::from(entry.trace.schema_version)),
+                                    created_at: entry.timestamp.as_millis(),
+                                    has_entries: false,
+                                }
+                            }
+                        };
+                    turns.insert(turn_id.clone(), cursor);
+                    turns
+                        .get_mut(&turn_id)
+                        .ok_or_else(|| lifecycle_error(&turn_id, "turn cursor disappeared"))?
+                }
+            };
 
-        let (seq, closed) = match head {
-            None => {
-                if !matches!(&trace.payload, TracePayload::TurnStarted { .. }) {
+            let seq = if cursor.has_entries {
+                if let Some(previous) = cursor.schema_version
+                    && previous != i64::from(entry.trace.schema_version)
+                {
                     return Err(lifecycle_error(
                         &turn_id,
-                        "the first trace entry must be `turn_started`",
+                        "every entry in a turn trace must use the same schema version",
                     ));
                 }
-                (1, false)
-            }
-            Some((last_seq, closed)) => {
-                if closed != 0 && closed != 1 {
-                    return Err(lifecycle_error(
-                        &turn_id,
-                        "the stored trace head has an invalid `closed` flag",
-                    ));
-                }
-                if closed == 1 {
+                if cursor.closed {
                     return Err(lifecycle_error(
                         &turn_id,
                         "the trace already ended and accepts no further entries",
                     ));
                 }
-                if matches!(&trace.payload, TracePayload::TurnStarted { .. }) {
+                if matches!(&entry.trace.payload, TracePayload::TurnStarted { .. }) {
                     return Err(lifecycle_error(
                         &turn_id,
                         "the trace already has a `turn_started` entry",
                     ));
                 }
-                let last_seq = u64::try_from(last_seq).map_err(|_| {
-                    lifecycle_error(&turn_id, "the stored trace head has a negative sequence")
-                })?;
-                if last_seq == 0 {
-                    return Err(lifecycle_error(
-                        &turn_id,
-                        "the stored trace head has a zero sequence",
-                    ));
-                }
-                let seq = last_seq.checked_add(1).ok_or_else(|| {
-                    lifecycle_error(&turn_id, "the trace sequence would overflow")
-                })?;
-                (
-                    seq,
-                    matches!(&trace.payload, TracePayload::TurnEnded { .. }),
-                )
-            }
-        };
+                cursor.next_seq
+            } else {
+                1
+            };
 
-        if let Some((session_id, event)) = legacy {
-            append_in_transaction(&transaction, session_id, event, timestamp)?;
+            let seq_value = i64::try_from(seq)
+                .map_err(|_| lifecycle_error(&turn_id, "the trace sequence is out of range"))?;
+            let attempt_value = entry.trace.attempt.map(i64::from);
+            let session_value = entry.trace.session_id.as_ref().map(SessionId::as_str);
+            let timestamp_value = entry.timestamp.as_millis();
+            let previous_hash = cursor.previous_hash;
+            let entry_hash_value = {
+                let chain_entry = ChainEntry {
+                    turn_id: &turn_id,
+                    seq: seq_value,
+                    schema_version: i64::from(entry.trace.schema_version),
+                    payload_kind: entry.payload_kind,
+                    event_type: entry.event_type,
+                    attempt: attempt_value,
+                    session_id: session_value,
+                    payload_json: &entry.payload_json,
+                    timestamp: timestamp_value,
+                };
+                entry_hash(&previous_hash, &chain_entry)
+            };
+
+            if let Some((session_id, event)) = entry.legacy {
+                let next_seq = if let Some(next) = legacy_next.get_mut(session_id) {
+                    let value = *next;
+                    *next = value
+                        .checked_add(1)
+                        .ok_or_else(|| EventStoreError::Sequence {
+                            session_id: session_id.to_string(),
+                            value,
+                        })?;
+                    value
+                } else {
+                    let value = next_legacy_sequence(&transaction, session_id)?;
+                    legacy_next.insert(
+                        session_id.clone(),
+                        value
+                            .checked_add(1)
+                            .ok_or_else(|| EventStoreError::Sequence {
+                                session_id: session_id.to_string(),
+                                value,
+                            })?,
+                    );
+                    value
+                };
+                append_in_transaction_with_sequence(
+                    &transaction,
+                    session_id,
+                    event,
+                    entry.timestamp,
+                    next_seq,
+                )?;
+            }
+
+            transaction
+                .execute(
+                    "INSERT INTO trace_events (\
+                         turn_id, seq, schema_version, payload_kind, event_type, attempt, session_id, \
+                         payload_json, timestamp\
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                    params![
+                        turn_id.as_str(),
+                        seq_value,
+                        i64::from(entry.trace.schema_version),
+                        entry.payload_kind,
+                        entry.event_type,
+                        attempt_value,
+                        session_value,
+                        entry.payload_json,
+                        timestamp_value,
+                    ],
+                )
+                .map_err(|source| store_error(&turn_id, source))?;
+            transaction
+                .execute(
+                    "INSERT INTO trace_chain (turn_id, seq, prev_hash, entry_hash) \
+                     VALUES (?1, ?2, ?3, ?4)",
+                    params![
+                        turn_id.as_str(),
+                        seq_value,
+                        encode_hex(&previous_hash),
+                        encode_hex(&entry_hash_value)
+                    ],
+                )
+                .map_err(|source| store_error(&turn_id, source))?;
+
+            cursor.has_entries = true;
+            cursor.next_seq = seq
+                .checked_add(1)
+                .ok_or_else(|| lifecycle_error(&turn_id, "the trace sequence would overflow"))?;
+            cursor.previous_hash = entry_hash_value;
+            cursor.schema_version = Some(i64::from(entry.trace.schema_version));
+            cursor.closed = matches!(&entry.trace.payload, TracePayload::TurnEnded { .. });
+
+            stored.push(StoredTraceEvent {
+                turn_id: entry.trace.turn_id.clone(),
+                seq,
+                payload_json: entry.payload_json,
+                timestamp: entry.timestamp,
+                event: entry.trace.clone(),
+            });
         }
 
-        let seq_value = i64::try_from(seq)
-            .map_err(|_| lifecycle_error(&turn_id, "the trace sequence is out of range"))?;
-        let attempt_value = trace.attempt.map(i64::from);
-        let session_value = trace.session_id.as_ref().map(SessionId::as_str);
-        let timestamp_value = timestamp.as_millis();
-        let previous_hash = match head {
-            None => GENESIS_HASH,
-            Some((last_seq, _)) => {
-                let chain: Option<(i64, String)> = transaction
-                    .query_row(
-                        "SELECT seq, entry_hash FROM trace_chain \
-                         WHERE turn_id = ?1 ORDER BY seq DESC LIMIT 1",
-                        [turn_id.as_str()],
-                        |row| Ok((row.get(0)?, row.get(1)?)),
-                    )
-                    .optional()
-                    .map_err(|source| store_error(&turn_id, source))?;
-                match chain {
-                    Some((chain_seq, hash)) if chain_seq == last_seq => decode_hex_32(&hash)
-                        .ok_or_else(|| {
-                            invalid_error(&turn_id, seq, "the stored trace chain hash is malformed")
-                        })?,
-                    Some(_) => {
-                        return Err(invalid_error(
-                            &turn_id,
-                            seq,
-                            "the trace hash chain disagrees with the stored head",
-                        ));
-                    }
-                    None => {
-                        return Err(invalid_error(
-                            &turn_id,
-                            seq,
-                            "the trace hash chain is missing for an existing turn",
-                        ));
-                    }
-                }
+        for (turn_id, cursor) in turns {
+            if !cursor.has_entries {
+                continue;
             }
-        };
-        let entry_hash_value = {
-            let entry = ChainEntry {
-                turn_id: &turn_id,
-                seq: seq_value,
-                schema_version: i64::from(trace.schema_version),
-                payload_kind,
-                event_type,
-                attempt: attempt_value,
-                session_id: session_value,
-                payload_json: &payload_json,
-                timestamp: timestamp_value,
-            };
-            entry_hash(&previous_hash, &entry)
-        };
-        transaction
-            .execute(
-                "INSERT INTO trace_events (\
-                     turn_id, seq, schema_version, payload_kind, event_type, attempt, session_id, \
-                     payload_json, timestamp\
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-                params![
-                    turn_id.as_str(),
-                    seq_value,
-                    i64::from(trace.schema_version),
-                    payload_kind,
-                    event_type,
-                    attempt_value,
-                    session_value,
-                    payload_json,
-                    timestamp_value,
-                ],
-            )
-            .map_err(|source| store_error(&turn_id, source))?;
-        transaction
-            .execute(
-                "INSERT INTO trace_chain (turn_id, seq, prev_hash, entry_hash) \
-                 VALUES (?1, ?2, ?3, ?4)",
-                params![
-                    turn_id.as_str(),
-                    seq_value,
-                    encode_hex(&previous_hash),
-                    encode_hex(&entry_hash_value)
-                ],
-            )
-            .map_err(|source| store_error(&turn_id, source))?;
-        transaction
-            .execute(
-                "INSERT INTO trace_heads (turn_id, last_seq, closed, created_at) \
-                 VALUES (?1, ?2, ?3, ?4) \
-                 ON CONFLICT(turn_id) DO UPDATE SET \
-                     last_seq = excluded.last_seq, closed = excluded.closed",
-                params![
-                    turn_id.as_str(),
-                    seq_value,
-                    i64::from(closed),
-                    timestamp_value
-                ],
-            )
-            .map_err(|source| store_error(&turn_id, source))?;
+            let last_seq = cursor.next_seq.saturating_sub(1);
+            let last_seq_value = i64::try_from(last_seq)
+                .map_err(|_| lifecycle_error(&turn_id, "the trace sequence is out of range"))?;
+            transaction
+                .execute(
+                    "INSERT INTO trace_heads (turn_id, last_seq, closed, created_at) \
+                     VALUES (?1, ?2, ?3, ?4) \
+                     ON CONFLICT(turn_id) DO UPDATE SET \
+                         last_seq = excluded.last_seq, closed = excluded.closed",
+                    params![
+                        turn_id.as_str(),
+                        last_seq_value,
+                        i64::from(cursor.closed),
+                        cursor.created_at
+                    ],
+                )
+                .map_err(|source| store_error(&turn_id, source))?;
+        }
+
         transaction
             .commit()
             .map_err(|source| EventStoreError::TraceDatabase { source })?;
-
-        Ok(StoredTraceEvent {
-            turn_id: trace.turn_id.clone(),
-            seq,
-            payload_json,
-            timestamp,
-            event: trace.clone(),
-        })
+        Ok(stored)
     }
 
     /// Reads and validates a turn trace.
@@ -1360,6 +1434,141 @@ fn validate_legacy_mirror(
 }
 
 /// Builds a per-turn trace storage error.
+/// Validates and serializes one batch entry before the transaction starts.
+fn prepare_traced_write<'a>(
+    write: &TracedWrite<'a>,
+) -> Result<PreparedTracedWrite<'a>, EventStoreError> {
+    validate_envelope(write.trace)?;
+    let turn_id = write.trace.turn_id.to_string();
+    let payload_json =
+        serde_json::to_string(write.trace).map_err(|source| EventStoreError::TraceSerialize {
+            turn_id: turn_id.clone(),
+            source,
+        })?;
+    let payload_kind = write.trace.payload.kind();
+    let event_type = match &write.trace.payload {
+        TracePayload::Agent { event } | TracePayload::ChildAgent { event, .. } => {
+            Some(event_type_tag(event))
+        }
+        TracePayload::Gap { .. }
+        | TracePayload::TurnStarted { .. }
+        | TracePayload::TurnEnded { .. } => None,
+    };
+    validate_legacy_mirror(write.trace, write.legacy)?;
+    Ok(PreparedTracedWrite {
+        trace: write.trace,
+        turn_id,
+        payload_json,
+        payload_kind,
+        event_type,
+        legacy: write.legacy,
+        timestamp: write.timestamp,
+    })
+}
+
+/// Loads the cached state for an existing turn, or `None` when it is new.
+fn load_turn_cursor(
+    transaction: &rusqlite::Transaction<'_>,
+    turn_id: &str,
+    current_schema_version: u16,
+) -> Result<Option<TurnCursor>, EventStoreError> {
+    let head = transaction
+        .query_row(
+            "SELECT last_seq, closed, created_at FROM trace_heads WHERE turn_id = ?1",
+            [turn_id],
+            |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, i64>(2)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(|source| store_error(turn_id, source))?;
+    let Some((last_seq, closed_value, created_at)) = head else {
+        return Ok(None);
+    };
+
+    let previous_version: Option<i64> = transaction
+        .query_row(
+            "SELECT schema_version FROM trace_events \
+             WHERE turn_id = ?1 ORDER BY seq DESC LIMIT 1",
+            [turn_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|source| store_error(turn_id, source))?;
+    if let Some(previous_version) = previous_version
+        && previous_version != i64::from(current_schema_version)
+    {
+        return Err(lifecycle_error(
+            turn_id,
+            "every entry in a turn trace must use the same schema version",
+        ));
+    }
+    if closed_value != 0 && closed_value != 1 {
+        return Err(lifecycle_error(
+            turn_id,
+            "the stored trace head has an invalid `closed` flag",
+        ));
+    }
+    let last_seq = u64::try_from(last_seq)
+        .map_err(|_| lifecycle_error(turn_id, "the stored trace head has a negative sequence"))?;
+    if last_seq == 0 {
+        return Err(lifecycle_error(
+            turn_id,
+            "the stored trace head has a zero sequence",
+        ));
+    }
+    let next_seq = last_seq
+        .checked_add(1)
+        .ok_or_else(|| lifecycle_error(turn_id, "the trace sequence would overflow"))?;
+    let chain: Option<(i64, String)> = transaction
+        .query_row(
+            "SELECT seq, entry_hash FROM trace_chain \
+             WHERE turn_id = ?1 ORDER BY seq DESC LIMIT 1",
+            [turn_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .map_err(|source| store_error(turn_id, source))?;
+    let previous_hash = match chain {
+        Some((chain_seq, hash)) if chain_seq == i64::try_from(last_seq).unwrap_or(i64::MAX) => {
+            decode_hex_32(&hash).ok_or_else(|| {
+                invalid_error(
+                    turn_id,
+                    next_seq,
+                    "the stored trace chain hash is malformed",
+                )
+            })?
+        }
+        Some(_) => {
+            return Err(invalid_error(
+                turn_id,
+                next_seq,
+                "the trace hash chain disagrees with the stored head",
+            ));
+        }
+        None => {
+            return Err(invalid_error(
+                turn_id,
+                next_seq,
+                "the trace hash chain is missing for an existing turn",
+            ));
+        }
+    };
+
+    Ok(Some(TurnCursor {
+        next_seq,
+        previous_hash,
+        closed: closed_value == 1,
+        schema_version: previous_version,
+        created_at,
+        has_entries: true,
+    }))
+}
+
 fn store_error(turn_id: &str, source: rusqlite::Error) -> EventStoreError {
     EventStoreError::TraceStore {
         turn_id: turn_id.to_owned(),

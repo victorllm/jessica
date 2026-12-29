@@ -424,6 +424,7 @@ pub struct EngineConfig {
     catalog_profile: CatalogProfile,
     delegation: Option<DelegationLimits>,
     trace_policy: TracePolicy,
+    delta_coalescing: bool,
 }
 
 impl EngineConfig {
@@ -448,6 +449,7 @@ impl EngineConfig {
             catalog_profile: CatalogProfile::Full,
             delegation: None,
             trace_policy,
+            delta_coalescing: true,
         }
     }
 
@@ -555,6 +557,21 @@ impl EngineConfig {
     /// Returns the stalled-round limit enforced by the stuck guard.
     pub fn max_stuck_rounds(&self) -> u32 {
         self.max_stuck_rounds
+    }
+
+    /// Enables or disables deterministic provider delta coalescing.
+    ///
+    /// This is internal tuning until the embedding API is unfrozen; production
+    /// turns default to enabled.
+    #[cfg(test)]
+    pub(crate) fn with_delta_coalescing(mut self, enabled: bool) -> Self {
+        self.delta_coalescing = enabled;
+        self
+    }
+
+    /// Returns whether deterministic provider delta coalescing is enabled.
+    pub(crate) fn delta_coalescing(&self) -> bool {
+        self.delta_coalescing
     }
 
     /// Returns the acceptance-check policy, when configured.

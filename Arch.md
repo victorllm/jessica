@@ -630,7 +630,8 @@ sequenceDiagram
 
 读图要点：
 
-- 所有事件先进入 `TurnJournal` 的有界队列（满则背压），再广播；单事件 sink 只确认入队，`finish_turn` 的 ack 才是轮次成功边界。
+- 所有事件先进入 `TurnJournal` 的有界队列（满则背压），再广播；单事件 sink 只确认入队，writer 按批次提交，`finish_turn` 的 ack 才是轮次成功边界。
+- `Finish` 将 `turn_ended` 与最后待提交事件放在同一事务；`Flush` 只刷新已捕获尾部而不写 `turn_ended`。
 - acceptance 的所有 attempt 共享同一个 `turn_id`，每个 attempt 拥有自己的 `session_id`；acceptance 使用 runtime 返回的 `TranscriptRun`，不依赖 pump snapshot。
 - guard 在 `PreToolGate` 中同步求值，命中时整轮工具都不执行；EventPump 不参与控制决策。
 - sensor 进入独立有界 worker；pump 不等待 sensor，慢 sensor 不会导致广播 lag。
@@ -674,13 +675,15 @@ sequenceDiagram
 ```
 
 - `TurnJournal` 位于生产者路径，而不是有损广播之后。
-- 队列有界（1024）；满队列施加背压，不丢事件。
-- 单个 writer task 在一个 SQLite 事务中提交 legacy 事件和 trace 条目。
+- 队列按事件数和估算字节数双预算有界：1024 个数据槽位 + 4 个控制保留槽位，总字节预算 8 MiB（其中 256 KiB 保留给控制/终态事件）；满队列施加背压，不丢已接受事件。
+- 单个 writer task 将连续的 `Trace` / `TraceBatch` 聚合成批次（默认上限 128 条、512 KiB 估算字节、2ms linger），通过 `EventJournal::record_traced_batch` 在一个 SQLite 事务中提交 legacy mirror、trace 条目与哈希链。
+- `SessionStart`、带 ack 的 Trace、`Flush`、`Finish` 和 `Shutdown` 是屏障；`Finish` 将 `turn_ended` 放入同一最终批次，提交成功后才回复 ack。
 - 一个成功轮次只有在 writer 提交了全部排队事件和终止 `turn_ended` 后才报告成功。
 - 持久化关闭时 journal 是惰性的，运行时回到普通广播行为。
 - 生产者事件、writer 或 `turn_ended` 失败后不再启动新 attempt，也不写 `turn_ended`；调用方看到 `TraceIncomplete`。
 - 广播 lag 只影响观察面：它设置 `TurnOutcome::lagged`，不会写 `Gap` 条目，也不会阻止完整生产者 trace 的 `turn_ended`。
 - sensor 队列有界；队列满时记录观察损失并告警，不阻塞事件消费、不改变轮次证据。
+- ACP 每 prompt 输出队列有界（1024 条更新 + 8 条控制保留，4 MiB 估算字节）；同步 `UpdateSink` 使用 `try_send`，溢出时取消 prompt 且不提交截断历史，审批和 barrier 使用保留控制容量。
 
 EventPump 负责：
 

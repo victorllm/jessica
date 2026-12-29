@@ -2264,4 +2264,30 @@ mod tests {
             .expect("resumed replay must reproduce budget exhaustion");
         assert_eq!(replayed, events);
     }
+
+    #[tokio::test]
+    async fn replay_preserves_recorded_coalesced_delta_boundaries() {
+        assert_replays_exactly(vec![
+            AgentEvent::SessionStarted {
+                session_id: session_id(),
+                messages: vec![Message::user("replay this")],
+            },
+            AgentEvent::RoundStarted { round: 1 },
+            AgentEvent::ModelDelta {
+                text: "abc".to_owned(),
+            },
+            AgentEvent::ModelDelta {
+                text: "de".to_owned(),
+            },
+            AgentEvent::RoundFinished {
+                round: 1,
+                usage: None,
+            },
+            AgentEvent::SessionEnded {
+                session_id: session_id(),
+                reason: SessionEndReason::Completed,
+            },
+        ])
+        .await;
+    }
 }

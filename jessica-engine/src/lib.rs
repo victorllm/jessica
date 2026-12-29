@@ -105,7 +105,9 @@ pub use ports::{
     TraceStore, TurnObserver, TurnObserver as UpdateSink, TurnTrace,
 };
 pub use pump::{EventPump, LagHandling, PumpIntegrity, PumpOutput, SessionSnapshot};
-pub use recorder::{EventJournal, EventRecorder, RecorderError, SqliteTraceStore, StoredSession};
+pub use recorder::{
+    EventJournal, EventRecorder, RecorderError, SqliteTraceStore, StoredSession, TracedRecord,
+};
 pub use tooling::{
     ApprovalPolicy, Capabilities, CatalogProfile, PolicyHints, ResultFormat, ToolAnnotations,
     ToolCatalog, ToolDescriptor, ToolEntry, ToolLimits, ToolMetadata, ToolSource, digest_schema,

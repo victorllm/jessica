@@ -56,7 +56,7 @@
 
 use std::collections::HashSet;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -82,7 +82,7 @@ use jessica_core::types::{AgentEvent, BudgetKind, Message, SessionEndReason, Ses
 use jessica_engine::UpdateSink;
 use jessica_tools::CommandRunner;
 use serde_json::json;
-use tokio::sync::{Notify, OnceCell, mpsc, oneshot, watch};
+use tokio::sync::{Notify, OnceCell, OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 
@@ -127,6 +127,15 @@ const SESSION_CLOSE_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 /// The deadline is not configurable: an unanswered request must never leave a
 /// prompt blocked indefinitely, and a timeout never authorizes the tool.
 const TOOL_PERMISSION_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// Maximum number of session updates queued for one prompt.
+const ACP_UPDATE_QUEUE_EVENTS: usize = 1024;
+
+/// Maximum estimated serialized bytes of queued session updates.
+const ACP_UPDATE_QUEUE_BYTES: usize = 4 * 1024 * 1024;
+
+/// Extra queue slots reserved for permission requests and writer barriers.
+const ACP_CONTROL_RESERVE_EVENTS: usize = 8;
 
 /// Option id the client selects to approve one execution.
 const PERMISSION_ALLOW_ONCE: &str = "allow_once";
@@ -1277,7 +1286,8 @@ async fn handle_prompt(
         Err(error) => return responder.respond_with_error(error),
     };
 
-    let (updates, receiver) = mpsc::unbounded_channel();
+    let cancel = prepared.guard.token().clone();
+    let (updates, receiver) = AcpOutputQueue::new(cancel);
     let worker_connection = connection.clone();
     let writer_connection = connection.clone();
     let writer_service = Arc::clone(&service);
@@ -1304,7 +1314,7 @@ async fn run_prompt_worker(
     service: Arc<AcpService>,
     prepared: PreparedPrompt,
     responder: agent_client_protocol::v1::Responder<PromptResponse>,
-    updates: mpsc::UnboundedSender<WriterMessage>,
+    updates: AcpOutputQueue,
     connection: ConnectionTo<Client>,
 ) -> Result<(), Error> {
     let PreparedPrompt {
@@ -1380,7 +1390,7 @@ async fn run_prompt_worker(
             AcpSessionId::new(session_id.clone()),
             interrupted_tool_update(&call),
         );
-        let _ = updates.send(WriterMessage::Update(Box::new(notification)));
+        let _ = updates.try_publish_update(notification);
     }
 
     let PromptExecution { terminal, commit } = execution;
@@ -1392,13 +1402,13 @@ async fn run_prompt_worker(
         && let Some(update) = budget_notice(terminal)
     {
         let notification = SessionNotification::new(AcpSessionId::new(session_id.clone()), update);
-        let _ = updates.send(WriterMessage::Update(Box::new(notification)));
+        let _ = updates.try_publish_update(notification);
     }
 
     // Every update was enqueued before `execute_prompt` returned. The barrier
     // is ordered behind them, so a successful acknowledgement proves that the
     // writer attempted every update before the response is sent.
-    let updates_delivered = update_barrier(&updates).await;
+    let updates_delivered = update_barrier(&updates).await && !updates.overflowed();
 
     // A turn is committed exactly when the barrier succeeded and execution
     // produced commit messages. Persist its turn id before the response so a
@@ -1476,7 +1486,7 @@ struct PromptExecutionRequest {
     /// Agent-to-client connection used by the ACP terminal backend.
     connection: Option<ConnectionTo<Client>>,
     /// FIFO update writer used for terminal tool-call content.
-    updates: Option<mpsc::UnboundedSender<WriterMessage>>,
+    updates: Option<AcpOutputQueue>,
     /// ACP session that owns any terminal.
     session_id: Option<AcpSessionId>,
     /// Whether the client advertised the `terminal` capability.
@@ -1816,8 +1826,8 @@ struct AcpUpdateSink {
     in_flight: Arc<InFlightTools>,
     /// Tool calls whose announcement update has been queued.
     announced: Arc<AnnouncedToolCalls>,
-    /// FIFO writer queue.
-    updates: mpsc::UnboundedSender<WriterMessage>,
+    /// Bounded writer queue.
+    updates: AcpOutputQueue,
 }
 
 impl UpdateSink for AcpUpdateSink {
@@ -1828,12 +1838,10 @@ impl UpdateSink for AcpUpdateSink {
             return;
         };
         let notification = SessionNotification::new(self.session_id.clone(), update);
-        let _ = self
-            .updates
-            .send(WriterMessage::Update(Box::new(notification)));
+        let queued = self.updates.try_publish_update(notification);
         // Mark only after the queue received the update: a permission gate
         // waiting on this id may then enqueue its request behind it.
-        if let AgentEvent::ToolCallStarted { call } = event {
+        if queued && let AgentEvent::ToolCallStarted { call } = event {
             self.announced.mark(&call.id);
         }
     }
@@ -1900,8 +1908,8 @@ struct AcpPermissionGate {
     mapper: AcpEventMapper,
     /// Session workspace root used for bounded write-file diff summaries.
     root: PathBuf,
-    /// FIFO writer queue shared with session updates.
-    updates: mpsc::UnboundedSender<WriterMessage>,
+    /// Bounded writer queue shared with session updates.
+    updates: AcpOutputQueue,
     /// Prompt cancellation token.
     cancel: CancellationToken,
     /// Fixed deadline for one client answer.
@@ -1930,14 +1938,14 @@ impl ToolPermissionGate for AcpPermissionGate {
         // `$/cancel_request`) without ending the writer task.
         let cancel = self.cancel.child_token();
         let (reply, response) = oneshot::channel();
-        if self
+        if !self
             .updates
-            .send(WriterMessage::Permission {
+            .send_control(WriterMessage::Permission {
                 request: Box::new(request),
                 cancel: cancel.clone(),
                 reply,
             })
-            .is_err()
+            .await
         {
             return ToolPermissionDecision::TransportFailed;
         }
@@ -1982,11 +1990,7 @@ impl ToolPermissionGate for AcpPermissionGate {
                             self.session_id.clone(),
                             SessionUpdate::ToolCallUpdate(update),
                         );
-                        if self
-                            .updates
-                            .send(WriterMessage::Update(Box::new(notification)))
-                            .is_err()
-                        {
+                        if !self.updates.try_publish_update(notification) {
                             return ToolPermissionDecision::TransportFailed;
                         }
                         ToolPermissionDecision::Allow
@@ -2047,6 +2051,140 @@ pub(crate) enum WriterMessage {
     Barrier(oneshot::Sender<bool>),
 }
 
+/// Bounded per-prompt output queue shared by updates and control messages.
+#[derive(Clone)]
+pub(crate) struct AcpOutputQueue {
+    /// Bounded FIFO channel to the dedicated writer task.
+    sender: mpsc::Sender<QueuedWriterMessage>,
+    /// Shared admission state.
+    state: Arc<AcpOutputState>,
+}
+
+/// Admission state for one prompt's bounded output queue.
+struct AcpOutputState {
+    /// Limits concurrent queued update notifications.
+    update_slots: Arc<Semaphore>,
+    /// Estimated bytes currently queued by update notifications.
+    used_bytes: AtomicUsize,
+    /// Set when an update could not be admitted.
+    overflowed: AtomicBool,
+    /// Prompt cancellation token fired on overflow.
+    cancel: CancellationToken,
+}
+
+/// One queued writer message plus its optional update reservation.
+pub(crate) struct QueuedWriterMessage {
+    /// Protocol writer command.
+    pub(crate) message: WriterMessage,
+    /// Reservation released after the writer processes this message.
+    _update: Option<AcpUpdateReservation>,
+}
+
+/// RAII reservation for one queued update notification.
+struct AcpUpdateReservation {
+    /// Update slot released on drop.
+    _slot: OwnedSemaphorePermit,
+    /// Shared queue state whose byte counter is decremented on drop.
+    state: Arc<AcpOutputState>,
+    /// Estimated bytes reserved by this notification.
+    bytes: usize,
+}
+
+impl Drop for AcpUpdateReservation {
+    fn drop(&mut self) {
+        self.state
+            .used_bytes
+            .fetch_sub(self.bytes, Ordering::SeqCst);
+    }
+}
+
+impl AcpOutputQueue {
+    /// Creates a bounded queue whose overflow cancels `cancel`.
+    fn new(cancel: CancellationToken) -> (Self, mpsc::Receiver<QueuedWriterMessage>) {
+        let (sender, receiver) =
+            mpsc::channel(ACP_UPDATE_QUEUE_EVENTS.saturating_add(ACP_CONTROL_RESERVE_EVENTS));
+        let state = Arc::new(AcpOutputState {
+            update_slots: Arc::new(Semaphore::new(ACP_UPDATE_QUEUE_EVENTS)),
+            used_bytes: AtomicUsize::new(0),
+            overflowed: AtomicBool::new(false),
+            cancel,
+        });
+        (
+            Self {
+                sender,
+                state: Arc::clone(&state),
+            },
+            receiver,
+        )
+    }
+
+    /// Tries to admit one session update without blocking the event pump.
+    ///
+    /// On any budget/slot/channel overflow the queue records the loss, cancels
+    /// the prompt, and returns `false`; the prompt worker fails closed without
+    /// committing the truncated history.
+    pub(crate) fn try_publish_update(&self, notification: SessionNotification) -> bool {
+        let bytes = serde_json::to_vec(&notification)
+            .map(|bytes| bytes.len())
+            .unwrap_or(usize::MAX);
+        let slot = match Arc::clone(&self.state.update_slots).try_acquire_owned() {
+            Ok(slot) => slot,
+            Err(_) => {
+                self.mark_overflow();
+                return false;
+            }
+        };
+        let reserved =
+            self.state
+                .used_bytes
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |used| {
+                    let next = used.checked_add(bytes)?;
+                    (next <= ACP_UPDATE_QUEUE_BYTES).then_some(next)
+                });
+        if reserved.is_err() {
+            drop(slot);
+            self.mark_overflow();
+            return false;
+        }
+        let queued = QueuedWriterMessage {
+            message: WriterMessage::Update(Box::new(notification)),
+            _update: Some(AcpUpdateReservation {
+                _slot: slot,
+                state: Arc::clone(&self.state),
+                bytes,
+            }),
+        };
+        if self.sender.try_send(queued).is_err() {
+            self.mark_overflow();
+            return false;
+        }
+        true
+    }
+
+    /// Sends a control message, waiting for reserved channel capacity.
+    async fn send_control(&self, message: WriterMessage) -> bool {
+        self.sender
+            .send(QueuedWriterMessage {
+                message,
+                _update: None,
+            })
+            .await
+            .is_ok()
+    }
+
+    /// Returns whether any update was rejected by the bounded queue.
+    fn overflowed(&self) -> bool {
+        self.state.overflowed.load(Ordering::SeqCst)
+    }
+
+    /// Marks overflow once and cancels the prompt.
+    fn mark_overflow(&self) {
+        if !self.state.overflowed.swap(true, Ordering::SeqCst) {
+            self.state.cancel.cancel();
+        }
+    }
+}
+
 /// Result of delivering one permission request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum PermissionReply {
@@ -2066,11 +2204,15 @@ pub(crate) enum PermissionReply {
 /// `$/cancel_request`, and the writer continues with later messages.
 async fn run_update_writer(
     connection: ConnectionTo<Client>,
-    mut receiver: mpsc::UnboundedReceiver<WriterMessage>,
+    mut receiver: mpsc::Receiver<QueuedWriterMessage>,
     service: Arc<AcpService>,
 ) -> Result<(), Error> {
     let mut failed = false;
-    while let Some(message) = receiver.recv().await {
+    while let Some(queued) = receiver.recv().await {
+        let QueuedWriterMessage {
+            message,
+            _update: _reservation,
+        } = queued;
         match message {
             WriterMessage::Update(notification) => {
                 if !failed && connection.send_notification(*notification).is_err() {
@@ -2138,9 +2280,12 @@ async fn run_update_writer(
 }
 
 /// Waits until the writer has attempted every previously queued update.
-async fn update_barrier(updates: &mpsc::UnboundedSender<WriterMessage>) -> bool {
+async fn update_barrier(updates: &AcpOutputQueue) -> bool {
     let (acknowledge, acknowledged) = oneshot::channel();
-    if updates.send(WriterMessage::Barrier(acknowledge)).is_err() {
+    if !updates
+        .send_control(WriterMessage::Barrier(acknowledge))
+        .await
+    {
         return false;
     }
     matches!(acknowledged.await, Ok(true))
@@ -3208,13 +3353,13 @@ mod tests {
         timeout: Duration,
     ) -> (
         Arc<AcpPermissionGate>,
-        mpsc::UnboundedReceiver<WriterMessage>,
+        mpsc::Receiver<QueuedWriterMessage>,
         Arc<AnnouncedToolCalls>,
         CancellationToken,
     ) {
-        let (updates, receiver) = mpsc::unbounded_channel();
-        let announced = Arc::new(AnnouncedToolCalls::default());
         let cancel = CancellationToken::new();
+        let (updates, receiver) = AcpOutputQueue::new(cancel.clone());
+        let announced = Arc::new(AnnouncedToolCalls::default());
         let gate = Arc::new(AcpPermissionGate {
             session_id: AcpSessionId::new("sess-1"),
             mapper: AcpEventMapper::new(PathBuf::from("/workspace"), MessageId::new("turn-1")),
@@ -3229,14 +3374,14 @@ mod tests {
 
     /// Replies to the next queued permission request.
     async fn answer_permission(
-        receiver: &mut mpsc::UnboundedReceiver<WriterMessage>,
+        receiver: &mut mpsc::Receiver<QueuedWriterMessage>,
         outcome: RequestPermissionOutcome,
     ) -> RequestPermissionRequest {
-        let WriterMessage::Permission { request, reply, .. } = receiver
+        let queued = receiver
             .recv()
             .await
-            .expect("a permission request must be queued")
-        else {
+            .expect("a permission request must be queued");
+        let WriterMessage::Permission { request, reply, .. } = queued.message else {
             panic!("expected a permission request");
         };
         let _ = reply.send(PermissionReply::Outcome(outcome));
@@ -3245,11 +3390,10 @@ mod tests {
 
     /// Waits for the next queued update and returns its tool update.
     async fn next_tool_update(
-        receiver: &mut mpsc::UnboundedReceiver<WriterMessage>,
+        receiver: &mut mpsc::Receiver<QueuedWriterMessage>,
     ) -> ToolCallUpdate {
-        let WriterMessage::Update(notification) =
-            receiver.recv().await.expect("an update must be queued")
-        else {
+        let queued = receiver.recv().await.expect("an update must be queued");
+        let WriterMessage::Update(notification) = queued.message else {
             panic!("expected an update");
         };
         let SessionUpdate::ToolCallUpdate(update) = notification.update else {
@@ -3419,10 +3563,11 @@ mod tests {
             !cancel.is_cancelled(),
             "a timeout fails the tool but does not cancel the prompt"
         );
+        let queued = receiver.recv().await.expect("the request must be queued");
         let WriterMessage::Permission {
             cancel: request_cancel,
             ..
-        } = receiver.recv().await.expect("the request must be queued")
+        } = queued.message
         else {
             panic!("expected a permission request");
         };
@@ -3439,10 +3584,11 @@ mod tests {
         let call = ToolCall::new("call-pending-cancel", "bash", json!({"command": "true"}));
         let task = tokio::spawn(async move { gate.request_permission(&call).await });
 
+        let queued = receiver.recv().await.expect("the request must be queued");
         let WriterMessage::Permission {
             cancel: request_cancel,
             ..
-        } = receiver.recv().await.expect("the request must be queued")
+        } = queued.message
         else {
             panic!("expected a permission request");
         };
@@ -3470,5 +3616,37 @@ mod tests {
             gate.request_permission(&call).await,
             ToolPermissionDecision::TransportFailed
         );
+    }
+
+    #[tokio::test]
+    async fn bounded_update_queue_overflows_closed_and_reserves_control_capacity() {
+        let cancel = CancellationToken::new();
+        let (queue, _receiver) = AcpOutputQueue::new(cancel.clone());
+        let call = ToolCall::new("call-bounded", "read_file", json!({}));
+        let notification = SessionNotification::new(
+            AcpSessionId::new("sess-bounded"),
+            interrupted_tool_update(&call),
+        );
+        for _ in 0..ACP_UPDATE_QUEUE_EVENTS {
+            assert!(
+                queue.try_publish_update(notification.clone()),
+                "updates within the queue budget must be admitted"
+            );
+        }
+        assert!(
+            !queue.try_publish_update(notification),
+            "the next update must exceed the bounded queue"
+        );
+        assert!(queue.overflowed());
+        assert!(cancel.is_cancelled(), "overflow must cancel the prompt");
+
+        let (acknowledge, _acknowledged) = oneshot::channel();
+        let reserved = tokio::time::timeout(
+            Duration::from_millis(100),
+            queue.send_control(WriterMessage::Barrier(acknowledge)),
+        )
+        .await
+        .expect("control capacity must remain available when updates are full");
+        assert!(reserved, "a control message must fit in the reserved slots");
     }
 }

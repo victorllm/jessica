@@ -96,8 +96,8 @@ pub use skill_log::{
     SqliteSkillStoreError,
 };
 pub use trace_store::{
-    StoredTraceEvent, StoredTraceTurn, TraceEvidenceEntry, TraceTurnSummary, trace_bundle_digest,
-    verify_exported_trace,
+    StoredTraceEvent, StoredTraceTurn, TraceEvidenceEntry, TraceTurnSummary, TracedWrite,
+    trace_bundle_digest, verify_exported_trace,
 };
 
 /// SQLite schema and the append-only guards installed on every open.
@@ -816,25 +816,37 @@ fn sidecar_path(path: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(value)
 }
 
-/// Appends one legacy event through an already-open transaction.
+/// Returns the next legacy event sequence for `session_id` inside a transaction.
 ///
-/// Both [`EventStore::append`] and the trace dual-write path use this helper so
-/// legacy sequence allocation and payload encoding stay identical.
-pub(crate) fn append_in_transaction(
+/// Batch writers query this once per session and then advance the returned
+/// value locally, instead of issuing `MAX(seq)` for every event in the batch.
+pub(crate) fn next_legacy_sequence(
     transaction: &rusqlite::Transaction<'_>,
     session_id: &SessionId,
-    event: &AgentEvent,
-    timestamp: Timestamp,
-) -> Result<StoredEvent, EventStoreError> {
-    let payload_json = serde_json::to_string(event)?;
-    let event_type = event_type_tag(event);
-    let next_seq: i64 = transaction
+) -> Result<i64, EventStoreError> {
+    transaction
         .query_row(
             "SELECT COALESCE(MAX(seq), 0) + 1 FROM events WHERE session_id = ?1",
             [session_id.as_str()],
             |row| row.get(0),
         )
-        .map_err(|source| append_error(session_id, source))?;
+        .map_err(|source| append_error(session_id, source))
+}
+
+/// Appends one legacy event at a caller-supplied sequence number.
+///
+/// Used by batch writers that cached the next per-session sequence across a
+/// transaction. The sequence still has to be the next contiguous number; the
+/// database primary key rejects collisions.
+pub(crate) fn append_in_transaction_with_sequence(
+    transaction: &rusqlite::Transaction<'_>,
+    session_id: &SessionId,
+    event: &AgentEvent,
+    timestamp: Timestamp,
+    next_seq: i64,
+) -> Result<StoredEvent, EventStoreError> {
+    let payload_json = serde_json::to_string(event)?;
+    let event_type = event_type_tag(event);
     transaction
         .execute(
             "INSERT INTO events (session_id, seq, event_type, payload_json, timestamp) \
@@ -861,6 +873,20 @@ pub(crate) fn append_in_transaction(
         timestamp,
         event: event.clone(),
     })
+}
+
+/// Appends one legacy event through an already-open transaction.
+///
+/// Both [`EventStore::append`] and the trace dual-write path use this helper so
+/// legacy sequence allocation and payload encoding stay identical.
+pub(crate) fn append_in_transaction(
+    transaction: &rusqlite::Transaction<'_>,
+    session_id: &SessionId,
+    event: &AgentEvent,
+    timestamp: Timestamp,
+) -> Result<StoredEvent, EventStoreError> {
+    let next_seq = next_legacy_sequence(transaction, session_id)?;
+    append_in_transaction_with_sequence(transaction, session_id, event, timestamp, next_seq)
 }
 
 /// Returns the serde tag stored in the `event_type` column.

@@ -68,6 +68,62 @@ pub trait PreToolGate: Send + Sync {
     fn check(&self, checkpoint: &PreToolCheckpoint<'_>) -> PreToolDecision;
 }
 
+/// Deterministic thresholds for coalescing consecutive provider text deltas.
+#[derive(Debug, Clone, Copy)]
+struct DeltaCoalescing {
+    /// Flush once the buffered UTF-8 byte length reaches this threshold.
+    max_bytes: usize,
+    /// Flush once this many provider deltas have been buffered.
+    max_deltas: usize,
+}
+
+/// Buffers provider text deltas until a deterministic structural boundary.
+struct DeltaBuffer {
+    /// Disabled when `None`, preserving one emitted delta per provider event.
+    config: Option<DeltaCoalescing>,
+    /// Text accumulated since the last flush.
+    text: String,
+    /// Number of provider deltas accumulated since the last flush.
+    deltas: usize,
+}
+
+impl DeltaBuffer {
+    /// Creates a buffer with the optional coalescing thresholds.
+    fn new(config: Option<DeltaCoalescing>) -> Self {
+        Self {
+            config,
+            text: String::new(),
+            deltas: 0,
+        }
+    }
+
+    /// Buffers `text` and returns a completed delta to emit when a threshold is hit.
+    fn push(&mut self, text: &str) -> Option<String> {
+        let Some(config) = self.config else {
+            return Some(text.to_owned());
+        };
+        if !text.is_empty() {
+            self.text.push_str(text);
+            self.deltas = self.deltas.saturating_add(1);
+        }
+        if self.text.len() >= config.max_bytes || self.deltas >= config.max_deltas {
+            self.take()
+        } else {
+            None
+        }
+    }
+
+    /// Flushes any buffered text before a structural boundary.
+    fn take(&mut self) -> Option<String> {
+        self.deltas = 0;
+        if self.text.is_empty() {
+            None
+        } else {
+            Some(std::mem::take(&mut self.text))
+        }
+    }
+}
+
 /// Decides whether a round of tool calls runs as a bounded sibling batch.
 ///
 /// The loop asks its policy after the model requests tools. A batch is only
@@ -156,6 +212,7 @@ pub struct AgentLoop {
     sink: Option<Arc<dyn EventSink>>,
     batch: Option<Arc<dyn BatchPolicy>>,
     pre_tool_gate: Option<Arc<dyn PreToolGate>>,
+    delta_coalescing: Option<DeltaCoalescing>,
 }
 
 impl AgentLoop {
@@ -178,6 +235,7 @@ impl AgentLoop {
             sink: None,
             batch: None,
             pre_tool_gate: None,
+            delta_coalescing: None,
         }
     }
 
@@ -209,6 +267,21 @@ impl AgentLoop {
     /// ends the session with [`SessionEndReason::BudgetExceeded`].
     pub fn with_pre_tool_gate(mut self, gate: Arc<dyn PreToolGate>) -> Self {
         self.pre_tool_gate = Some(gate);
+        self
+    }
+
+    /// Enables deterministic coalescing of consecutive model text deltas.
+    ///
+    /// The buffer flushes when it reaches `max_bytes` UTF-8 bytes or
+    /// `max_deltas` provider fragments, and at every non-text structural
+    /// boundary (`ToolCallRequested`, `Done`, `Error`, cancellation). No wall
+    /// clock is consulted, so the event boundaries remain deterministic for a
+    /// given provider event sequence.
+    pub fn with_delta_coalescing(mut self, max_bytes: usize, max_deltas: usize) -> Self {
+        self.delta_coalescing = Some(DeltaCoalescing {
+            max_bytes: max_bytes.max(1),
+            max_deltas: max_deltas.max(1),
+        });
         self
     }
 
@@ -712,29 +785,53 @@ impl AgentLoop {
 
         let mut content = String::new();
         let mut tool_calls = Vec::new();
+        let mut deltas = DeltaBuffer::new(self.delta_coalescing);
         let usage: Option<TokenUsage>;
 
         loop {
             let event = tokio::select! {
                 biased;
-                _ = cancel.cancelled() => return ModelTurn::Cancelled,
+                _ = cancel.cancelled() => {
+                    if !self.flush_delta(&mut deltas).await {
+                        return ModelTurn::SinkFailed;
+                    }
+                    return ModelTurn::Cancelled;
+                }
                 event = stream.next() => event,
             };
 
             match event {
                 Some(LlmEvent::TextDelta { text }) => {
                     content.push_str(&text);
-                    if !self.emit(AgentEvent::ModelDelta { text }).await {
+                    if let Some(text) = deltas.push(&text)
+                        && !self.emit(AgentEvent::ModelDelta { text }).await
+                    {
                         return ModelTurn::SinkFailed;
                     }
                 }
-                Some(LlmEvent::ToolCallRequested { call }) => tool_calls.push(call),
+                Some(LlmEvent::ToolCallRequested { call }) => {
+                    if !self.flush_delta(&mut deltas).await {
+                        return ModelTurn::SinkFailed;
+                    }
+                    tool_calls.push(call);
+                }
                 Some(LlmEvent::Done { usage: done_usage }) => {
+                    if !self.flush_delta(&mut deltas).await {
+                        return ModelTurn::SinkFailed;
+                    }
                     usage = done_usage;
                     break;
                 }
-                Some(LlmEvent::Error { message }) => return ModelTurn::Failed(message),
+                Some(LlmEvent::Error { message }) => {
+                    if !self.flush_delta(&mut deltas).await {
+                        return ModelTurn::SinkFailed;
+                    }
+                    return ModelTurn::Failed(message);
+                }
                 None => {
+                    if !self.flush_delta(&mut deltas).await {
+                        return ModelTurn::SinkFailed;
+                    }
                     return ModelTurn::Failed("LLM stream ended without a Done event".to_owned());
                 }
             }
@@ -744,6 +841,14 @@ impl AgentLoop {
             content,
             tool_calls,
             usage,
+        }
+    }
+
+    /// Flushes buffered provider text through the producer sink before a boundary.
+    async fn flush_delta(&self, buffer: &mut DeltaBuffer) -> bool {
+        match buffer.take() {
+            Some(text) => self.emit(AgentEvent::ModelDelta { text }).await,
+            None => true,
         }
     }
 
