@@ -1758,7 +1758,7 @@ MessageImprint ::= SEQUENCE {
 
 网络语义：签名时不联网验证证据，只有显式 `--tsa-url` 才发起一次 HTTPS 请求；默认 10 秒超时、不重试、不跟随跨域重定向、不读取代理环境变量。TSA 不可达、超时、5xx 或响应超限时，Ed25519 签名仍然有效，envelope 记录 `status: "unavailable"` 与稳定错误码；`--require-timestamp` 下该证据失败，否则报告 `timestamp_unverified`（不是 invalid）。验证时间戳默认离线，只使用 envelope 中的 token 与显式信任锚，不再联网。
 
-G4 依赖：若批准，需要 ASN.1/DER 与 X.509 解析（候选 `der`/`x509-cert`/`cms`），以及已有的 `reqwest` HTTPS 客户端；这些依赖只进入 `jessica-cli`。G4 未批准前不修改 `Cargo.toml`，不实现 20.9.1。
+G4 依赖：若批准，需要 ASN.1/DER 与 X.509 解析（候选 `der`/`x509-cert`/`cms`），以及已有的 `reqwest` HTTPS 客户端；这些依赖只进入 `jessica-evidence`（v0.21.0 起证据与签名库化，见 ADR-0004）。G4 未批准前不修改 `Cargo.toml`，不实现 20.9.1。
 
 ### 20.10 错误与退出码
 
@@ -1769,7 +1769,7 @@ G4 依赖：若批准，需要 ASN.1/DER 与 X.509 解析（候选 `der`/`x509-c
 
 ### 20.11 安全实现约束
 
-- 仅 `jessica-cli` 新增 crypto 依赖；不进入 `jessica-core`/engine。
+- 仅 `jessica-evidence` 持有 crypto 依赖；不进入 `jessica-core`/engine/`jessica-cli`（v0.21.0 库化后）。
 - 私钥只以 `SigningKey` 形式在内存中存在，避免复制 hex 字符串；drop 后不保留；任何 `Debug`/`Display` 不输出私钥。
 - 验证使用 `verify_strict`；拒绝非规范 signature、small-order/weak public key、错误长度；所有错误消息只包含 key id、路径类别和稳定错误码，不包含私钥内容。
 - 公钥/签名文件 0644，私钥 0600；目录 0700；原子写与符号链接拒绝沿用 v0.16.0 证据文件规则。
@@ -1787,7 +1787,7 @@ G4 依赖：若批准，需要 ASN.1/DER 与 X.509 解析（候选 `der`/`x509-c
 
 ### 20.13 G3 依赖选择
 
-G3 已于 2026-12-07 批准 `ed25519-dalek` v2（纯 Rust、`verify_strict`）与 `getrandom`，仅加入 `jessica-cli` 的 `[dependencies]`；`jessica-core`/engine 不引入 crypto。备选 `ring` 未采用。
+G3 已于 2026-12-07 批准 `ed25519-dalek` v2（纯 Rust、`verify_strict`）与 `getrandom`；v0.21.0 库化后它们由 `jessica-evidence` 持有，`jessica-cli` 只做薄组合根。`jessica-core`/engine 不引入 crypto。备选 `ring` 未采用。
 
 ---
 
@@ -2230,7 +2230,7 @@ ACP 终端后端：
 
 ### 23.8 证据与兼容性
 
-- 不新增 trace 事件；trace schema 4 不变；
+- v0.20.0 不新增 trace 事件；当时 trace schema 4 不变（v0.21.0 起使用 schema v5，见 9.2 与 ADR-0003）；
 - 不改变 `jessica-core` / `jessica-engine` 公共 API；
 - 工具调用参数与结果已经记录 command/args/output，足以审计；
 - `tool_call_update` 中的 terminal 内容只属于 ACP 协议，不进入事件库；

@@ -9,17 +9,22 @@ event-sourced persistence.
 
 | Crate | Role |
 | --- | --- |
-| `jessica-core` | Frozen public types and trait contracts |
-| `jessica-runtime` | Agent loop and session execution |
-| `jessica-sandbox` | wasmtime/WASI sandbox |
-| `jessica-harness` | Guards, policy, sensors, and acceptance orchestration |
-| `jessica-memory` | Event store, trace chain, memory, and skills |
-| `jessica-providers` | OpenAI-compatible streaming provider |
-| `jessica-engine` | Governed turn runtime: ports, journal, pump, acceptance, resume (frozen public API) |
+| `jessica-core` | Frozen public types, trait contracts, and the versioned event envelope |
+| `jessica-runtime` | Deterministic agent loop and session execution |
+| `jessica-sandbox` | wasmtime/WASI sandbox and capability policy |
+| `jessica-harness` | Guards, policy, sensors, acceptance, supervisor, and OS command isolation |
+| `jessica-providers` | OpenAI-compatible and Anthropic streaming providers with reliability controls |
 | `jessica-tools` | Native file, search, git, and command tools |
-| `jessica-cli` | Adapter and composition root for the executable |
+| `jessica-memory` | Event store, trace chain, memory, skills, and data lifecycle |
+| `jessica-engine` | Governed turn runtime: ports, journal, pump, acceptance, resume (frozen public API) |
+| `jessica-config` | Pure configuration schema, TOML parsing, validation, and hot reload |
 | `jessica-observability` | Logging subscriber and runtime metrics primitives (registry, snapshots, sinks) |
-| `xtask` | Development/CI governance commands (not published) |
+| `jessica-mcp` | MCP stdio client and tool discovery |
+| `jessica-evidence` | Trace audit, verify, replay, digest, bundle, signature, and lifecycle |
+| `jessica-app` | Runtime assembly, engine ports, tool catalog, memory/skills/delegation adapters |
+| `jessica-acp` | ACP v1 server, sessions, persistence index, event projection, and terminal backend |
+| `jessica-cli` | Thin CLI composition root: argument parsing, dispatch, rendering, signals, and wiring |
+| `xtask` | Development/CI dependency-boundary and hygiene checks (not published) |
 
 See `CLAUDE.md` for project rules, `PLAN.md` for the delivery plan, and
 `CHANGELOG.md` for release notes.
@@ -131,10 +136,13 @@ Command preflight rejections increment `jessica_sandbox_denials_total`.
 
 ## Embedding `jessica-engine`
 
-`jessica-engine` is the assembly layer for governed turns. Its public API was
-frozen by Task E5 (2026-11-28): changes require a separate task. The crate is
-pre-1.0, so minor releases may contain breaking changes; patch releases carry
-fixes and documentation only.
+`jessica-engine` is the assembly layer for governed turns. Its A-level public
+API is frozen per ADR-0003: `RuntimeEvent`, the event envelope, core capability
+traits, and the `Engine::{run_turn_request, resume_turn}` entry points require
+a separate review to change; domain event kinds and payloads are versioned and
+extensible (B-level), and internal journal/verifier/projector structures are
+C-level implementation details. The crate is pre-1.0, so minor releases may
+contain breaking changes; patch releases carry fixes and documentation only.
 
 An embedder supplies the provider, tool catalog, and durable journal through
 public ports, then runs a turn:
@@ -417,9 +425,10 @@ the runtime transcript and legacy event stream keep the original history.
 Every compressed provider call records a trace-only `ContextCompressed` event
 with the call number, strategy version, replaced range and digest, the exact
 summary system message, its digest, and the before/after estimates. Trace
-schema version 4 introduced this event; `trace verify --replay` uses the
-recorded summary to rebuild and check the compressed view, so it never calls a
-provider and never re-summarises. Missing evidence, a summary or range that
+schema version 4 introduced this evidence; from v0.21.0 schema version 5
+carries it as a versioned `context.compressed` domain event.
+`trace verify --replay` uses the recorded summary to rebuild and check the
+compressed view, so it never calls a provider and never re-summarises. Missing evidence, a summary or range that
 does not match, or an unsent evidence event makes verification fail closed.
 Compressed requests are only sent when the turn has a trace sink: without one,
 compression is skipped and the original context is used. Summary text is stored
@@ -1154,8 +1163,13 @@ agent event still exists in the legacy event stream with the same session,
 timestamp, and payload. It also recomputes each turn's
 SHA-256 hash chain from the stored column bytes, so an edited, deleted, or
 inserted trace row is reported as a structural failure instead of being
-verified. Trace schema version 4 is the current producer version; versions 1
-through 4 remain readable, while a version newer than the build is rejected.
+verified. Trace schema version 5 is the current producer version; versions 1
+through 5 remain readable, while a version newer than the build is rejected.
+Version 5 introduces the versioned domain-event envelope (`EventEnvelope`,
+`EventKind`, `EventSchema`, and `EventRegistry`): new writes carry
+`TracePayload::Event` with an independent event kind/version, while unknown
+kinds and versions are preserved for verification, replay, and export.
+`AgentEvent` remains the deprecated v1–v4 compatibility decoder.
 `--turn` and `--all` are mutually exclusive; `--allow-open` accepts traces
 without a `turn_ended` marker but never accepts an invalid trace and is
 rejected with `--replay`. `--allow-pruned` accepts a tombstoned turn as
@@ -1197,8 +1211,8 @@ and requires the produced event sequence to match. Version-1 fresh traces use
 `AgentLoop` from the recorded checkpoint conversation; the first
 `round_started` supplies the checkpoint's completed-round offset, and replay
 uses the same total round budget so budget-exhaustion messages match. It covers
-closed fresh v1–v4 traces ending `completed`, `error`, or on the max-rounds
-budget, plus closed single-attempt resumed v2–v4 traces with at least one model
+closed fresh v1–v5 traces ending `completed`, `error`, or on the max-rounds
+budget, plus closed single-attempt resumed v2–v5 traces with at least one model
 round; broader subsets report `unsupported` and exit `1` instead of being
 silently skipped. Compression evidence is a replay input, not a replayed
 output: replay applies each recorded summary before the matching provider call,
@@ -1242,9 +1256,10 @@ original digest. Treat any surviving event database or exported bundle as
 carrying the full conversation of every turn that has not been explicitly
 removed.
 
-Auditing requires event-store schema version 3, which adds the tombstone
-receipts and delete guards. A version-1 or version-2 database must be opened
-once by a current read-write build before it can be audited; read-only audit
+Auditing requires event-store schema version 4, which includes the tombstone
+receipts, delete guards, and data-lifecycle receipt tables. A version-1 or
+version-2 database must be opened once by a current read-write build before it
+can be audited; read-only audit
 never migrates and reports the required schema version instead. When a
 read-write run leaves committed WAL frames, `trace verify`, `digest`, and
 `export` audit a consistent in-memory snapshot without modifying the source
@@ -1474,8 +1489,8 @@ only by `trace audit`.
 ## Evidence signatures and trust
 
 Ed25519 detached signatures anchor a turn digest, the full-state lifecycle
-digest, or a bundle aggregate without changing trace schema 4. Keys are local
-files; Jessica never uploads them and never prints a private key.
+digest, or a bundle aggregate without changing the trace envelope version. Keys
+are local files; Jessica never uploads them and never prints a private key.
 
 ```bash
 # Generate a private key and its <path>.pub companion (0600 / 0644).

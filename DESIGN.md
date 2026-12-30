@@ -2,13 +2,13 @@
 
 > 本文档解释 Jessica 的总体架构、核心契约，以及已完成 Task 的设计决策。
 >
-> **历史设计说明**：本文前段保留 Phase 0–4 的历史设计与当时的事件泵/guard 描述。当前实现中的控制面/观察面边界以 `Arch.md` 和 `docs/adr/0001-separate-control-and-observation-planes.md` 为准；持久化批处理、双预算背压、ACP 有界输出与确定性 delta 合并以 `docs/adr/0002-persistence-batching-and-backpressure.md` 为准。
+> **历史设计说明**：本文前段保留 Phase 0–4 的历史设计与当时的事件泵/guard 描述，不是 v0.21.0 的当前实现说明。当前架构、crate 布局与运行时数据流以 `Arch.md`、`CLAUDE.md` 和 `docs/adr/` 为准：控制面/观察面边界见 ADR-0001，持久化批处理与有界背压见 ADR-0002，事件契约与冻结范围见 ADR-0003，CLI 领域能力库化（v0.21.0 的 16 个 workspace 成员）见 ADR-0004，日志/指标/依赖审计/OS 命令隔离见 ADR-0005。
 >
 > - `CLAUDE.md`：跨会话约束（做什么、不做什么）。
 > - `PLAN.md`：任务清单与进度。
 > - `DESIGN.md`：为什么这样设计，以及每个已完成 Task 的实现记录。
 
-最后更新：2026-11-11
+历史快照：2026-11-11（Phase 0–4）
 已完成：Task 0、Task 0.1、Task 0.2、Task 1.1、Task 1.1b、Task 1.2、Task 1.3、Task 2.1、Task 2.2、Task 2.3、Task 2.4、Task 3.1、Task 3.2、Task 3.3、Task 4.1、Task 4.2、Task 4.3
 当前测试基线：`cargo test --workspace` → 221 passed（核心契约 30 个、Provider 57 个、Runtime 17 个、Tools 34 个、Harness 24 个、CLI 36 个、Sandbox 17 个、Memory 6 个）
 
