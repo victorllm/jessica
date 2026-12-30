@@ -17,5 +17,6 @@ tokio-util = { workspace = true }
 tracing = { workspace = true }
 # Task 5.1.4: structured errors for the backend-agnostic Guide trait.
 thiserror = { workspace = true }
-# ADR-0005 Slice 4: Linux process-group, rlimit, and no_new_privs primitives.
+# ADR-0005 OS isolation primitives: Linux process groups, rlimits, Landlock,
+# no_new_privs, and the narrow network seccomp filter.
 libc = { workspace = true }

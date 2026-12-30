@@ -909,11 +909,13 @@ OS isolation is explicit opt-in and fail-closed:
 ```toml
 [command_isolation]
 mode = "process"        # process | isolated; default is process
+network = false         # isolated mode denies IP networking by default
 max_cpu_seconds = 10
 max_memory_mb = 512
 max_file_size_mb = 64
 max_processes = 1024
 max_open_files = 256
+writable_roots = []     # extra writable dirs; relative to the workspace
 ```
 
 `mode = "isolated"` (or `[tools.bash] sandbox = "isolated"`) is enforced by
@@ -931,6 +933,29 @@ process-group members with `SIGTERM`, a short grace period, then `SIGKILL`.
 Linux enforces `RLIMIT_NPROC` per real UID across the user's processes and
 threads, not per command tree; cgroup-based per-tree accounting is deferred.
 
+Filesystem isolation uses Linux Landlock. `/usr`, `/bin`, `/sbin`, `/lib`,
+`/lib64`, `/lib32`, `/etc`, `/opt`, `/dev`, and `/sys` are read-only; `/dev`
+device files such as `null`, `zero`, and `urandom` remain writable. The
+command's working directory, configured `writable_roots` (relative entries
+resolve against the workspace root), and a dedicated mode-0700 temporary
+directory are writable. The dedicated directory is exported as `TMPDIR` and
+removed after the command. `$HOME`, `~/.ssh`, `~/.aws`, `~/.config`, other
+common credential directories, and arbitrary paths outside the allowed roots
+are not readable or writable. `/proc` is restricted to the supervised process's
+own `/proc/self` entry rather than all of procfs. `writable_roots` entries
+cannot contain `.`/`..`, name `/`, or overlap system, home, or credential
+paths; violating roots fail closed before spawn.
+
+By default, `network = false`. On Linux this combines Landlock ABI 4 TCP
+bind/connect denial with a narrow seccomp filter that rejects
+`socket(AF_INET)` and `socket(AF_INET6)` creation, covering UDP and raw IP
+creation as well while leaving `AF_UNIX` and ordinary file/process syscalls
+untouched. `network = true` explicitly disables those network restrictions
+while keeping filesystem and resource isolation active. Default isolated mode
+therefore requires Landlock ABI 4 (Linux 6.7+) and seccomp; with
+`network = true`, Landlock ABI 3 (Linux 6.2+) is sufficient for filesystem
+isolation. ABI or seccomp failures are reported as `IsolationUnavailable`.
+
 Before a turn is assembled and again before each command, preflight verifies
 the kernel prerequisites. If the platform or host cannot enforce the requested
 policy, Jessica returns a structured `IsolationUnavailable` error and does not
@@ -942,16 +967,16 @@ The effective mode and failure kind are emitted as structured `tracing` fields
 (`isolation_mode`, `error_kind`, `timeout_ms`) without command arguments or
 environment values, and preflight rejections increment
 `jessica_sandbox_denials_total`. The A-level trace schema is unchanged; no
-isolation metadata is inserted into `AgentEvent` or `TracePayload`. Slice 5 adds
-Landlock filesystem boundaries and default network denial; `isolated` is not a
-VM or container and does not defend against kernel vulnerabilities.
+isolation metadata is inserted into `AgentEvent` or `TracePayload`. `isolated`
+is not a VM or container and does not defend against kernel vulnerabilities,
+hardware side channels, or local privileged daemons.
 
 Policy is not a complete security boundary for `bash` or `exec`. Jessica does
 not parse command strings, and `exec` deliberately accepts an arbitrary
 program path plus argument array, so `policy.allowed_tools` can only permit or
 block the tool as a whole. In `process` mode run either tool only in trusted
-workspaces; in `isolated` mode the Linux process/rlimit boundary applies, while
-filesystem and network boundaries remain Slice 5 work.
+workspaces; in `isolated` mode the Linux process, rlimit, Landlock filesystem,
+and network boundaries apply.
 
 Output beyond `max_output_bytes` per stream is truncated with a notice that
 records the original byte count. The rendered `bash`, `exec`, and git results

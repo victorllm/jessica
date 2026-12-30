@@ -287,8 +287,17 @@ async fn command_sensor_output_is_capped_and_marked_truncated() {
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn command_sensor_applies_the_configured_isolation_policy() {
+    let outside =
+        std::env::temp_dir().join(format!("jessica-sensor-outside-{}", std::process::id()));
+    let _ = std::fs::remove_file(&outside);
     let sensor = CommandSensor::new("isolated", "sh")
-        .args(["-c", "test \"$(ulimit -n)\" = 32"])
+        .args([
+            "-c",
+            &format!(
+                "test \"$(ulimit -n)\" = 32 && ! (printf x > '{}' 2>/dev/null)",
+                outside.display()
+            ),
+        ])
         .with_isolation(IsolationPolicy::isolated().with_max_open_files(32));
     let call = ToolCall::new("call-1", "bash", json!({"command": "true"}));
     let result = ToolResult::success("call-1", "ok");
@@ -304,6 +313,10 @@ async fn command_sensor_applies_the_configured_isolation_policy() {
         observed.passed,
         "the isolated sensor command must observe the rlimit: {}",
         observed.output
+    );
+    assert!(
+        !outside.exists(),
+        "the isolated sensor must not write outside the workspace"
     );
 }
 

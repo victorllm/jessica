@@ -66,16 +66,19 @@ artifact_max_bytes = 268_435_456
 
 # Shared OS command isolation policy. `process` keeps compatibility behavior
 # (cleared env, allowlist, deadline, output caps) and is not a security sandbox.
-# `isolated` enables Linux process-group cleanup, rlimits, and no_new_privs and
-# fails closed when the host cannot enforce them.
+# `isolated` enables Linux process-group cleanup, rlimits, no_new_privs, a
+# Landlock filesystem boundary, and default network denial; unsupported hosts
+# fail closed.
 #
 # [command_isolation]
 # mode = "process"          # process | isolated
+# network = false           # default deny; true explicitly allows IP networking
 # max_cpu_seconds = 10
 # max_memory_mb = 512
 # max_file_size_mb = 64
 # max_processes = 1024      # Linux RLIMIT_NPROC is per real UID
 # max_open_files = 256
+# writable_roots = []       # extra writable dirs, relative to workspace root
 
 # Command-backed tools, the sensor, and the acceptance check run with a cleared
 # environment. Only these names are passed through in addition to the built-in

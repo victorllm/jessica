@@ -62,6 +62,8 @@ impl NativeChildToolFactory {
         config: &HarnessConfig,
         result_manager: Arc<dyn ToolResultManager>,
     ) -> Self {
+        let isolation =
+            crate::config_map::command_isolation(&config.resolved_command_isolation(), &root);
         Self {
             supervisor: config.resolved_supervisor(),
             bash_timeout: config
@@ -72,9 +74,7 @@ impl NativeChildToolFactory {
                 .timeout_for("exec", config.budget.tool_timeout()),
             root,
             result_manager,
-            command_runner: Arc::new(HarnessCommandRunner::new(
-                crate::config_map::command_isolation(&config.resolved_command_isolation()),
-            )),
+            command_runner: Arc::new(HarnessCommandRunner::new(isolation)),
         }
     }
 

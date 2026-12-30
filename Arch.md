@@ -428,10 +428,12 @@ Guard 的顺序是确定性的；多个条件同时满足时，第一个注册�
 - stdout / stderr 分别限制字节数，超限截断并记录原始长度；
 - `process` 模式保持兼容行为，只用 `kill_on_drop` 杀直接子进程，明确不是安全沙箱；
 - `isolated` 模式在 Linux 上为每个命令创建独立 session/进程组，设置 `RLIMIT_CPU`、`RLIMIT_AS`、`RLIMIT_FSIZE`、`RLIMIT_NOFILE`、`RLIMIT_NPROC`、`RLIMIT_CORE = 0`、`PR_SET_NO_NEW_PRIVS` 与 parent-death signal；
+- Landlock 文件系统边界使 `/usr`、`/bin`、`/sbin`、`/lib*`、`/etc`、`/opt`、`/dev`、`/sys` 只读；工作目录、配置的 `writable_roots` 和专用 0700 `TMPDIR` 可写，`$HOME` 与凭据目录拒绝访问，`/proc` 仅开放受监督进程自身；
+- 默认 `network = false` 同时使用 Landlock ABI 4 TCP bind/connect 拒绝和仅拦截 `socket(AF_INET/AF_INET6)` 的窄 seccomp 过滤器；`network = true` 显式放开，默认模式要求 Landlock ABI 4 + seccomp，`network = true` 要求 Landlock ABI 3+；
 - 超时、取消、drop 或正常结束后，对残留进程组执行 `SIGTERM` → 宽限期 → `SIGKILL`，避免后台孙进程逃逸；
 - 运行装配与每次命令启动前执行能力预检；平台或内核不支持时返回结构化 `IsolationUnavailable`，绝不静默降级为 `process`。
 
-`bash`、`exec`、git 工具、`CommandSensor`、`CommandAcceptanceCheck` 和 delegation child 都通过同一个 `CommandRunner` / `IsolationPolicy` 执行。`isolated` 模式不允许外部 ACP 终端后端绕过 Jessica 的 OS 边界；`tools.bash.sandbox = "isolated"` 只能收紧而不能放宽共享 `[command_isolation]`。隔离模式通过结构化 `tracing` 字段和 `jessica_sandbox_denials_total` 指标旁路观测，不修改 A 级 trace schema。文件系统 Landlock 与默认禁网属于 ADR-0005 Slice 5。
+`bash`、`exec`、git 工具、`CommandSensor`、`CommandAcceptanceCheck` 和 delegation child 都通过同一个 `CommandRunner` / `IsolationPolicy` 执行。`isolated` 模式不允许外部 ACP 终端后端绕过 Jessica 的 OS 边界；`tools.bash.sandbox = "isolated"` 只能收紧而不能放宽共享 `[command_isolation]`。隔离模式通过结构化 `tracing` 字段和 `jessica_sandbox_denials_total` 指标旁路观测，不修改 A 级 trace schema。
 
 ---
 
@@ -1456,8 +1458,8 @@ Preset 不会自动启用 memory、skills 或 reliability；这些子系统写�
 
 ### 16.2 明确的安全边界
 
-- `bash` 和 `exec` 在默认 `process` 模式下**不是**强安全沙箱：Jessica 不解析 shell 命令，`exec` 接受任意 program + args，只有直接子进程终止与无 rlimit 的兼容 supervision。显式 `[command_isolation] mode = "isolated"` 才启用 Linux 进程组、rlimits 与 `no_new_privs`，且能力不满足时 fail-closed。
-- `isolated` 首版只覆盖进程生命周期、rlimits 和权限约束；Landlock 文件系统边界与默认禁网属于 ADR-0005 Slice 5，且不防御内核漏洞或侧信道，不能宣传为 VM/容器级隔离。
+- `bash` 和 `exec` 在默认 `process` 模式下**不是**强安全沙箱：Jessica 不解析 shell 命令，`exec` 接受任意 program + args，只有直接子进程终止与无 rlimit 的兼容 supervision。显式 `[command_isolation] mode = "isolated"` 才启用 Linux 进程组、rlimits、`no_new_privs`、Landlock 文件系统边界与默认网络拒绝，且能力不满足时 fail-closed。
+- `isolated` 依赖内核 Landlock/seccomp，仅提供进程/文件系统/网络边界，不防御内核漏洞、侧信道或本地特权守护进程，不能宣传为 VM/容器级隔离。
 - Artifact 未加密，可能包含敏感输出；sidecar 只保证不含凭据元数据，正文不脱敏。
 - Trace 链只能证明“相对于外部锚点未被修改”；拥有完整数据库写权限的攻击者可以重写并重算。
 - ACP 客户端、MCP server 和 WASM guest 都应视为不可信或半可信输入源；各自有边界，但不等于完整 OS 级隔离。
@@ -1481,7 +1483,7 @@ Preset 不会自动启用 memory、skills 或 reliability；这些子系统写�
 ### 17.2 其他已记录边界
 
 - **Task 9.7b 未实现**：没有 `glob` 工具，没有 regex `grep`，没有 `globset`/`regex` 依赖。
-- **命令隔离分层边界**：默认 `process` 模式无进程组清理/rlimit；`isolated` 已有进程组、rlimits、`no_new_privs`，但 Landlock、默认禁网和 cgroup 级 per-tree 统计仍分别属于 Slice 5 / 后续事项。
+- **命令隔离分层边界**：默认 `process` 模式无进程组清理/rlimit/Landlock；`isolated` 已有进程组、rlimits、`no_new_privs`、Landlock 文件系统边界、默认禁网与显式 `network = true`。cgroup 级 per-tree 资源统计和通用 seccomp allowlist/deny-list 仍属后续事项。
 - **工具串行**：`parallel_safe` 当前对所有工具为 false；宿主尚未并发调度工具。
 - **WASM 子 Agent 不支持**：委派只给原生工具子集。
 - **委派单层**：子 Agent 永远拿不到 `delegate_task`。
@@ -2076,7 +2078,7 @@ bundle 与 manifest 都使用同目录临时文件：
 
 - 交互式 PTY / stdin 输入（ACP v1 `terminal/*` 没有写入 stdin 的方法）；
 - 后台终端、跨 turn 重连、终端持久化；
-- Landlock 文件系统边界、默认禁网与 cgroup/seccomp（ADR-0005 Slice 5 及后续）；
+- cgroup 级 per-tree 资源统计与通用 seccomp 加固（后续事项）；
 - HTTP/SSE MCP、ACP v2、client `fs/*`；
 - 斜杠命令系统（包括 `/compact`）。
 
@@ -2088,7 +2090,7 @@ bundle 与 manifest 都使用同目录临时文件：
        └─ CommandRunner
             ├─ LocalCommandRunner
             │    └─ jessica-harness supervisor
-            │       （清空环境、allowlist、timeout、输出上限）
+            │       （清空环境、allowlist、timeout、输出上限、OS 隔离策略）
             └─ AcpTerminalCommandRunner
                  └─ terminal/create / wait_for_exit / output / kill / release
 ```
@@ -2110,6 +2112,8 @@ sandbox = "process"         # process | isolated; isolated raises shared mode
 
 [command_isolation]
 mode = "process"            # process | isolated
+network = false             # isolated 默认禁网，true 显式放开
+writable_roots = []         # 额外可写目录，相对 workspace root
 
 [tools.command]
 backend = "auto"            # auto | local | acp
@@ -2144,7 +2148,7 @@ max_terminals_per_session = 4
 - timeout、stdout/stderr 上限、结果大小上限由现有预算控制；
 - 非零退出是“命令已执行但失败”，不是 spawn 错误。
 
-`[command_isolation] mode = "process"` 保持兼容行为，`kill_on_drop` 只终止直接子进程，明确不是安全沙箱。`mode = "isolated"` 在 Linux 上启用独立 session/进程组、`SIGTERM`→宽限→`SIGKILL` 树清理、rlimits、`no_new_privs` 和能力预检；不满足时返回结构化 `IsolationUnavailable`，不静默降级。文件系统和网络边界仍由 ADR-0005 Slice 5 提供。
+`[command_isolation] mode = "process"` 保持兼容行为，`kill_on_drop` 只终止直接子进程，明确不是安全沙箱。`mode = "isolated"` 在 Linux 上启用独立 session/进程组、`SIGTERM`→宽限→`SIGKILL` 树清理、rlimits、`no_new_privs`、Landlock 文件系统边界、默认网络拒绝与专用 `TMPDIR`；不满足能力预检时返回结构化 `IsolationUnavailable`，不静默降级。`network = true` 显式放开网络，`writable_roots` 只能额外放开经过保护路径校验的目录。
 
 ### 23.5 ACP 终端后端
 
@@ -2265,7 +2269,7 @@ Paseo：
 
 ### 23.10 后续候选
 
-- Landlock 文件系统边界、默认禁网与 cgroup/seccomp；
+- cgroup 级 per-tree 资源统计与通用 seccomp 加固；
 - PTY / stdin 输入（需要 ACP 协议或客户端扩展）；
 - 后台终端与跨 turn 重连；
 - 终端输出流式进入模型（需要 tool progress 事件）；

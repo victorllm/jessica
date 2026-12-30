@@ -49,7 +49,8 @@ pub fn native_candidates_with_runner(
     command_runner: Option<Arc<dyn CommandRunner>>,
 ) -> Vec<CatalogCandidate> {
     let supervisor = config.resolved_supervisor();
-    let isolation = crate::config_map::command_isolation(&config.resolved_command_isolation());
+    let isolation =
+        crate::config_map::command_isolation(&config.resolved_command_isolation(), root);
     let isolated = isolation.is_isolated();
     let local_runner: Arc<dyn CommandRunner> = Arc::new(HarnessCommandRunner::new(isolation));
     let command_runner = if isolated {

@@ -147,7 +147,7 @@ pub fn build_engine_with_metrics(
     }
 
     let isolation_policy =
-        crate::config_map::command_isolation(&config.resolved_command_isolation());
+        crate::config_map::command_isolation(&config.resolved_command_isolation(), root);
     isolation_policy
         .preflight()
         .map_err(|error| EngineError::HostPort {
@@ -272,7 +272,8 @@ fn build_sensors_with_metrics(
         return Vec::new();
     };
     let supervisor = config.resolved_supervisor();
-    let isolation = crate::config_map::command_isolation(&config.resolved_command_isolation());
+    let isolation =
+        crate::config_map::command_isolation(&config.resolved_command_isolation(), root);
     let mut command = CommandSensor::new(&sensor.name, &sensor.command)
         .args(sensor.args.clone())
         .with_current_dir(resolve_dir(root, sensor.working_dir.as_deref()))
@@ -293,7 +294,8 @@ fn acceptance_check(
     command_metrics: Option<&CommandMetrics>,
 ) -> Option<Arc<dyn AcceptanceCheck>> {
     let acceptance = config.acceptance.as_ref()?;
-    let isolation = crate::config_map::command_isolation(&config.resolved_command_isolation());
+    let isolation =
+        crate::config_map::command_isolation(&config.resolved_command_isolation(), root);
     let mut check = CommandAcceptanceCheck::new(
         acceptance.name.clone(),
         acceptance.command.clone(),

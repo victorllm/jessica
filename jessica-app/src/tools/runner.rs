@@ -231,18 +231,25 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn isolated_policy_is_applied_to_runner_commands() {
+        let outside =
+            std::env::temp_dir().join(format!("jessica-runner-outside-{}", std::process::id()));
+        let _ = std::fs::remove_file(&outside);
         let runner = HarnessCommandRunner::new(IsolationPolicy::isolated().with_max_open_files(32));
+        let command = format!(
+            "test \"$(ulimit -n)\" = 32 && ! (printf x > '{}' 2>/dev/null) && printf isolated",
+            outside.display()
+        );
         let output = runner
-            .run(request(
-                "sh",
-                &["-c", "test \"$(ulimit -n)\" = 32 && printf isolated"],
-                Duration::from_secs(5),
-            ))
+            .run(request("sh", &["-c", &command], Duration::from_secs(5)))
             .await
             .expect("isolated runner must execute the command");
 
         assert_eq!(output.status.code(), Some(0));
         assert_eq!(output.stdout.bytes, b"isolated");
+        assert!(
+            !outside.exists(),
+            "the isolated runner must deny writes outside the workspace"
+        );
         assert_eq!(
             runner.isolation_policy().mode,
             jessica_harness::IsolationMode::Isolated

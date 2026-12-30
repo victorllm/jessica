@@ -270,8 +270,14 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn isolated_policy_applies_to_acceptance_commands() {
-        let check = check("test \"$(ulimit -n)\" = 48")
-            .with_isolation(IsolationPolicy::isolated().with_max_open_files(48));
+        let outside =
+            std::env::temp_dir().join(format!("jessica-acceptance-outside-{}", std::process::id()));
+        let _ = std::fs::remove_file(&outside);
+        let check = check(&format!(
+            "test \"$(ulimit -n)\" = 48 && ! (printf x > '{}' 2>/dev/null)",
+            outside.display()
+        ))
+        .with_isolation(IsolationPolicy::isolated().with_max_open_files(48));
 
         let result = run(&check).await;
 
@@ -279,6 +285,10 @@ mod tests {
             result.passed,
             "isolated acceptance failed: {}",
             result.feedback
+        );
+        assert!(
+            !outside.exists(),
+            "the acceptance command must not write outside the workspace"
         );
     }
 }

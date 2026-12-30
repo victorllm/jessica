@@ -5,7 +5,7 @@
 - **决策者**：Jessica maintainers
 - **相关文档**：`Arch.md`、`CLAUDE.md`、`docs/adr/0003-narrow-freeze-scope-and-event-contract-decoupling.md`、`docs/adr/0004-library-ize-cli-domain-capabilities.md`
 - **实施顺序**：自动依赖边界检查 → 日志订阅器 → 运行指标 → 依赖审计 → OS 隔离基础 → OS 隔离文件系统与网络
-- **实现状态**：Slice 0–4 已完成（2026-12-30）；Slice 5 待实施
+- **实现状态**：Slice 0–5 已完成（2026-12-30）
 
 ## 背景
 
@@ -222,11 +222,13 @@ writable_roots = []     # 默认为当前工作目录和专用临时目录
 3. **权限约束**：设置 `PR_SET_NO_NEW_PRIVS`；必要时降低运行权限，禁止通过 setuid 程序提权。
 4. **文件系统边界**：优先使用 Landlock（非特权、无需 root，Linux 5.13+）。系统目录只读，仅配置的工作目录和专用临时目录可写；拒绝访问 `$HOME` 及 `~/.ssh`、`~/.aws`、`~/.config` 等凭据路径。
 5. **网络边界**：`isolated` 默认禁网；仅在 OS 能力明确支持且配置显式允许时放开。
+   实现说明：Landlock ABI 4 的网络规则只覆盖 TCP bind/connect；为补齐默认禁网，网络关闭时还会安装一个仅拦截 `socket(AF_INET)` / `socket(AF_INET6)` 创建的窄 seccomp 过滤器，不限制 `AF_UNIX` 或常规文件/进程 syscall。该过滤器不是通用 seccomp allowlist/deny-list，其他 seccomp 加固仍作为后续事项。
 6. **后续加固**：seccomp deny-list、cgroup 资源统计与清理作为后续独立项，不在 P2 首版强制启用，避免破坏任意 CLI 工具兼容性。
 
 #### 6.3 能力预检与平台矩阵
 
 - 请求 `isolated` 时在启动阶段执行能力预检（Landlock ABI、进程组、rlimits、`no_new_privs`）；不满足最低要求时返回明确错误并拒绝启动。
+- 实现要求：默认 `network = false` 需要 Linux 6.7+（Landlock ABI 4）与可用 seccomp；显式 `network = true` 仍需要 Landlock ABI 3+（Linux 6.2+）文件系统隔离。`isolated` 为每个命令创建 0700 专用临时目录并覆盖 `TMPDIR`，完成后清理；`/proc` 仅授予受监督进程自身的 `/proc/self`。
 - 执行前再次检查策略可用性；运行期无法应用隔离层时返回结构化 `IsolationUnavailable` 错误，不降级执行。
 - P2 完整支持 Linux；macOS 和 Windows 上请求 `isolated` 时明确返回“不支持”，`process` 模式继续可用。
 - 文档必须说明 `isolated` 不是虚拟机或容器，不能防御内核漏洞和硬件侧信道。
@@ -338,6 +340,7 @@ writable_roots = []     # 默认为当前工作目录和专用临时目录
 - 实现 `isolated` 默认禁网及显式允许策略（受 OS 能力约束）。
 - 完善平台能力矩阵、配置校验、文档和 Linux 集成测试。
 - 验收：子进程无法写工作区外路径、无法读取敏感凭据目录、默认无法联网；所有命令入口均受策略约束；完整验收通过。
+- 实现状态（2026-12-30）：Linux Landlock 文件系统边界、`$HOME`/凭据路径拒绝、专用 `TMPDIR`、默认禁网、显式 `network = true`、Landlock ABI/seccomp 能力预检和集成测试已完成。
 
 ## 验证方式
 

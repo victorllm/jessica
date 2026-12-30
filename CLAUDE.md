@@ -44,7 +44,7 @@ Workspace 使用 `resolver = "2"`，成员 crate 如下：
 
 - `jessica-core` 不得依赖任何其他内部 crate，也不得引入 wasmtime、sqlx/rusqlite、HTTP 客户端等实现层重依赖。
 - `jessica-runtime`、`jessica-sandbox` 只依赖 `jessica-core`；`jessica-harness`、`jessica-providers`、`jessica-mcp` 可额外依赖 `jessica-observability` 的指标原语。
-- `libc` 仅允许 `jessica-harness` 的隔离模块直接依赖；Linux 进程组、rlimits 与 `no_new_privs` 实现不得扩散到其他 crate。`[command_isolation]` 与 `[tools.bash].sandbox` 可热重载；`isolated` 必须在装配和每次执行前预检，能力不足时 fail-closed，禁止静默降级为 `process`。
+- `libc` 仅允许 `jessica-harness` 的隔离模块直接依赖；Linux 进程组、rlimits、`no_new_privs`、Landlock 文件系统边界与默认禁网实现不得扩散到其他 crate。`[command_isolation]` 与 `[tools.bash].sandbox` 可热重载；`isolated` 必须在装配和每次执行前预检，能力不足时 fail-closed，禁止静默降级为 `process`。Landlock/seccomp 能力要求、`$HOME`/凭据路径拒绝、`writable_roots` 校验和专用 `TMPDIR` 约束见 ADR-0005 Slice 5。
 - `jessica-engine` 只依赖 `jessica-core`、`jessica-runtime`、`jessica-harness`、`jessica-memory` 和 `jessica-observability` 的指标原语；不得依赖 `jessica-cli`、`jessica-providers`、`jessica-tools`、`jessica-sandbox` 或日志订阅器。
 - `jessica-config` 是纯配置库，不依赖 engine/harness/providers/runtime/tools；配置到运行时类型的转换由 `jessica-app::config_map` 承担。
 - `jessica-mcp` 不依赖 `jessica-cli`、`jessica-app`、`jessica-tools`；它以中性 `McpToolDescriptor` 暴露工具。

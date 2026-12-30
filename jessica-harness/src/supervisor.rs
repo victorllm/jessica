@@ -401,7 +401,40 @@ async fn run_with_timeout(
     if let Some(directory) = &spec.current_dir {
         command.current_dir(directory);
     }
-    isolation::configure_command(&mut command, policy).map_err(|source| {
+    let mut prepared = if policy.is_isolated() {
+        let policy_for_prepare = policy.clone();
+        let working_dir = spec.current_dir.clone();
+        let mode = policy.mode;
+        let prepared = tokio::task::spawn_blocking(move || {
+            isolation::prepare_command(&policy_for_prepare, working_dir.as_deref())
+        })
+        .await
+        .map_err(|source| {
+            SupervisorError::IsolationUnavailable(IsolationUnavailable {
+                mode,
+                reason: format!("isolation preparation task failed: {source}"),
+            })
+        })?
+        .map_err(|source| match source.kind() {
+            std::io::ErrorKind::NotFound => SupervisorError::Spawn {
+                program: spec.program.clone(),
+                source,
+            },
+            _ => SupervisorError::IsolationUnavailable(IsolationUnavailable {
+                mode,
+                reason: format!("could not prepare command isolation: {source}"),
+            }),
+        })?;
+        Some(prepared)
+    } else {
+        None
+    };
+    if let Some(prepared) = &prepared
+        && let Some(temp_dir) = prepared.temp_dir()
+    {
+        command.env("TMPDIR", temp_dir);
+    }
+    isolation::configure_command(&mut command, policy, prepared.as_ref()).map_err(|source| {
         if policy.is_isolated() && isolation::is_isolation_setup_error(&source) {
             SupervisorError::IsolationUnavailable(IsolationUnavailable {
                 mode: policy.mode,
@@ -428,6 +461,9 @@ async fn run_with_timeout(
             }
         }
     })?;
+    if let Some(prepared) = prepared.as_mut() {
+        prepared.close_ruleset();
+    }
     let mut guard = ProcessTreeGuard::new(child.id(), policy.is_isolated());
     let stdout = child.stdout.take().ok_or_else(|| SupervisorError::Read {
         program: spec.program.clone(),
@@ -472,21 +508,28 @@ async fn run_with_timeout(
         }
     };
 
-    match completed {
+    let outcome = match completed {
         Some(result) => {
             guard.cleanup_after_exit().await;
             guard.disarm();
             result
         }
         None => {
-            guard.terminate(&mut child, &spec.program).await?;
+            let termination = guard.terminate(&mut child, &spec.program).await;
             guard.disarm();
-            Err(SupervisorError::Timeout {
-                program: spec.program.clone(),
-                timeout_ms: u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
-            })
+            match termination {
+                Ok(()) => Err(SupervisorError::Timeout {
+                    program: spec.program.clone(),
+                    timeout_ms: u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
+                }),
+                Err(error) => Err(error),
+            }
         }
+    };
+    if let Some(mut prepared) = prepared {
+        prepared.cleanup().await;
     }
+    outcome
 }
 
 /// Ensures isolated process groups are signalled even when the future is

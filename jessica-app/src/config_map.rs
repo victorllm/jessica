@@ -1,5 +1,7 @@
 //! Conversions from pure `jessica-config` sections into runtime-specific types.
 
+use std::path::Path;
+
 use jessica_config::{
     BudgetConfig, CommandIsolationMode, ContextConfig, DelegationConfig,
     ReliabilityConfig as CliReliabilityConfig, ResolvedCommandIsolation, ToolProfile, ToolsConfig,
@@ -80,16 +82,62 @@ pub fn catalog_profile(profile: ToolProfile) -> CatalogProfile {
 }
 
 /// Maps the resolved configuration policy into the harness isolation policy.
-pub fn command_isolation(config: &ResolvedCommandIsolation) -> IsolationPolicy {
+///
+/// Relative `writable_roots` resolve against the turn workspace `root`.
+pub fn command_isolation(config: &ResolvedCommandIsolation, root: &Path) -> IsolationPolicy {
     IsolationPolicy {
         mode: match config.mode {
             CommandIsolationMode::Process => IsolationMode::Process,
             CommandIsolationMode::Isolated => IsolationMode::Isolated,
         },
+        network: config.network,
         max_cpu_seconds: config.max_cpu_seconds,
         max_memory_bytes: config.max_memory_bytes,
         max_file_size_bytes: config.max_file_size_bytes,
         max_processes: config.max_processes,
         max_open_files: config.max_open_files,
+        writable_roots: config
+            .writable_roots
+            .iter()
+            .map(|path| {
+                if path.is_absolute() {
+                    path.clone()
+                } else {
+                    root.join(path)
+                }
+            })
+            .collect(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    #[test]
+    fn command_isolation_resolves_relative_writable_roots_against_workspace() {
+        let config = jessica_config::HarnessConfig::from_toml_str(
+            "[command_isolation]\n\
+             mode = \"isolated\"\n\
+             network = true\n\
+             writable_roots = [\"cache\", \"/var/tmp/jessica\"]\n",
+        )
+        .expect("isolation config must parse");
+
+        let policy = command_isolation(
+            &config.resolved_command_isolation(),
+            Path::new("/workspace/project"),
+        );
+
+        assert_eq!(policy.mode, IsolationMode::Isolated);
+        assert!(policy.network);
+        assert_eq!(
+            policy.writable_roots,
+            [
+                PathBuf::from("/workspace/project/cache"),
+                PathBuf::from("/var/tmp/jessica")
+            ]
+        );
     }
 }

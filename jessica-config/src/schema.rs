@@ -52,7 +52,7 @@ const DEFAULT_ISOLATION_MAX_FILE_SIZE_MB: u64 = 64;
 /// Linux applies `RLIMIT_NPROC` per real UID across all of the user's
 /// processes and threads, so the default is intentionally well above a typical
 /// desktop session's thread count. A tighter per-command-tree cap requires
-/// cgroup v2 and is deferred beyond Slice 4.
+/// cgroup v2 and is deferred to a later hardening task.
 const DEFAULT_ISOLATION_MAX_PROCESSES: u64 = 1024;
 /// Default open-file limit for one isolated command.
 const DEFAULT_ISOLATION_MAX_OPEN_FILES: u64 = 256;
@@ -291,6 +291,12 @@ pub enum CommandIsolationMode {
 pub struct CommandIsolationConfig {
     /// Shared isolation mode. Defaults to `process`.
     pub mode: CommandIsolationMode,
+    /// Whether `isolated` commands may access IP networking. Defaults to false.
+    ///
+    /// On Linux the default deny blocks TCP bind/connect and IP socket creation;
+    /// setting this to true explicitly disables those network restrictions while
+    /// keeping filesystem and resource isolation active.
+    pub network: bool,
     /// Maximum CPU time for one isolated command, in seconds. Must be positive.
     pub max_cpu_seconds: u64,
     /// Maximum address space for one isolated command, in MiB. Must be positive.
@@ -304,17 +310,26 @@ pub struct CommandIsolationConfig {
     pub max_processes: u64,
     /// Maximum open files available to an isolated command. Must be positive.
     pub max_open_files: u64,
+    /// Additional directories that `isolated` commands may write to.
+    ///
+    /// Relative paths resolve against the workspace root. The command's working
+    /// directory and a dedicated per-command temporary directory are always
+    /// writable. Entries must be non-empty directories without `.` or `..`
+    /// components; `$HOME` and credential directories are rejected at runtime.
+    pub writable_roots: Vec<PathBuf>,
 }
 
 impl Default for CommandIsolationConfig {
     fn default() -> Self {
         Self {
             mode: CommandIsolationMode::Process,
+            network: false,
             max_cpu_seconds: DEFAULT_ISOLATION_MAX_CPU_SECONDS,
             max_memory_mb: DEFAULT_ISOLATION_MAX_MEMORY_MB,
             max_file_size_mb: DEFAULT_ISOLATION_MAX_FILE_SIZE_MB,
             max_processes: DEFAULT_ISOLATION_MAX_PROCESSES,
             max_open_files: DEFAULT_ISOLATION_MAX_OPEN_FILES,
+            writable_roots: Vec::new(),
         }
     }
 }
@@ -343,6 +358,7 @@ impl CommandIsolationConfig {
                 "command_isolation.max_file_size_mb is too large to convert to bytes",
             ));
         }
+        validate_writable_roots(&self.writable_roots)?;
         Ok(())
     }
 
@@ -357,11 +373,13 @@ impl CommandIsolationConfig {
         };
         ResolvedCommandIsolation {
             mode,
+            network: self.network,
             max_cpu_seconds: self.max_cpu_seconds,
             max_memory_bytes: self.max_memory_mb.saturating_mul(1024 * 1024),
             max_file_size_bytes: self.max_file_size_mb.saturating_mul(1024 * 1024),
             max_processes: self.max_processes,
             max_open_files: self.max_open_files,
+            writable_roots: self.writable_roots.clone(),
         }
     }
 }
@@ -371,6 +389,8 @@ impl CommandIsolationConfig {
 pub struct ResolvedCommandIsolation {
     /// Effective shared isolation mode.
     pub mode: CommandIsolationMode,
+    /// Whether isolated commands may access IP networking.
+    pub network: bool,
     /// Effective CPU-time limit in seconds.
     pub max_cpu_seconds: u64,
     /// Effective address-space limit in bytes.
@@ -381,6 +401,38 @@ pub struct ResolvedCommandIsolation {
     pub max_processes: u64,
     /// Effective open-file limit.
     pub max_open_files: u64,
+    /// Additional writable roots, still relative to the workspace when configured
+    /// as relative paths.
+    pub writable_roots: Vec<PathBuf>,
+}
+
+/// Rejects writable-root entries that are empty, ambiguous, or filesystem roots.
+fn validate_writable_roots(roots: &[PathBuf]) -> Result<(), ConfigError> {
+    for root in roots {
+        if root.as_os_str().is_empty() {
+            return Err(invalid(
+                "command_isolation.writable_roots entries must not be empty",
+            ));
+        }
+        let mut has_normal = false;
+        for component in root.components() {
+            match component {
+                Component::Normal(_) => has_normal = true,
+                Component::RootDir => {}
+                Component::CurDir | Component::ParentDir | Component::Prefix(_) => {
+                    return Err(invalid(
+                        "command_isolation.writable_roots entries must not contain `.`, `..`, or platform prefixes",
+                    ));
+                }
+            }
+        }
+        if !has_normal {
+            return Err(invalid(
+                "command_isolation.writable_roots entries must name a non-root directory",
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Sandbox used to run the native `bash` tool.
@@ -2981,7 +3033,9 @@ mod tests {
              max_memory_mb = 128\n\
              max_file_size_mb = 32\n\
              max_processes = 12\n\
-             max_open_files = 48\n",
+             max_open_files = 48\n\
+             network = true\n\
+             writable_roots = [\"cache\", \"/var/tmp/jessica\"]\n",
         )
         .expect("a complete command isolation policy must parse");
         let resolved = config.resolved_command_isolation();
@@ -2991,6 +3045,11 @@ mod tests {
         assert_eq!(resolved.max_file_size_bytes, 32 * 1024 * 1024);
         assert_eq!(resolved.max_processes, 12);
         assert_eq!(resolved.max_open_files, 48);
+        assert!(resolved.network);
+        assert_eq!(
+            resolved.writable_roots,
+            [PathBuf::from("cache"), PathBuf::from("/var/tmp/jessica")]
+        );
 
         let bash_cannot_relax = HarnessConfig::from_toml_str(
             "[command_isolation]\nmode = \"isolated\"\n\
@@ -3021,9 +3080,19 @@ mod tests {
             );
         }
 
-        let unknown = HarnessConfig::from_toml_str("[command_isolation]\nnetwork = true\n")
+        for root in ["\"\"", "\"/\"", "\"../escape\"", "\"foo/../bar\"", "\".\""] {
+            let document = format!("[command_isolation]\nwritable_roots = [{root}]\n");
+            let error = HarnessConfig::from_toml_str(&document)
+                .expect_err("unsafe writable roots must be rejected");
+            assert!(
+                error.to_string().contains("writable_roots"),
+                "the error must name writable_roots: {error}"
+            );
+        }
+
+        let unknown = HarnessConfig::from_toml_str("[command_isolation]\nunsupported = true\n")
             .expect_err("unsupported isolation fields must fail closed");
-        assert!(unknown.to_string().contains("network"), "{unknown}");
+        assert!(unknown.to_string().contains("unsupported"), "{unknown}");
     }
 
     #[test]
@@ -3429,6 +3498,11 @@ mod tests {
         assert_eq!(json["command_isolation"]["max_cpu_seconds"], 10);
         assert_eq!(json["command_isolation"]["max_memory_mb"], 512);
         assert_eq!(json["command_isolation"]["max_open_files"], 256);
+        assert_eq!(json["command_isolation"]["network"], false);
+        assert_eq!(
+            json["command_isolation"]["writable_roots"],
+            serde_json::json!([])
+        );
     }
 
     #[test]

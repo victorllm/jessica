@@ -1323,9 +1323,16 @@ mod tests {
     #[tokio::test]
     async fn isolated_mode_applies_to_runtime_bash_commands() {
         let workspace = TempDir::new("isolated-bash");
-        let command = "test \"$(awk '/Max open files/ {print $4}' /proc/$$/limits)\" = 48 && printf isolated-ok";
+        let outside =
+            std::env::temp_dir().join(format!("jessica-runtime-outside-{}", std::process::id()));
+        let _ = std::fs::remove_file(&outside);
+        let command = format!(
+            "test \"$(awk '/Max open files/ {{print $4}}' /proc/$$/limits)\" = 48 && \
+             ! (printf x > '{}' 2>/dev/null) && printf isolated-ok",
+            outside.display()
+        );
         let provider = Arc::new(ScriptedProvider::new(vec![
-            bash_request("call_isolated", command),
+            bash_request("call_isolated", &command),
             done_text("isolated complete", 1),
         ]));
         let config = HarnessConfig::from_toml_str(
@@ -1358,6 +1365,59 @@ mod tests {
             tool_result.content.contains("isolated-ok"),
             "the isolated command must observe its rlimit: {}",
             tool_result.content
+        );
+        assert!(
+            !outside.exists(),
+            "runtime bash must not write outside the workspace"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn isolated_mode_honors_configured_writable_roots() {
+        let workspace = TempDir::new("isolated-roots-workspace");
+        let extra = TempDir::new("isolated-roots-extra");
+        let blocked = TempDir::new("isolated-roots-blocked");
+        let extra_file = extra.path().join("out.txt");
+        let blocked_file = blocked.path().join("out.txt");
+        let command = format!(
+            "printf extra > '{}' && ! (printf x > '{}' 2>/dev/null) && printf roots-ok",
+            extra_file.display(),
+            blocked_file.display()
+        );
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            bash_request("call_roots", &command),
+            done_text("roots complete", 1),
+        ]));
+        let config = HarnessConfig::from_toml_str(&format!(
+            "[profile]\ntrace = \"off\"\n\
+             [policy]\nallowed_tools = [\"bash\"]\n\
+             [tools.bash]\nenabled = true\n\
+             [command_isolation]\nmode = \"isolated\"\nwritable_roots = [\"{}\"]\n",
+            extra.path().display()
+        ))
+        .expect("writable-roots config must parse");
+        let runtime = runtime_at(
+            Arc::clone(&provider),
+            config,
+            workspace.path().to_path_buf(),
+        );
+
+        assert_eq!(
+            runtime
+                .run_turn("verify configured writable root".to_owned())
+                .await
+                .expect("the isolated turn must finish"),
+            SessionEndReason::Completed
+        );
+        assert_eq!(
+            std::fs::read_to_string(&extra_file)
+                .expect("the configured writable root must be writable"),
+            "extra"
+        );
+        assert!(
+            !blocked_file.exists(),
+            "an unconfigured root must remain unwritable"
         );
     }
 

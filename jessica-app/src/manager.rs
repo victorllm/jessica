@@ -35,7 +35,8 @@ pub async fn assemble_runtime_with_metrics(
     shutdown: Arc<ShutdownController>,
     metrics: MetricsRegistry,
 ) -> Result<(RuntimeAssembly, watch::Sender<Arc<HarnessConfig>>), AppError> {
-    let isolation = crate::config_map::command_isolation(&config.resolved_command_isolation());
+    let isolation =
+        crate::config_map::command_isolation(&config.resolved_command_isolation(), &root);
     isolation.preflight()?;
     let recorder = open_event_recorder(&config, &root).await?;
     let provider = build_provider_with_metrics(&config.reliability, Some(&metrics))?;
