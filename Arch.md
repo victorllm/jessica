@@ -244,6 +244,14 @@ jessica-core
 - `RuntimeManager` / `RuntimeAssembly` 持有 registry 并暴露 `metrics_snapshot()`；journal、ACP 会话/prompt、skills、MCP、provider、命令/sensor/acceptance 通过显式句柄记录首批指标。`EngineBuilder::metrics` 是只增不改的注入入口，不改变 A 级 turn 契约。
 - `[metrics] export = "none" | "file"` 控制 CLI 可选 JSON 文件导出；`file` 模式周期原子写入并在退出时写最终快照，路径相对工作区解析。`[metrics]` 为启动期配置，变更会拒绝重载；ACP 协议不新增消息、不写 stdout。
 
+### 3.5 依赖与供应链审计（ADR-0005）
+
+- 根目录 `deny.toml` 是依赖审计策略：advisories 拒绝漏洞、unsound、unmaintained 和 yanked 版本；licenses 使用人工复核的宽松许可证 allowlist；bans 禁止外部通配依赖、未经复核的重复版本和指定禁用 crate；sources 只允许 crates.io。
+- 所有 workspace 内部 crate 显式标记 `publish = false`；`licenses.private.ignore = true` 只豁免内部 crate，不豁免第三方依赖。`allow-wildcard-paths = true` 只允许内部 path 依赖，不放开外部版本通配。
+- 2026-12-30 基线审计已将 wasmtime 系列升级到 50.0.5、serde 1.0.230、serde_json 1.0.157、pin-project-lite 0.2.19、url 2.5.9、curve25519-dalek 4.1.4，当前没有 advisory ignore；`bans.skip` 仅保留 9 个经复核的上游重复版本基线，每条带 owner 和复核日期。
+- CI 的 `audit` job 下载固定版本 `cargo-deny` 0.22.3 二进制、校验 SHA-256 后执行 `cargo deny --locked check all --show-stats`；本地命令为 `cargo deny --locked check all`。
+- 新增第三方 crate 或删除/延长基线例外，必须同步修改 `deny.toml`、审批记录和本 ADR 的实施状态。
+
 ---
 
 ## 4. `jessica-core`：冻结契约层
@@ -820,6 +828,7 @@ CLI 仍是进程级组合根，但一轮生命周期全部委托 engine。
 ```bash
 cargo tree -p jessica-engine --edges normal
 cargo run -p xtask -- check-boundaries --locked
+cargo deny --locked check all
 cargo run -p jessica-engine --example governed_turn
 ```
 
@@ -1541,6 +1550,7 @@ cargo clippy -p <crate> -- -D warnings
 | 配置与热加载 | `jessica-config/src/{schema,error,watch,defaults}.rs` |
 | 日志订阅器与脱敏 | `jessica-observability/src/logging/{mod,format,redact,writer}.rs`；`jessica-cli/src/logging.rs` |
 | 运行指标与导出 | `jessica-observability/src/metrics.rs`；`jessica-cli/src/metrics.rs` |
+| 依赖审计 | `deny.toml`；`.github/workflows/ci.yml` 的 `audit` job |
 | 工具目录与 descriptor | `jessica-engine/src/tooling.rs`（descriptor/catalog）；`jessica-app/src/tools/{mod,catalog,descriptor,runner}.rs`（候选装配）；`jessica-cli/src/tools.rs`（命令输出） |
 | CLI 审批门与 `policy simulate` | `jessica-app/src/{governance,approval}.rs`；`jessica-cli/src/policy_command.rs` |
 | 子 Agent 工厂 | `jessica-app/src/delegation.rs` |

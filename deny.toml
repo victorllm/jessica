@@ -1,0 +1,81 @@
+# Dependency audit policy for Jessica (ADR-0005).
+#
+# Enforced in CI by a pinned cargo-deny release. The committed Cargo.lock is the
+# audit target; run locally with `cargo deny check`.
+#
+# Exceptions in `[advisories].ignore` and `[bans].skip` are reviewed baseline
+# entries. Every new exception must include an owner, reason, and review/expiry
+# date; remove or renew it at review time.
+
+[graph]
+targets = [
+    "x86_64-unknown-linux-gnu",
+    "aarch64-unknown-linux-gnu",
+    "x86_64-unknown-linux-musl",
+    "aarch64-unknown-linux-musl",
+    "x86_64-apple-darwin",
+    "aarch64-apple-darwin",
+    "x86_64-pc-windows-msvc",
+]
+all-features = true
+
+[advisories]
+# Vulnerability and unmaintained/unsound advisories are denied by default.
+unmaintained = "all"
+unsound = "all"
+yanked = "deny"
+# Baseline exceptions must be documented with reason and expiry date.
+ignore = []
+
+[bans]
+multiple-versions = "deny"
+wildcards = "deny"
+# Internal workspace path dependencies are not external wildcard requirements.
+allow-wildcard-paths = true
+deny = [
+    { crate = "openssl", use-instead = "rustls" },
+    { crate = "openssl-sys", use-instead = "rustls" },
+    { crate = "git2", use-instead = "git CLI" },
+    { crate = "gix", use-instead = "git CLI" },
+    "libssh2-sys",
+]
+# Reviewed duplicate-version baseline (2026-12-30). New duplicates fail CI.
+# Each entry is tied to the upstream stack that still pins the older version;
+# re-evaluate when those dependencies are upgraded.
+skip = [
+    { crate = "base64@0.22.1", reason = "owner: Jessica maintainers; review by 2027-06-30; reqwest 0.12 uses 0.22 while hyper-util uses 0.23" },
+    { crate = "cpufeatures@0.2.17", reason = "owner: Jessica maintainers; review by 2027-06-30; curve25519-dalek/ring stack still uses 0.2" },
+    { crate = "getrandom@0.2.17", reason = "owner: Jessica maintainers; review by 2027-06-30; ring 0.17 still uses getrandom 0.2" },
+    { crate = "hashbrown@0.16.1", reason = "owner: Jessica maintainers; review by 2027-06-30; gimli 0.33 still uses hashbrown 0.16" },
+    { crate = "syn@2.0.119", reason = "owner: Jessica maintainers; review by 2027-06-30; proc-macro ecosystem still mixes syn 2 and 3" },
+    { crate = "thiserror@1.0.69", reason = "owner: Jessica maintainers; review by 2027-06-30; witx 0.9.1 still uses thiserror 1" },
+    { crate = "thiserror-impl@1.0.69", reason = "owner: Jessica maintainers; review by 2027-06-30; follows thiserror 1" },
+    { crate = "windows-sys@0.52.0", reason = "owner: Jessica maintainers; review by 2027-06-30; ring 0.17 still uses windows-sys 0.52" },
+    { crate = "winnow@0.7.15", reason = "owner: Jessica maintainers; review by 2027-06-30; toml_parser still pins winnow 0.7" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+
+[licenses]
+confidence-threshold = 0.93
+# Reviewed permissive allowlist for the current workspace graph.
+allow = [
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "BSL-1.0",
+    "CDLA-Permissive-2.0",
+    "ISC",
+    "MIT",
+    "Unicode-3.0",
+    "Unlicense",
+    "Zlib",
+]
+
+# Workspace crates are explicitly unpublished (publish = false); their own
+# license metadata is out of scope, while all third-party crates remain checked.
+[licenses.private]
+ignore = true

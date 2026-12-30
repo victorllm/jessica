@@ -33,10 +33,31 @@ cargo fmt --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace --locked
 cargo run -p xtask -- check-boundaries --locked
+cargo deny --locked check all
 sh -n install.sh
 ```
 
 The workflow is defined in `.github/workflows/ci.yml` and uses no secrets.
+`cargo deny` requires a local `cargo-deny` installation (CI installs the pinned
+release binary with a SHA-256 check).
+
+## Dependency audit
+
+`deny.toml` is the dependency audit policy:
+
+- **Advisories**: vulnerabilities, unsound crates, unmaintained crates, and
+  yanked versions are denied. There are currently no advisory exceptions;
+  future exceptions must record an owner, reason, and review/expiry date.
+- **Licenses**: third-party crates must match the reviewed permissive allowlist.
+  Workspace crates are explicitly `publish = false` and excluded from the
+  private-license check; this does not exempt third-party dependencies.
+- **Bans**: external wildcard dependencies are denied, while internal workspace
+  path dependencies are allowed via `allow-wildcard-paths`; duplicate versions
+  are denied except for the documented upstream baseline in `bans.skip`.
+- **Sources**: only crates.io is allowed.
+
+CI runs the pinned `cargo-deny` `0.22.3` Linux binary after verifying its
+SHA-256 and invokes `cargo deny --locked check all --show-stats`.
 
 ## Logging
 

@@ -2,6 +2,7 @@
 name = "jessica-cli"
 version.workspace = true
 edition = "2024"
+publish = false
 
 # Task 7.0b: the installed command is `jessica`. The package name stays
 # `jessica-cli` so existing `-p jessica-cli` build/test commands keep working.

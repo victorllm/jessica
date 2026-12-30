@@ -2,6 +2,7 @@
 name = "jessica-observability"
 version.workspace = true
 edition = "2024"
+publish = false
 
 [features]
 default = []

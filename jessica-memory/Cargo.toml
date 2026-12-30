@@ -2,6 +2,7 @@
 name = "jessica-memory"
 version.workspace = true
 edition = "2024"
+publish = false
 
 [dependencies]
 jessica-core = { path = "../jessica-core" }
