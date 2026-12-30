@@ -3,7 +3,7 @@
 - **状态**：Accepted（已实施，2026-12-29）
 - **日期**：2026-12-29
 - **决策者**：Jessica maintainers
-- **相关文档**：`Arch.md`、`CLAUDE.md`、`docs/archive/arch-eval-2026-12-29.md`、`docs/adr/0001-separate-control-and-observation-planes.md`、`docs/adr/0002-persistence-batching-and-backpressure.md`
+- **相关文档**：`docs/Arch.md`、`CLAUDE.md`、`docs/archive/arch-eval-2026-12-29.md`、`docs/adr/0001-separate-control-and-observation-planes.md`、`docs/adr/0002-persistence-batching-and-backpressure.md`
 - **实施顺序**：事件信封与版本规则 → Trace v5 与未知事件保留 → 领域事件拆分 → 技能任务事件流 → 冻结范围收紧与兼容清理
 
 ## 背景
@@ -376,7 +376,7 @@ skill.job.reclaimed
 4. **Slice 4：技能任务事件流**  
    增加 `skill_job_events`、`skill_job_sources`，将 `skill_jobs` 改为投影；每个状态转换单事务写入事件 + 投影；增加 `rebuild_from_events` 和一致性校验；worker 的 claim/complete/fail/reclaim 全部事件化，skill 写入与完成尽量同事务；若采用 outbox，增加 turn close 时的 `SkillJobRequested` 意图和 dispatcher。
 5. **Slice 5：收窄冻结范围与清理**  
-   更新 `CLAUDE.md`、`Arch.md` 和 ADR，明确 A/B/C 级冻结范围；提供 `EventRegistry` 注册 API 和契约测试；标记 `AgentEvent` 领域变体为 deprecated；删除中心枚举匹配，补充“新增领域事件无需修改 core/engine”的回归测试。
+   更新 `CLAUDE.md`、`docs/Arch.md` 和 ADR，明确 A/B/C 级冻结范围；提供 `EventRegistry` 注册 API 和契约测试；标记 `AgentEvent` 领域变体为 deprecated；删除中心枚举匹配，补充“新增领域事件无需修改 core/engine”的回归测试。
 
 ## 验证方式
 
@@ -427,7 +427,7 @@ Slice 1–5 已按上述顺序落地，主要实现如下：
    - CLI worker 通过 `SkillJobQueue::attempt_failed` 记录每次失败尝试，`StoreSkillSink` 记录 `skill.job.skill_written` 并保留幂等重试；`store.complete` 读取最新 skill digest。
    - **Outbox 决议**：本阶段不实现 `events.db` post-turn outbox。技能入队保持 fail-open/至少一次语义，依赖确定性 `job_key` 去重；turn trace 与 skills.db 的边界已在代码与文档中显式声明。若未来要求“轮次提交必然留下入队意图”，应新增 outbox 并在 `turn_ended` 同事务写入意图。
 5. **Slice 5 — 冻结范围与兼容清理**
-   - `CLAUDE.md` 与 `Arch.md` 更新为 A/B/C 分级冻结策略；`AgentEvent` 领域变体标记 deprecated，仅作兼容解码。
+   - `CLAUDE.md` 与 `docs/Arch.md` 更新为 A/B/C 分级冻结策略；`AgentEvent` 领域变体标记 deprecated，仅作兼容解码。
    - 新增事件注册表契约测试：测试域事件经 `EventRegistry` 注册、经通用 `EventEnvelope` 路径持久化、经 trace verify/export 保留，无需修改 `RuntimeEvent` 或 journal 中心匹配。
    - 完整验收通过：`cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`、`cargo tree -p jessica-engine --edges normal`、`cargo run -p jessica-engine --example governed_turn`。
 

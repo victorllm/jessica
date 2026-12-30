@@ -1,6 +1,6 @@
 //! Detached Ed25519 signatures over trace and bundle digests.
 //!
-//! The signature contract is documented in `Arch.md` section 20. This module
+//! The signature contract is documented in `docs/Arch.md` section 20. This module
 //! owns key files, the canonical signing message, signature envelopes, and
 //! the trust store. It never writes a private key into a trace, bundle, log,
 //! or error message.

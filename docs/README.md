@@ -1,16 +1,16 @@
 # Jessica 文档索引
 
-本目录保存架构决策记录（ADR）和历史归档文档。当前实现以仓库根目录的文档为准。
+本目录保存当前架构、计划与变更文档、架构决策记录（ADR）以及历史归档文档；仓库根目录保留 `README.md` 与 `CLAUDE.md` 作为入口。
 
 ## 当前文档（canonical）
 
 | 文档 | 用途 |
 | --- | --- |
 | [`README.md`](../README.md) | 使用说明、配置、CLI/ACP 行为与已知限制 |
-| [`Arch.md`](../Arch.md) | 当前实现架构、运行时数据流、依赖边界与证据模型 |
+| [`Arch.md`](Arch.md) | 当前实现架构、运行时数据流、依赖边界与证据模型 |
 | [`CLAUDE.md`](../CLAUDE.md) | 跨会话工程约束、依赖规则与冻结策略 |
-| [`PLAN.md`](../PLAN.md) | 任务清单、阶段记录与发布记录 |
-| [`CHANGELOG.md`](../CHANGELOG.md) | 版本变更说明 |
+| [`PLAN.md`](PLAN.md) | 任务清单、阶段记录与发布记录 |
+| [`CHANGELOG.md`](CHANGELOG.md) | 版本变更说明 |
 | [`docs/adr/`](adr/) | 架构决策记录（ADR-0001–ADR-0005） |
 
 ## 历史归档

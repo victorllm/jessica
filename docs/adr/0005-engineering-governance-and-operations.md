@@ -3,7 +3,7 @@
 - **状态**：Accepted
 - **日期**：2026-12-29
 - **决策者**：Jessica maintainers
-- **相关文档**：`Arch.md`、`CLAUDE.md`、`docs/adr/0003-narrow-freeze-scope-and-event-contract-decoupling.md`、`docs/adr/0004-library-ize-cli-domain-capabilities.md`
+- **相关文档**：`docs/Arch.md`、`CLAUDE.md`、`docs/adr/0003-narrow-freeze-scope-and-event-contract-decoupling.md`、`docs/adr/0004-library-ize-cli-domain-capabilities.md`
 - **实施顺序**：自动依赖边界检查 → 日志订阅器 → 运行指标 → 依赖审计 → OS 隔离基础 → OS 隔离文件系统与网络
 - **实现状态**：Slice 0–5 已完成（2026-12-30）
 
@@ -300,7 +300,7 @@ writable_roots = []     # 默认为当前工作目录和专用临时目录
 - 新增非发布 workspace 成员 `xtask` 和根目录 `architecture.toml`。
 - 实现基于 `cargo metadata --locked` 的内部依赖白名单、外部重依赖归属和 workspace 继承检查。
 - 增加 CI `architecture` job；替换或收编现有字符串边界测试。
-- 更新 `README.md` / `Arch.md` 中的本地验收命令。
+- 更新 `README.md` / `docs/Arch.md` 中的本地验收命令。
 - 验收：本地与 CI 可运行；人为新增反向依赖、未继承外部依赖或越权重依赖均被准确拒绝；不增加运行时依赖。
 
 ### Slice 1：日志订阅器

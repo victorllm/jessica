@@ -3,7 +3,7 @@
 - **状态**：Accepted
 - **日期**：2026-12-29
 - **决策者**：Jessica maintainers
-- **相关文档**：`Arch.md`、`CLAUDE.md`、`docs/archive/arch-eval-2026-12-29.md`、`docs/adr/0003-narrow-freeze-scope-and-event-contract-decoupling.md`
+- **相关文档**：`docs/Arch.md`、`CLAUDE.md`、`docs/archive/arch-eval-2026-12-29.md`、`docs/adr/0003-narrow-freeze-scope-and-event-contract-decoupling.md`
 - **实现顺序**：边界准备与错误解耦 → `jessica-config` → `jessica-mcp` → `jessica-evidence` → `jessica-app` 与 `jessica-acp` → CLI 壳与长函数收尾
 - **实现状态**：Slice 0–5 已完成（2026-12-29）
 
@@ -506,7 +506,7 @@ Slice 0–5 已按本 ADR 的顺序实施：
    - `main.rs` 拆为 `main`、`args`、`dispatch`、`repl`、`error` 等模块；`main` 只保留进程入口与退出码。
    - `data_lifecycle::forget_session` 与 `run_prune` 拆为校验、计划、逐 store 状态、操作收据和渲染辅助函数。
    - `jessica-cli` 不再直接依赖 `agent-client-protocol`、`toml`、`ed25519-dalek`、`getrandom`、`jessica-providers`、`jessica-tools`、`jessica-sandbox` 或 `jessica-mcp`；实现性依赖由对应库 crate 承担。
-   - 更新 `CLAUDE.md`、`Arch.md` 与 ADR-0004 的架构与依赖说明。
+   - 更新 `CLAUDE.md`、`docs/Arch.md` 与 ADR-0004 的架构与依赖说明。
 
 已完成的已知边界：`jessica-evidence` 的 `trace_*` 模块仍保留命令入口辅助函数（含面向现有 CLI 的文本渲染 helper），核心 verifier/replay/report API 可独立调用；后续可继续把最后的命令入口渲染彻底移回 `jessica-cli`。`jessica-acp/src/server.rs` 仍是协议服务主体，会话/索引/事件/终端/选项已分模块。
 
