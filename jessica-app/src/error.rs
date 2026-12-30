@@ -35,6 +35,9 @@ pub enum AppError {
     /// The delegation executor could not be assembled.
     #[error("delegation setup failed: {0}")]
     Delegation(#[from] jessica_runtime::DelegationError),
+    /// Command isolation requested by configuration cannot be enforced.
+    #[error("command isolation setup failed: {0}")]
+    CommandIsolationUnavailable(#[from] jessica_harness::IsolationUnavailable),
     /// Recorded session state could not be recovered.
     #[error("failed to recover session state: {0}")]
     Recovery(#[from] jessica_runtime::RecoveryError),

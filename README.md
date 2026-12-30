@@ -119,6 +119,7 @@ interval_secs = 60
 Metric names follow `jessica_<subsystem>_<metric>[_unit]`, for example
 `jessica_journal_commits_total`, `jessica_acp_prompts_total`,
 `jessica_provider_retries_total`, and `jessica_command_duration_ms`.
+Command preflight rejections increment `jessica_sandbox_denials_total`.
 
 ## Embedding `jessica-engine`
 
@@ -518,7 +519,7 @@ max_args_bytes = 65536
 
 [tools.bash]
 enabled = false           # code default; install.sh opts in for new installs
-sandbox = "process"       # only supported value in this build
+sandbox = "process"       # process | isolated; isolated raises the shared policy
 timeout_ms = 10000        # cannot exceed bash's internal 10 s deadline
 
 [tools.command]
@@ -741,8 +742,8 @@ structured diagnostic. `--tool <name> --args '<json>'` and the `--tool=...` /
   byte counts and truncation flags. Only spawn, timeout, and I/O failures set
   `is_error = true`. Executions use the Phase 9.2 supervisor: empty inherited
   environment, credential filtering, one deadline, and per-stream output
-  caps. `exec` requires policy and ACP approval; unlike `bash` it has no
-  separate enable gate.
+  caps, plus the configured command isolation policy. `exec` requires policy
+  and ACP approval; unlike `bash` it has no separate enable gate.
 - `edit_file` accepts `{path, old, new, expected_occurrences?}` and performs a
   **literal** replacement (no regex). `old` must occur exactly the expected
   number of times: one occurrence succeeds without `expected_occurrences`,
@@ -811,7 +812,8 @@ max_terminals_per_session = 4
 
 - `local` runs the command inside the Jessica process through the supervisor:
   cleared environment, credential filtering, one deadline, bounded output, and
-  `kill_on_drop`. This is the strict-isolation option.
+  the configured isolation policy. Use `[command_isolation] mode = "isolated"`
+  (or `[tools.bash] sandbox = "isolated"`) when OS isolation is required.
 - `acp` runs the command through the ACP client's `terminal/create`,
   `terminal/wait_for_exit`, `terminal/output`, `terminal/kill`, and
   `terminal/release` methods. The client owns the process and environment.
@@ -834,8 +836,10 @@ stdout and stderr separate.
 The ACP backend executes on the client side. It inherits the client's launch
 environment, not Jessica's filtered environment; if that launch environment
 contains credentials, the command can read them. Use `backend = "local"` when
-strict environment isolation matters. Cancelling a prompt, closing or deleting
-a session, and process shutdown kill and release every tracked terminal.
+strict environment or OS isolation matters; `command_isolation.mode =
+"isolated"` rejects an external command backend instead of letting it bypass
+the Linux process/rlimit boundary. Cancelling a prompt, closing or deleting a
+session, and process shutdown kill and release every tracked terminal.
 Delegated child agents always use the local backend.
 
 ### WASM tool manifests
@@ -894,19 +898,60 @@ time and filtered again at execution time. Provider keys and Jessica host
 credentials therefore never reach a command, sensor, or acceptance process.
 
 The deadline covers spawning, reading both pipes, and waiting for exit. A
-timeout fails the tool or check instead of hanging the turn; only the direct
-child is killed on drop. This build provides no process-group guarantee, so a
-grandchild started by a command can survive a timeout or cancellation, and it
-applies no resource limits. Process-group `SIGTERM`→`SIGKILL` cleanup and
-rlimits belong to Task 9.3b and are not enabled here; adding `enabled = true`
-does not change that boundary.
+timeout fails the tool or check instead of hanging the turn. The default
+`process` mode keeps the compatibility behavior: it kills only the direct child
+and applies no rlimits. It is **not** a security sandbox.
+
+### Command isolation
+
+OS isolation is explicit opt-in and fail-closed:
+
+```toml
+[command_isolation]
+mode = "process"        # process | isolated; default is process
+max_cpu_seconds = 10
+max_memory_mb = 512
+max_file_size_mb = 64
+max_processes = 1024
+max_open_files = 256
+```
+
+`mode = "isolated"` (or `[tools.bash] sandbox = "isolated"`) is enforced by
+the shared `IsolationPolicy` on every local command path: `bash`, `exec`, git
+tools, the command sensor, acceptance checks, and delegated child commands.
+`[tools.bash] sandbox = "isolated"` raises the shared effective mode to
+`isolated`; a `process` bash setting can never relax a globally isolated
+policy. `container` is rejected by configuration loading.
+
+On Linux, `isolated` runs each command in a fresh session/process group and
+sets `RLIMIT_CPU`, `RLIMIT_AS`, `RLIMIT_FSIZE`, `RLIMIT_NOFILE`,
+`RLIMIT_NPROC`, `RLIMIT_CORE = 0`, `PR_SET_NO_NEW_PRIVS`, and a parent-death
+signal. Timeout, cancellation, drop, and normal completion clean remaining
+process-group members with `SIGTERM`, a short grace period, then `SIGKILL`.
+Linux enforces `RLIMIT_NPROC` per real UID across the user's processes and
+threads, not per command tree; cgroup-based per-tree accounting is deferred.
+
+Before a turn is assembled and again before each command, preflight verifies
+the kernel prerequisites. If the platform or host cannot enforce the requested
+policy, Jessica returns a structured `IsolationUnavailable` error and does not
+spawn the command or silently fall back to `process`. Because ACP client
+terminals run outside Jessica's OS boundary, `isolated` mode rejects an
+external command backend and requires local execution.
+
+The effective mode and failure kind are emitted as structured `tracing` fields
+(`isolation_mode`, `error_kind`, `timeout_ms`) without command arguments or
+environment values, and preflight rejections increment
+`jessica_sandbox_denials_total`. The A-level trace schema is unchanged; no
+isolation metadata is inserted into `AgentEvent` or `TracePayload`. Slice 5 adds
+Landlock filesystem boundaries and default network denial; `isolated` is not a
+VM or container and does not defend against kernel vulnerabilities.
 
 Policy is not a complete security boundary for `bash` or `exec`. Jessica does
 not parse command strings, and `exec` deliberately accepts an arbitrary
 program path plus argument array, so `policy.allowed_tools` can only permit or
-block the tool as a whole. Real isolation depends on the execution sandbox;
-until process-group handling and rlimits land, run either tool only in trusted
-workspaces.
+block the tool as a whole. In `process` mode run either tool only in trusted
+workspaces; in `isolated` mode the Linux process/rlimit boundary applies, while
+filesystem and network boundaries remain Slice 5 work.
 
 Output beyond `max_output_bytes` per stream is truncated with a notice that
 records the original byte count. The rendered `bash`, `exec`, and git results
@@ -917,17 +962,16 @@ large command output cannot trip `ResultSizeGuard` or turn into
 keeps its exit code; only spawn, timeout, read, and wait failures are supervisor
 errors.
 
-`[tools.supervisor]` is rebuilt for each turn, so changes apply to the next turn
-and never to an already running child. Delegated child `bash` and `exec` use
-the same resolved supervisor settings: the environment allowlist, the
-per-tool deadlines, and the per-stream output caps. Child `exec` runs through
-the same `HarnessCommandRunner` path as native `exec`, and every child result
-passes through the parent turn's result manager, so an oversized child result
-becomes a workspace artifact with a bounded preview. Each child tool call is
-still bounded by the fixed 5-second child tool timeout in addition to the
-configured deadline. Process-group termination and rlimits remain deferred to
-Task 9.3b, so a child command that spawns descendants can still leave them
-behind exactly as native `bash` can. See `PLAN.md` for the Deferred list.
+`[tools.supervisor]` and `[command_isolation]` are rebuilt for each turn, so
+changes apply to the next turn and never to an already running child. Delegated
+child `bash` and `exec` use the same resolved supervisor settings and isolation
+policy: the environment allowlist, per-tool deadlines, per-stream output caps,
+and process-group/rlimit enforcement. Child `exec` runs through the same
+`HarnessCommandRunner` path as native `exec`, and every child result passes
+through the parent turn's result manager, so an oversized child result becomes
+a workspace artifact with a bounded preview. Each child tool call is still
+bounded by the fixed 5-second child tool timeout in addition to the configured
+deadline.
 
 ```bash
 jessica --config ~/.jessica/harness.toml tools list
@@ -979,10 +1023,11 @@ records the child as `cancelled` before the parent session end. A dropped child
 is never recorded as `completed`.
 
 Child `bash` and `exec` use the resolved supervisor settings described above,
-including the environment allowlist, deadlines, and output caps. Every child
-tool result passes through the parent turn's result manager, so oversized
-output becomes a workspace artifact with a bounded preview. The child transcript
-is trace-only and linked to the parent `delegate_task` call; see
+including the environment allowlist, deadlines, output caps, and shared command
+isolation policy. Every child tool result passes through the parent turn's
+result manager, so oversized output becomes a workspace artifact with a bounded
+preview. The child transcript is trace-only and linked to the parent
+`delegate_task` call; see
 [Trace verification and digests](#trace-verification-and-digests).
 
 ### Result manager and artifacts

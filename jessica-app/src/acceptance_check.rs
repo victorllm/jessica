@@ -7,7 +7,8 @@ use async_trait::async_trait;
 use jessica_core::acceptance::{AcceptanceCheck, AcceptanceContext, AcceptanceResult};
 use jessica_harness::{
     CapturedStream, CommandMetrics, CommandSpec, DEFAULT_COMMAND_TIMEOUT, DEFAULT_OUTPUT_LIMIT,
-    SupervisedOutput, SupervisorError, cap_rendered_output_with_total, run_supervised,
+    IsolationPolicy, SupervisedOutput, SupervisorError, cap_rendered_output_with_total,
+    run_supervised_with_policy,
 };
 
 use jessica_config::ResolvedSupervisor;
@@ -31,6 +32,7 @@ pub struct CommandAcceptanceCheck {
     timeout: Duration,
     output_limit: usize,
     metrics: Option<CommandMetrics>,
+    isolation: IsolationPolicy,
 }
 
 impl CommandAcceptanceCheck {
@@ -50,12 +52,19 @@ impl CommandAcceptanceCheck {
             timeout: DEFAULT_COMMAND_TIMEOUT,
             output_limit: DEFAULT_OUTPUT_LIMIT,
             metrics: None,
+            isolation: IsolationPolicy::process(),
         }
     }
 
     /// Attaches command execution metrics.
     pub fn with_metrics(mut self, metrics: CommandMetrics) -> Self {
         self.metrics = Some(metrics);
+        self
+    }
+
+    /// Applies an explicit command isolation policy to the acceptance command.
+    pub fn with_isolation(mut self, isolation: IsolationPolicy) -> Self {
+        self.isolation = isolation;
         self
     }
 
@@ -84,7 +93,7 @@ impl AcceptanceCheck for CommandAcceptanceCheck {
         };
 
         let started = std::time::Instant::now();
-        let result = run_supervised(&spec, self.timeout).await;
+        let result = run_supervised_with_policy(&spec, self.timeout, &self.isolation).await;
         if let Some(metrics) = &self.metrics {
             metrics.record_result(&result, started.elapsed());
         }
@@ -109,6 +118,10 @@ impl AcceptanceCheck for CommandAcceptanceCheck {
             }
             Err(SupervisorError::Timeout { timeout_ms, .. }) => AcceptanceResult::fail(format!(
                 "acceptance command `{}` timed out after {timeout_ms} ms and was terminated",
+                self.program
+            )),
+            Err(SupervisorError::IsolationUnavailable(error)) => AcceptanceResult::fail(format!(
+                "acceptance command `{}` was not started: {error}",
                 self.program
             )),
             Err(error) => AcceptanceResult::fail(format!(
@@ -250,6 +263,21 @@ mod tests {
         assert!(
             result.feedback.contains('9'),
             "the exit code must survive truncation: {}",
+            result.feedback
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn isolated_policy_applies_to_acceptance_commands() {
+        let check = check("test \"$(ulimit -n)\" = 48")
+            .with_isolation(IsolationPolicy::isolated().with_max_open_files(48));
+
+        let result = run(&check).await;
+
+        assert!(
+            result.passed,
+            "isolated acceptance failed: {}",
             result.feedback
         );
     }

@@ -585,7 +585,7 @@ path = "$home_toml/skills.db"
 # profile still excludes it.
 [tools.bash]
 enabled = true
-sandbox = "process"
+sandbox = "process"   # process | isolated; isolated enables OS isolation
 
 # "auto" uses the ACP client terminal when the client advertises terminal
 # support, and the local supervisor otherwise. Use "local" for strict local

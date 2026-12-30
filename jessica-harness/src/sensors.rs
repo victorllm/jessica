@@ -7,9 +7,11 @@ use std::time::Duration;
 use async_trait::async_trait;
 use jessica_core::sensor::{Sensor, SensorContext, SensorResult};
 
+use crate::isolation::IsolationPolicy;
 use crate::supervisor::{
     CapturedStream, CommandMetrics, CommandSpec, DEFAULT_COMMAND_TIMEOUT, DEFAULT_OUTPUT_LIMIT,
-    SupervisedOutput, cap_rendered_output, cap_rendered_output_with_total, run_supervised,
+    SupervisedOutput, cap_rendered_output, cap_rendered_output_with_total,
+    run_supervised_with_policy,
 };
 
 /// One sensor's named result within a [`SensorReport`].
@@ -107,6 +109,7 @@ pub struct CommandSensor {
     timeout: Duration,
     output_limit: usize,
     metrics: Option<CommandMetrics>,
+    isolation: IsolationPolicy,
 }
 
 impl CommandSensor {
@@ -124,6 +127,7 @@ impl CommandSensor {
             timeout: DEFAULT_COMMAND_TIMEOUT,
             output_limit: DEFAULT_OUTPUT_LIMIT,
             metrics: None,
+            isolation: IsolationPolicy::process(),
         }
     }
 
@@ -169,6 +173,12 @@ impl CommandSensor {
         self
     }
 
+    /// Applies an explicit command isolation policy to the sensor command.
+    pub fn with_isolation(mut self, isolation: IsolationPolicy) -> Self {
+        self.isolation = isolation;
+        self
+    }
+
     /// Adds environment variable names on top of the supervisor defaults.
     ///
     /// Credential-bearing names are always filtered, even when listed here.
@@ -198,7 +208,7 @@ impl Sensor for CommandSensor {
         };
 
         let started = std::time::Instant::now();
-        let result = run_supervised(&spec, self.timeout).await;
+        let result = run_supervised_with_policy(&spec, self.timeout, &self.isolation).await;
         if let Some(metrics) = &self.metrics {
             metrics.record_result(&result, started.elapsed());
         }

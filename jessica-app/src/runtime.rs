@@ -1319,6 +1319,100 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn isolated_mode_applies_to_runtime_bash_commands() {
+        let workspace = TempDir::new("isolated-bash");
+        let command = "test \"$(awk '/Max open files/ {print $4}' /proc/$$/limits)\" = 48 && printf isolated-ok";
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            bash_request("call_isolated", command),
+            done_text("isolated complete", 1),
+        ]));
+        let config = HarnessConfig::from_toml_str(
+            "[profile]\ntrace = \"off\"\n\
+             [policy]\nallowed_tools = [\"bash\"]\n\
+             [tools.bash]\nenabled = true\n\
+             [command_isolation]\nmode = \"isolated\"\nmax_open_files = 48\n",
+        )
+        .expect("isolated bash config must parse");
+        let runtime = runtime_at(
+            Arc::clone(&provider),
+            config,
+            workspace.path().to_path_buf(),
+        );
+
+        assert_eq!(
+            runtime
+                .run_turn("verify isolated bash".to_owned())
+                .await
+                .expect("the isolated turn must finish"),
+            SessionEndReason::Completed
+        );
+        let calls = provider.calls();
+        assert_eq!(calls.len(), 2);
+        let tool_result = calls[1]
+            .messages
+            .last()
+            .expect("the bash result must reach the model");
+        assert!(
+            tool_result.content.contains("isolated-ok"),
+            "the isolated command must observe its rlimit: {}",
+            tool_result.content
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn isolated_mode_rejects_an_external_command_backend() {
+        struct UnusedRunner;
+
+        #[async_trait]
+        impl CommandRunner for UnusedRunner {
+            async fn run(
+                &self,
+                _request: jessica_tools::CommandRequest,
+            ) -> Result<jessica_tools::CommandOutput, jessica_tools::CommandError> {
+                Err(jessica_tools::CommandError::Unavailable {
+                    message: "test runner must not be called".to_owned(),
+                })
+            }
+        }
+
+        let provider = Arc::new(ScriptedProvider::new(vec![done_text("unused", 1)]));
+        let config = HarnessConfig::from_toml_str(
+            "[profile]\ntrace = \"off\"\n\
+             [command_isolation]\nmode = \"isolated\"\n",
+        )
+        .expect("isolated config must parse");
+        let runtime = runtime_with(Arc::clone(&provider), config);
+        let scope = test_scope()
+            .await
+            .with_command_runner(Arc::new(UnusedRunner) as Arc<dyn CommandRunner>);
+
+        let error = runtime
+            .run_turn_request(TurnRequest {
+                scope,
+                history: Vec::new(),
+                user_input: "must not reach the model".to_owned(),
+                update_sink: None,
+                acceptance_retries: None,
+                session_id: None,
+                extra_tools: Vec::new(),
+                permission_gate: None,
+            })
+            .await
+            .expect_err("isolated mode must not use an unverified external runner");
+
+        assert!(
+            error.to_string().contains("external command backend"),
+            "the failure must explain the unsupported backend: {error}"
+        );
+        assert!(
+            provider.calls().is_empty(),
+            "the turn must fail before contacting the provider"
+        );
+    }
+
     #[tokio::test]
     async fn a_narrow_profile_hides_delegation_even_when_policy_allows_it() {
         let provider = Arc::new(ScriptedProvider::new(vec![done_text("ok", 1)]));

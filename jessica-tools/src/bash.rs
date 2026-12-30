@@ -1,7 +1,10 @@
 //! `bash` tool with a wall-clock timeout and bounded output.
+//!
+//! Execution always goes through an injected [`CommandRunner`]. The tool never
+//! spawns `bash` directly, so the host supervisor remains the single place that
+//! applies environment, deadline, output, and OS-isolation policy.
 
 use std::path::PathBuf;
-use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -10,8 +13,6 @@ use jessica_core::tool::{Tool, ToolSchema};
 use jessica_core::types::{ToolCall, ToolResult};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tokio::io::{AsyncRead, AsyncReadExt};
-use tokio::process::{Child, Command};
 
 use crate::command::{CommandError, CommandOutput as RunnerOutput, CommandRequest, CommandRunner};
 use crate::{failure, success};
@@ -21,59 +22,18 @@ pub const DEFAULT_BASH_TIMEOUT: Duration = Duration::from_secs(10);
 /// Default cap for each captured stream.
 const DEFAULT_OUTPUT_LIMIT: usize = 64 * 1024;
 
-/// Environment variable names passed to bash by default.
-///
-/// This list mirrors the harness supervisor defaults. The crates cannot share
-/// the constant because `jessica-tools` may not depend on `jessica-harness`;
-/// both sides intentionally keep the same minimal set.
-const DEFAULT_ENV_ALLOWLIST: &[&str] = &["PATH", "HOME", "LANG", "TERM", "TMPDIR"];
-
-/// Environment-variable prefixes whose values are never inherited.
-const SENSITIVE_ENV_PREFIXES: &[&str] = &[
-    "OPENAI_",
-    "ANTHROPIC_",
-    "JESSICA_",
-    "AWS_",
-    "AZURE_",
-    "GOOGLE_",
-    "GCP_",
-    "GITHUB_",
-    "GH_",
-    "GITLAB_",
-    "SLACK_",
-    "SSH_",
-    "LD_",
-    "DYLD_",
-];
-
-/// Environment-variable name fragments that mark a value as credential-bearing.
-const SENSITIVE_ENV_MARKERS: &[&str] = &[
-    "KEY",
-    "TOKEN",
-    "SECRET",
-    "PASSWORD",
-    "PASSWD",
-    "CREDENTIAL",
-    "AUTH",
-    "COOKIE",
-    "SESSION",
-];
-
-/// Exact environment-variable names that can change command execution.
-const SENSITIVE_ENV_NAMES: &[&str] = &["BASH_ENV", "ENV", "PROMPT_COMMAND"];
-
 /// Runs bash commands with a hard timeout and bounded stdout/stderr capture.
 ///
 /// The tool has no enable gate of its own: the host decides whether to expose
 /// it. The CLI hides it unless `tools.bash.enabled` is explicitly true.
 ///
-/// Commands start with an empty environment containing only the built-in
-/// allowlist plus explicitly configured extensions; credential-bearing names
-/// are always filtered. A command that exits non-zero is reported as a failed
-/// [`ToolResult`] whose content still contains the captured output. Output
-/// beyond the per-stream limit is discarded and marked with a truncation
-/// notice; the rendered result can additionally be capped at a total byte
-/// limit so it never trips the harness result-size guard.
+/// The host supplies a [`CommandRunner`] that owns environment clearing,
+/// credential filtering, the wall-clock deadline, process-group cleanup,
+/// rlimits, and OS isolation. A command that exits non-zero is reported as a
+/// failed [`ToolResult`] whose content still contains the captured output.
+/// Output beyond the per-stream limit is discarded and marked with a
+/// truncation notice; the rendered result can additionally be capped at a
+/// total byte limit so it never trips the harness result-size guard.
 pub struct BashTool {
     timeout: Duration,
     output_limit: usize,
@@ -142,9 +102,8 @@ impl BashTool {
 
     /// Injects the command runner used for execution.
     ///
-    /// Without a runner the tool keeps its original direct-spawn behavior.
-    /// The CLI injects the supervised runner so `bash` and `exec` share the
-    /// same environment, timeout, and output policy.
+    /// Execution fails closed when no runner is configured: `BashTool` never
+    /// bypasses the host supervisor with a direct `spawn`.
     pub fn with_runner(mut self, runner: Arc<dyn CommandRunner>) -> Self {
         self.runner = Some(runner);
         self
@@ -222,7 +181,9 @@ impl BashTool {
 
         match &self.runner {
             Some(runner) => self.run_with_runner(runner, &args.command, call_id).await,
-            None => self.run_direct(&args.command).await,
+            None => failure(
+                "bash requires an injected CommandRunner; refusing to run without the execution supervisor",
+            ),
         }
     }
 
@@ -278,159 +239,6 @@ impl BashTool {
             }
         }
     }
-
-    /// Original direct-spawn path used when no runner is injected.
-    async fn run_direct(&self, command: &str) -> ToolResult {
-        let mut command_builder = Command::new("bash");
-        command_builder
-            .arg("-c")
-            .arg(command)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true)
-            .env_clear();
-        apply_environment(&mut command_builder, &self.env_allowlist);
-        if let Some(dir) = &self.current_dir {
-            command_builder.current_dir(dir);
-        }
-
-        let child = match command_builder.spawn() {
-            Ok(child) => child,
-            Err(error) => return failure(format!("failed to spawn bash: {error}")),
-        };
-
-        match tokio::time::timeout(self.timeout, run_command(child, self.output_limit)).await {
-            Err(_) => failure(format!(
-                "command timed out after {} seconds",
-                self.timeout.as_secs_f64()
-            )),
-            Ok(Err(error)) => failure(format!("failed to run command: {error}")),
-            Ok(Ok(output)) => {
-                let rendered = render(&output);
-                let rendered = match self.content_limit {
-                    Some(limit) => {
-                        let source_total = output.stdout_total.saturating_add(output.stderr_total);
-                        cap_content(&rendered, limit, source_total)
-                    }
-                    None => rendered,
-                };
-                if output.status.success() {
-                    success(rendered)
-                } else {
-                    failure(rendered)
-                }
-            }
-        }
-    }
-}
-
-struct CommandOutput {
-    stdout: Vec<u8>,
-    stdout_truncated: bool,
-    stdout_total: u64,
-    stderr: Vec<u8>,
-    stderr_truncated: bool,
-    stderr_total: u64,
-    status: std::process::ExitStatus,
-}
-
-/// Reads both pipes concurrently, then waits for the command to exit.
-///
-/// The whole function is wrapped in a timeout by the caller; dropping it kills
-/// the child because `kill_on_drop` is set.
-async fn run_command(mut child: Child, output_limit: usize) -> std::io::Result<CommandOutput> {
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| std::io::Error::other("stdout pipe was not captured"))?;
-    let stderr = child
-        .stderr
-        .take()
-        .ok_or_else(|| std::io::Error::other("stderr pipe was not captured"))?;
-
-    let (stdout, stderr) = tokio::join!(
-        read_capped(stdout, output_limit),
-        read_capped(stderr, output_limit),
-    );
-    let (stdout, stdout_truncated, stdout_total) = stdout?;
-    let (stderr, stderr_truncated, stderr_total) = stderr?;
-    let status = child.wait().await?;
-
-    Ok(CommandOutput {
-        stdout,
-        stdout_truncated,
-        stdout_total,
-        stderr,
-        stderr_truncated,
-        stderr_total,
-        status,
-    })
-}
-
-/// Reads `reader` to EOF, keeping at most `limit` bytes.
-///
-/// Returns the retained bytes, whether bytes were discarded, and the total
-/// number of bytes produced by the stream.
-async fn read_capped<R>(mut reader: R, limit: usize) -> std::io::Result<(Vec<u8>, bool, u64)>
-where
-    R: AsyncRead + Unpin,
-{
-    let mut captured = Vec::new();
-    let mut buffer = [0u8; 8192];
-    let mut truncated = false;
-    let mut total = 0_u64;
-
-    loop {
-        let read = reader.read(&mut buffer).await?;
-        if read == 0 {
-            break;
-        }
-        total = total.saturating_add(read as u64);
-        if captured.len() < limit {
-            let remaining = limit - captured.len();
-            let take = read.min(remaining);
-            captured.extend_from_slice(&buffer[..take]);
-            if take < read {
-                truncated = true;
-            }
-        } else {
-            truncated = true;
-        }
-    }
-
-    Ok((captured, truncated, total))
-}
-
-fn render(output: &CommandOutput) -> String {
-    let mut rendered = String::new();
-
-    match output.status.code() {
-        Some(code) => rendered.push_str(&format!("exit code: {code}\n")),
-        None => rendered.push_str("exit code: terminated by signal\n"),
-    }
-
-    rendered.push_str("stdout:\n");
-    rendered.push_str(&String::from_utf8_lossy(&output.stdout));
-    if output.stdout_truncated {
-        rendered.push_str(&format!(
-            "\n[stdout truncated at {} bytes: {} bytes total]",
-            output.stdout.len(),
-            output.stdout_total
-        ));
-    }
-
-    rendered.push_str("\nstderr:\n");
-    rendered.push_str(&String::from_utf8_lossy(&output.stderr));
-    if output.stderr_truncated {
-        rendered.push_str(&format!(
-            "\n[stderr truncated at {} bytes: {} bytes total]",
-            output.stderr.len(),
-            output.stderr_total
-        ));
-    }
-
-    rendered
 }
 
 /// Renders a runner-produced result in the existing bash text shape.
@@ -471,52 +279,6 @@ fn render_runner_output(output: &RunnerOutput) -> String {
     }
 
     rendered
-}
-
-/// Applies the built-in allowlist plus extensions to a cleared environment.
-fn apply_environment(command: &mut Command, extensions: &[String]) {
-    for name in effective_env_allowlist(extensions) {
-        if !is_valid_env_name(&name) || is_sensitive_env_name(&name) {
-            continue;
-        }
-        if let Some(value) = std::env::var_os(&name) {
-            command.env(name, value);
-        }
-    }
-}
-
-/// Returns the effective allowlist with duplicates removed.
-fn effective_env_allowlist(extensions: &[String]) -> Vec<String> {
-    let mut names: Vec<String> = DEFAULT_ENV_ALLOWLIST
-        .iter()
-        .map(|name| (*name).to_owned())
-        .collect();
-    for name in extensions {
-        if !names.iter().any(|existing| existing == name) {
-            names.push(name.clone());
-        }
-    }
-    names
-}
-
-/// Returns whether `name` is a syntactically usable environment variable name.
-fn is_valid_env_name(name: &str) -> bool {
-    !name.is_empty()
-        && !name.chars().any(|character| {
-            character.is_whitespace() || matches!(character, '=' | '\0' | '*' | '?')
-        })
-}
-
-/// Returns whether `name` must never be inherited by bash.
-fn is_sensitive_env_name(name: &str) -> bool {
-    let upper = name.to_ascii_uppercase();
-    SENSITIVE_ENV_NAMES.contains(&upper.as_str())
-        || SENSITIVE_ENV_PREFIXES
-            .iter()
-            .any(|prefix| upper.starts_with(prefix))
-        || SENSITIVE_ENV_MARKERS
-            .iter()
-            .any(|marker| upper.contains(marker))
 }
 
 /// Caps a rendered result at `max_bytes` on a UTF-8 boundary.
@@ -645,11 +407,14 @@ mod tests {
 
     #[tokio::test]
     async fn an_explicit_current_directory_is_used_by_spawned_commands() {
+        use crate::test_support::ProcessRunner;
+
         let temp = TempDir::new("explicit-cwd");
         std::fs::write(temp.path().join("marker.txt"), "inside")
             .expect("marker file must be writable");
-        let tool =
-            BashTool::with_limits(Duration::from_secs(10), 4096).with_current_dir(temp.path());
+        let tool = BashTool::with_limits(Duration::from_secs(10), 4096)
+            .with_current_dir(temp.path())
+            .with_runner(Arc::new(ProcessRunner));
 
         let result = tool
             .execute(json!({"command": "pwd -P && test -f marker.txt && echo marker-present"}))
@@ -672,10 +437,12 @@ mod tests {
 
     #[tokio::test]
     async fn an_unset_current_directory_keeps_inheriting_the_process_directory() {
+        use crate::test_support::ProcessRunner;
+
         let expected =
             std::env::current_dir().expect("the process current directory must be readable");
         let expected = std::fs::canonicalize(expected).expect("current directory must resolve");
-        let tool = BashTool::new();
+        let tool = BashTool::new().with_runner(Arc::new(ProcessRunner));
 
         let result = tool.execute(json!({"command": "pwd -P"})).await;
 
@@ -691,6 +458,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_missing_current_directory_is_reported_as_a_spawn_failure() {
+        use crate::test_support::ProcessRunner;
+
         let missing = std::env::temp_dir().join(format!(
             "jessica-bash-missing-{}-{}",
             std::process::id(),
@@ -699,15 +468,40 @@ mod tests {
                 .expect("the clock must be after the epoch")
                 .as_nanos()
         ));
-        let tool = BashTool::new().with_current_dir(&missing);
+        let tool = BashTool::new()
+            .with_current_dir(&missing)
+            .with_runner(Arc::new(ProcessRunner));
 
         let result = tool.execute(json!({"command": "true"})).await;
 
         assert!(result.is_error, "a missing cwd must fail the tool call");
         assert!(
-            result.content.contains("failed to spawn bash"),
-            "the failure must name the spawn step: {}",
+            result.content.contains("failed to run command"),
+            "the failure must surface the runner spawn error: {}",
             result.content
+        );
+    }
+
+    #[tokio::test]
+    async fn bash_without_a_runner_fails_closed_instead_of_spawning() {
+        let temp = TempDir::new("no-runner");
+        let marker = temp.path().join("marker.txt");
+        let tool =
+            BashTool::with_limits(Duration::from_secs(5), 4096).with_current_dir(temp.path());
+
+        let result = tool
+            .execute(json!({"command": format!("printf spawned > '{}'", marker.display())}))
+            .await;
+
+        assert!(result.is_error, "bash must require an injected runner");
+        assert!(
+            result.content.contains("CommandRunner"),
+            "the failure must explain the missing supervisor: {}",
+            result.content
+        );
+        assert!(
+            !marker.exists(),
+            "the tool must not fall back to a direct spawn"
         );
     }
 }

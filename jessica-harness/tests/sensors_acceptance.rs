@@ -11,7 +11,10 @@ use jessica_core::acceptance::{AcceptanceCheck, AcceptanceContext, AcceptanceRes
 use jessica_core::events::{EventSink, EventSinkError};
 use jessica_core::sensor::{Sensor, SensorContext, SensorResult};
 use jessica_core::types::{AgentEvent, Message, Role, SessionEndReason, ToolCall, ToolResult};
-use jessica_harness::{AcceptanceRunner, CommandSensor, Harness, SensorPipeline, SessionAttempt};
+use jessica_harness::{
+    AcceptanceRunner, CommandMetrics, CommandSensor, Harness, IsolationPolicy, SensorPipeline,
+    SessionAttempt,
+};
 use serde_json::json;
 use tokio::sync::broadcast;
 
@@ -279,6 +282,61 @@ async fn command_sensor_output_is_capped_and_marked_truncated() {
         "the notice must record the original size: {}",
         observed.output
     );
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn command_sensor_applies_the_configured_isolation_policy() {
+    let sensor = CommandSensor::new("isolated", "sh")
+        .args(["-c", "test \"$(ulimit -n)\" = 32"])
+        .with_isolation(IsolationPolicy::isolated().with_max_open_files(32));
+    let call = ToolCall::new("call-1", "bash", json!({"command": "true"}));
+    let result = ToolResult::success("call-1", "ok");
+
+    let observed = sensor
+        .observe(&SensorContext {
+            tool_call: &call,
+            tool_result: &result,
+        })
+        .await;
+
+    assert!(
+        observed.passed,
+        "the isolated sensor command must observe the rlimit: {}",
+        observed.output
+    );
+}
+
+#[tokio::test]
+async fn command_sensor_fails_closed_and_records_denial_when_isolation_is_invalid() {
+    let registry = jessica_observability::metrics::MetricsRegistry::new();
+    let sensor = CommandSensor::new("denied", "sh")
+        .args(["-c", "printf should-not-run"])
+        .with_isolation(IsolationPolicy::isolated().with_max_open_files(0))
+        .with_metrics(CommandMetrics::from_registry(&registry));
+    let call = ToolCall::new("call-1", "bash", json!({"command": "true"}));
+    let result = ToolResult::success("call-1", "ok");
+
+    let observed = sensor
+        .observe(&SensorContext {
+            tool_call: &call,
+            tool_result: &result,
+        })
+        .await;
+
+    assert!(!observed.passed, "invalid isolation must fail the sensor");
+    assert!(
+        observed.output.contains("isolation"),
+        "the failure must identify isolation: {}",
+        observed.output
+    );
+    let snapshot = registry.snapshot();
+    let denials = snapshot
+        .metrics
+        .iter()
+        .find(|metric| metric.name == "jessica_sandbox_denials_total")
+        .unwrap_or_else(|| panic!("missing denial metric in {snapshot:?}"));
+    assert_eq!(denials.counter, Some(1));
 }
 
 struct ScriptedCheck {

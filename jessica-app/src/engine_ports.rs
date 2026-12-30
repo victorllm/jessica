@@ -146,9 +146,31 @@ pub fn build_engine_with_metrics(
             engine_config.with_acceptance(Some(AcceptanceConfig::new(acceptance.max_retries)));
     }
 
+    let isolation_policy =
+        crate::config_map::command_isolation(&config.resolved_command_isolation());
+    isolation_policy
+        .preflight()
+        .map_err(|error| EngineError::HostPort {
+            component: "command isolation".to_owned(),
+            message: error.to_string(),
+        })?;
+    if isolation_policy.is_isolated() && command_runner.is_some() {
+        return Err(EngineError::HostPort {
+            component: "command isolation".to_owned(),
+            message: "isolated command mode cannot use an external command backend; \
+                      set [tools.command].backend = \"local\" or disable isolated mode"
+                .to_owned(),
+        });
+    }
+    tracing::debug!(
+        isolation_mode = %isolation_policy.mode,
+        "command isolation policy resolved for turn"
+    );
+
     let command_metrics = metrics.map(CommandMetrics::from_registry);
-    let base_runner: Arc<dyn CommandRunner> =
-        command_runner.unwrap_or_else(|| Arc::new(HarnessCommandRunner) as Arc<dyn CommandRunner>);
+    let base_runner: Arc<dyn CommandRunner> = command_runner.unwrap_or_else(|| {
+        Arc::new(HarnessCommandRunner::new(isolation_policy)) as Arc<dyn CommandRunner>
+    });
     let observed_runner: Arc<dyn CommandRunner> = match &command_metrics {
         Some(command_metrics) => Arc::new(ObservedCommandRunner::new(
             base_runner,
@@ -250,12 +272,14 @@ fn build_sensors_with_metrics(
         return Vec::new();
     };
     let supervisor = config.resolved_supervisor();
+    let isolation = crate::config_map::command_isolation(&config.resolved_command_isolation());
     let mut command = CommandSensor::new(&sensor.name, &sensor.command)
         .args(sensor.args.clone())
         .with_current_dir(resolve_dir(root, sensor.working_dir.as_deref()))
         .with_timeout(supervisor.sensor_timeout)
         .with_output_limit(supervisor.max_output_bytes)
-        .with_env_allowlist(supervisor.env_allowlist);
+        .with_env_allowlist(supervisor.env_allowlist)
+        .with_isolation(isolation);
     if let Some(metrics) = command_metrics {
         command = command.with_metrics(metrics.clone());
     }
@@ -269,13 +293,15 @@ fn acceptance_check(
     command_metrics: Option<&CommandMetrics>,
 ) -> Option<Arc<dyn AcceptanceCheck>> {
     let acceptance = config.acceptance.as_ref()?;
+    let isolation = crate::config_map::command_isolation(&config.resolved_command_isolation());
     let mut check = CommandAcceptanceCheck::new(
         acceptance.name.clone(),
         acceptance.command.clone(),
         acceptance.args.clone(),
         resolve_dir(root, acceptance.working_dir.as_deref()),
     )
-    .with_supervisor(&config.resolved_supervisor());
+    .with_supervisor(&config.resolved_supervisor())
+    .with_isolation(isolation);
     if let Some(metrics) = command_metrics {
         check = check.with_metrics(metrics.clone());
     }

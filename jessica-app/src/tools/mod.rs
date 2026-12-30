@@ -40,15 +40,23 @@ pub fn native_candidates(root: &Path, config: &HarnessConfig) -> Vec<CatalogCand
 /// Builds native candidates with an optional command backend.
 ///
 /// `command_runner` applies only to `bash` and `exec`; read-only Git tools keep
-/// the supervised local runner. Inspection and non-ACP turns pass `None`.
+/// the supervised local runner. Inspection and non-ACP turns pass `None`. When
+/// isolated mode is configured, the local isolated runner is always used; full
+/// turn assembly rejects external backends before reaching this helper.
 pub fn native_candidates_with_runner(
     root: &Path,
     config: &HarnessConfig,
     command_runner: Option<Arc<dyn CommandRunner>>,
 ) -> Vec<CatalogCandidate> {
     let supervisor = config.resolved_supervisor();
-    let local_runner: Arc<dyn CommandRunner> = Arc::new(HarnessCommandRunner);
-    let command_runner = command_runner.unwrap_or_else(|| Arc::clone(&local_runner));
+    let isolation = crate::config_map::command_isolation(&config.resolved_command_isolation());
+    let isolated = isolation.is_isolated();
+    let local_runner: Arc<dyn CommandRunner> = Arc::new(HarnessCommandRunner::new(isolation));
+    let command_runner = if isolated {
+        Arc::clone(&local_runner)
+    } else {
+        command_runner.unwrap_or_else(|| Arc::clone(&local_runner))
+    };
     let bash_timeout = config
         .tools
         .timeout_for("bash", config.budget.tool_timeout());

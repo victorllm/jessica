@@ -82,7 +82,7 @@ Workspace 使用 `resolver = "2"`，版本单一来源为根 `Cargo.toml` 的 `[
 | `jessica-core` | 冻结契约与公共类型 | 无 | `serde`、`serde_json`、`thiserror`、`async-trait`、`futures` |
 | `jessica-runtime` | Agent 循环、恢复、单层委派 | `jessica-core` | `tokio`、`tokio-util` |
 | `jessica-sandbox` | wasmtime / WASI 沙箱 | `jessica-core` | `wasmtime`、`wasmtime-wasi` |
-| `jessica-harness` | Middleware、Guard、Policy、Sensor、Acceptance、Skills、Supervisor | `jessica-core`、`jessica-observability` | `tokio`、`tracing` |
+| `jessica-harness` | Middleware、Guard、Policy、Sensor、Acceptance、Skills、Supervisor、OS 命令隔离 | `jessica-core`、`jessica-observability` | `tokio`、`tracing`、`libc` |
 | `jessica-providers` | OpenAI 兼容 / Anthropic Provider 与可靠性层 | `jessica-core`、`jessica-observability` | `reqwest`、`tokio` |
 | `jessica-tools` | 原生工具与 WASM 工具适配 | `jessica-core`、`jessica-sandbox` | `tokio` |
 | `jessica-memory` | 事件溯源、trace 存储、分层记忆、技能库 | `jessica-core` | `rusqlite`、`sha2`、`tokio` |
@@ -101,6 +101,7 @@ Workspace 使用 `resolver = "2"`，版本单一来源为根 `Cargo.toml` 的 `[
 - 任何内部依赖只能指向更低层，禁止反向或循环依赖。
 - `jessica-core` 不依赖任何内部 crate，也不引入 wasmtime、SQLite、HTTP 客户端或 ACP。
 - `jessica-runtime`、`jessica-sandbox` 只依赖 `jessica-core`；`jessica-harness`、`jessica-providers`、`jessica-mcp` 可额外依赖中性的 `jessica-observability` 指标原语。
+- `libc` 仅 `jessica-harness` 的隔离模块直接依赖，用于 Linux 进程组、rlimits 和 `no_new_privs`；其他 workspace crate 不得直接依赖它。
 - `jessica-tools` 自 Task 3.3 起可依赖 `jessica-sandbox`。
 - `jessica-engine` 只依赖 `jessica-core`、`jessica-runtime`、`jessica-harness`、`jessica-memory` 和 `jessica-observability` 的 metrics 模块；不得依赖 CLI、provider、工具、沙箱实现或日志订阅器。
 - `jessica-config` 不依赖 engine/harness/providers/runtime/tools；`jessica-mcp` 不依赖 CLI/app/tools；`jessica-evidence` 不依赖 config/app/ACP/CLI；`jessica-app` 不依赖 ACP/CLI；`jessica-acp` 不依赖 CLI，正常依赖中不直接依赖 config。
@@ -425,9 +426,12 @@ Guard 的顺序是确定性的；多个条件同时满足时，第一个注册�
 - 凭据相关变量（Provider key、云凭据、SCM token、SSH、动态链接器注入变量等）在加载和执行两处都被过滤；
 - 一个总 deadline 覆盖 spawn、读管道、等待退出；
 - stdout / stderr 分别限制字节数，超限截断并记录原始长度；
-- `kill_on_drop` 保证直接子进程在 future 被丢弃时被杀掉。
+- `process` 模式保持兼容行为，只用 `kill_on_drop` 杀直接子进程，明确不是安全沙箱；
+- `isolated` 模式在 Linux 上为每个命令创建独立 session/进程组，设置 `RLIMIT_CPU`、`RLIMIT_AS`、`RLIMIT_FSIZE`、`RLIMIT_NOFILE`、`RLIMIT_NPROC`、`RLIMIT_CORE = 0`、`PR_SET_NO_NEW_PRIVS` 与 parent-death signal；
+- 超时、取消、drop 或正常结束后，对残留进程组执行 `SIGTERM` → 宽限期 → `SIGKILL`，避免后台孙进程逃逸；
+- 运行装配与每次命令启动前执行能力预检；平台或内核不支持时返回结构化 `IsolationUnavailable`，绝不静默降级为 `process`。
 
-当前**没有**进程组清理和 rlimit；这是已记录的边界，不是隐含能力。
+`bash`、`exec`、git 工具、`CommandSensor`、`CommandAcceptanceCheck` 和 delegation child 都通过同一个 `CommandRunner` / `IsolationPolicy` 执行。`isolated` 模式不允许外部 ACP 终端后端绕过 Jessica 的 OS 边界；`tools.bash.sandbox = "isolated"` 只能收紧而不能放宽共享 `[command_isolation]`。隔离模式通过结构化 `tracing` 字段和 `jessica_sandbox_denials_total` 指标旁路观测，不修改 A 级 trace schema。文件系统 Landlock 与默认禁网属于 ADR-0005 Slice 5。
 
 ---
 
@@ -1414,6 +1418,7 @@ Preset 不会自动启用 memory、skills 或 reliability；这些子系统写�
 - `[context]`
 - `[policy]`
 - `[tools]`（含 `[tools.bash]` 和 `[tools.supervisor]`）
+- `[command_isolation]`
 - `[sensor]`
 - `[acceptance]`
 - `[delegation]`
@@ -1451,8 +1456,8 @@ Preset 不会自动启用 memory、skills 或 reliability；这些子系统写�
 
 ### 16.2 明确的安全边界
 
-- `bash` 和 `exec` **不是**强安全沙箱：Jessica 不解析 shell 命令，`exec` 接受任意 program + args；真实隔离依赖宿主环境、supervisor 和操作者的工作区选择。
-- 没有进程组终止和 rlimit：子进程再派生的孙进程可能在超时/取消后继续存活。
+- `bash` 和 `exec` 在默认 `process` 模式下**不是**强安全沙箱：Jessica 不解析 shell 命令，`exec` 接受任意 program + args，只有直接子进程终止与无 rlimit 的兼容 supervision。显式 `[command_isolation] mode = "isolated"` 才启用 Linux 进程组、rlimits 与 `no_new_privs`，且能力不满足时 fail-closed。
+- `isolated` 首版只覆盖进程生命周期、rlimits 和权限约束；Landlock 文件系统边界与默认禁网属于 ADR-0005 Slice 5，且不防御内核漏洞或侧信道，不能宣传为 VM/容器级隔离。
 - Artifact 未加密，可能包含敏感输出；sidecar 只保证不含凭据元数据，正文不脱敏。
 - Trace 链只能证明“相对于外部锚点未被修改”；拥有完整数据库写权限的攻击者可以重写并重算。
 - ACP 客户端、MCP server 和 WASM guest 都应视为不可信或半可信输入源；各自有边界，但不等于完整 OS 级隔离。
@@ -1476,7 +1481,7 @@ Preset 不会自动启用 memory、skills 或 reliability；这些子系统写�
 ### 17.2 其他已记录边界
 
 - **Task 9.7b 未实现**：没有 `glob` 工具，没有 regex `grep`，没有 `globset`/`regex` 依赖。
-- **无进程组/rlimit**：超时只杀直接子进程；孙进程可能存活。
+- **命令隔离分层边界**：默认 `process` 模式无进程组清理/rlimit；`isolated` 已有进程组、rlimits、`no_new_privs`，但 Landlock、默认禁网和 cgroup 级 per-tree 统计仍分别属于 Slice 5 / 后续事项。
 - **工具串行**：`parallel_safe` 当前对所有工具为 false；宿主尚未并发调度工具。
 - **WASM 子 Agent 不支持**：委派只给原生工具子集。
 - **委派单层**：子 Agent 永远拿不到 `delegate_task`。
@@ -1534,7 +1539,7 @@ cargo clippy -p <crate> -- -D warnings
 | 恢复 reducer | `jessica-runtime/src/recovery.rs` |
 | 委派收窄与子执行器 | `jessica-runtime/src/delegation.rs` |
 | Harness / Guards / Policy | `jessica-harness/src/{harness,guards,policy}.rs` |
-| Sensors / Acceptance / Supervisor | `jessica-harness/src/{sensors,acceptance,supervisor}.rs` |
+| Sensors / Acceptance / Supervisor / Isolation | `jessica-harness/src/{sensors,acceptance,supervisor,isolation}.rs` |
 | Provider 与可靠性 | `jessica-providers/src/{lib,provider,reliability,sse,stream}.rs` |
 | 原生工具 | `jessica-tools/src/{bash,exec,file,edit,patch,grep,list_dir,git,command,workspace,wasm}.rs` |
 | WASM 沙箱 | `jessica-sandbox/src/{lib,policy}.rs` |
@@ -2071,7 +2076,7 @@ bundle 与 manifest 都使用同目录临时文件：
 
 - 交互式 PTY / stdin 输入（ACP v1 `terminal/*` 没有写入 stdin 的方法）；
 - 后台终端、跨 turn 重连、终端持久化；
-- process group / rlimits（仍属 Deferred）；
+- Landlock 文件系统边界、默认禁网与 cgroup/seccomp（ADR-0005 Slice 5 及后续）；
 - HTTP/SSE MCP、ACP v2、client `fs/*`；
 - 斜杠命令系统（包括 `/compact`）。
 
@@ -2091,7 +2096,7 @@ bundle 与 manifest 都使用同目录临时文件：
 `jessica-tools` 的 `CommandRunner` 仍是唯一执行契约。新增/调整：
 
 - `CommandRequest` 增加 `call_id: Option<String>`，让 ACP 后端把终端挂到正确的 tool call；
-- `BashTool` 不再直接持有 `tokio::process::Command`，改为可注入 `Arc<dyn CommandRunner>`；默认路径保留给独立测试；
+- `BashTool` 不再直接持有 `tokio::process::Command`，改为必须注入 `Arc<dyn CommandRunner>`；缺少 runner 时 fail-closed，不再保留生产直接 spawn 旁路；
 - `BashTool` / `ExecTool` 实现 `Tool::execute_with_call`，把 call id 传入 `CommandRequest`；
 - `CommandOutput` 增加归一化退出信息：`exit_code: Option<i32>`、`signal: Option<String>`、`merged: bool`；本地 runner 继续携带 `ExitStatus`；
 - 结果格式保持现有 `bash` 文本与 `exec` JSON 形状；ACP 合并流在结果中标记。
@@ -2101,7 +2106,10 @@ bundle 与 manifest 都使用同目录临时文件：
 ```toml
 [tools.bash]
 enabled = true
-sandbox = "process"
+sandbox = "process"         # process | isolated; isolated raises shared mode
+
+[command_isolation]
+mode = "process"            # process | isolated
 
 [tools.command]
 backend = "auto"            # auto | local | acp
@@ -2115,7 +2123,8 @@ max_terminals_per_session = 4
 - `acp`：强制 ACP 终端；客户端不支持时返回结构化工具错误，不回退；
 - `bash` 的 `enabled` 门控仍然有效；`exec` 仍需加入 `policy.allowed_tools`；
 - `backend` 可热加载，下一 turn 生效；ACP 能力在 `initialize` 时固定；
-- 子 Agent 一律使用本地后端，不继承 ACP 终端路由。
+- 子 Agent 一律使用本地后端，不继承 ACP 终端路由；
+- `isolated` 模式要求本地 OS 边界，因此拒绝外部 ACP 终端 runner 并 fail-closed。
 
 默认值：
 
@@ -2128,14 +2137,14 @@ max_terminals_per_session = 4
 
 本地命令继续由 `jessica-harness` supervisor 执行：
 
-- `bash` 使用 `bash -c <command>`，`stdin = null`，`kill_on_drop = true`；
+- `bash` 使用 `bash -c <command>`，`stdin = null`，经注入的 `HarnessCommandRunner` 执行；
 - `exec` 直接启动 program + args，不经 shell；
 - 环境先清空，再按 allowlist 传入；
 - `cwd` canonical，限制在 turn workspace root；
 - timeout、stdout/stderr 上限、结果大小上限由现有预算控制；
 - 非零退出是“命令已执行但失败”，不是 spawn 错误。
 
-已知边界：本地 `kill_on_drop` 只保证直接子进程被终止；孙进程可能存活，process group/rlimits 仍属 Deferred，本版本不声称完整进程树清理。
+`[command_isolation] mode = "process"` 保持兼容行为，`kill_on_drop` 只终止直接子进程，明确不是安全沙箱。`mode = "isolated"` 在 Linux 上启用独立 session/进程组、`SIGTERM`→宽限→`SIGKILL` 树清理、rlimits、`no_new_privs` 和能力预检；不满足时返回结构化 `IsolationUnavailable`，不静默降级。文件系统和网络边界仍由 ADR-0005 Slice 5 提供。
 
 ### 23.5 ACP 终端后端
 
@@ -2210,7 +2219,7 @@ ACP 终端后端：
 - 命令由客户端执行，Jessica 不能保证客户端的环境隔离；
 - Paseo 的终端继承 Paseo launch env，而不是 Jessica 运行时 env；
 - 如果 Paseo launch env 包含凭据，命令可以看到；
-- 因此 `backend = "local"` 是严格隔离选项；`auto` / `acp` 明确接受客户端信任边界；
+- 因此要求 OS 隔离时必须使用 `backend = "local"` 且配置 `command_isolation.mode = "isolated"`；`isolated` 会拒绝外部 ACP 终端 runner，`auto` / `acp` 明确接受客户端信任边界；
 - `bash` / `exec` 的审批仍在终端创建前完成；拒绝或取消时不会创建终端；
 - 终端输出受 `outputByteLimit` 限制；token id 不写入 trace；
 - 不在日志、错误或 trace 中记录环境变量值或客户端凭据。
@@ -2256,7 +2265,7 @@ Paseo：
 
 ### 23.10 后续候选
 
-- process group / rlimits；
+- Landlock 文件系统边界、默认禁网与 cgroup/seccomp；
 - PTY / stdin 输入（需要 ACP 协议或客户端扩展）；
 - 后台终端与跨 turn 重连；
 - 终端输出流式进入模型（需要 tool progress 事件）；

@@ -5,7 +5,7 @@
 - **决策者**：Jessica maintainers
 - **相关文档**：`Arch.md`、`CLAUDE.md`、`docs/adr/0003-narrow-freeze-scope-and-event-contract-decoupling.md`、`docs/adr/0004-library-ize-cli-domain-capabilities.md`
 - **实施顺序**：自动依赖边界检查 → 日志订阅器 → 运行指标 → 依赖审计 → OS 隔离基础 → OS 隔离文件系统与网络
-- **实现状态**：Slice 0–3 已完成（2026-12-30）；Slice 4–5 待实施
+- **实现状态**：Slice 0–4 已完成（2026-12-30）；Slice 5 待实施
 
 ## 背景
 
@@ -201,7 +201,7 @@ mode = "process"        # process | isolated
 network = false         # isolated 模式下默认禁网
 max_cpu_seconds = 10
 max_memory_mb = 512
-max_processes = 64
+max_processes = 1024    # Linux RLIMIT_NPROC is per real UID, not per tree
 max_open_files = 256
 writable_roots = []     # 默认为当前工作目录和专用临时目录
 ```
@@ -218,6 +218,7 @@ writable_roots = []     # 默认为当前工作目录和专用临时目录
 
 1. **进程生命周期**：子进程进入独立进程组/会话；超时、取消或 drop 时先向进程组发送 SIGTERM，宽限期后发送 SIGKILL，并回收子进程，防止后台孙进程逃逸。
 2. **资源上限**：通过 `setrlimit` 限制 CPU 时间、地址空间、文件大小、打开文件数、进程数和 core dump。
+   Linux `RLIMIT_NPROC` 按 real UID 统计该用户的全部进程和线程，而非单棵命令树；默认值取 1024 以避免常见多线程宿主误拒绝，cgroup v2 per-tree 统计留作后续事项。
 3. **权限约束**：设置 `PR_SET_NO_NEW_PRIVS`；必要时降低运行权限，禁止通过 setuid 程序提权。
 4. **文件系统边界**：优先使用 Landlock（非特权、无需 root，Linux 5.13+）。系统目录只读，仅配置的工作目录和专用临时目录可写；拒绝访问 `$HOME` 及 `~/.ssh`、`~/.aws`、`~/.config` 等凭据路径。
 5. **网络边界**：`isolated` 默认禁网；仅在 OS 能力明确支持且配置显式允许时放开。

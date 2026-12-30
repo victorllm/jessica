@@ -1,13 +1,14 @@
 //! Conversions from pure `jessica-config` sections into runtime-specific types.
 
 use jessica_config::{
-    BudgetConfig, ContextConfig, DelegationConfig, ReliabilityConfig as CliReliabilityConfig,
-    ToolProfile, ToolsConfig,
+    BudgetConfig, CommandIsolationMode, ContextConfig, DelegationConfig,
+    ReliabilityConfig as CliReliabilityConfig, ResolvedCommandIsolation, ToolProfile, ToolsConfig,
 };
 use jessica_core::types::Budget;
 use jessica_engine::{
     CatalogProfile, ContextConfig as EngineContextConfig, ResultConfig as EngineResultConfig,
 };
+use jessica_harness::{IsolationMode, IsolationPolicy};
 use jessica_providers::ReliabilityConfig as ProviderReliabilityConfig;
 use jessica_runtime::DelegationLimits;
 
@@ -75,5 +76,20 @@ pub fn catalog_profile(profile: ToolProfile) -> CatalogProfile {
         ToolProfile::Coding => CatalogProfile::Coding,
         ToolProfile::Ops => CatalogProfile::Ops,
         ToolProfile::Full => CatalogProfile::Full,
+    }
+}
+
+/// Maps the resolved configuration policy into the harness isolation policy.
+pub fn command_isolation(config: &ResolvedCommandIsolation) -> IsolationPolicy {
+    IsolationPolicy {
+        mode: match config.mode {
+            CommandIsolationMode::Process => IsolationMode::Process,
+            CommandIsolationMode::Isolated => IsolationMode::Isolated,
+        },
+        max_cpu_seconds: config.max_cpu_seconds,
+        max_memory_bytes: config.max_memory_bytes,
+        max_file_size_bytes: config.max_file_size_bytes,
+        max_processes: config.max_processes,
+        max_open_files: config.max_open_files,
     }
 }

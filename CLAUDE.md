@@ -26,7 +26,7 @@ Workspace 使用 `resolver = "2"`，成员 crate 如下：
 | `jessica-core` | 公共类型与 Trait 契约（冻结层） | 无 |
 | `jessica-runtime` | Agent 循环、会话恢复 | `jessica-core` |
 | `jessica-sandbox` | wasmtime 沙箱与 WASI 能力控制 | `jessica-core` |
-| `jessica-harness` | Middleware、Guard、Sensor、Acceptance | `jessica-core`、`jessica-observability` |
+| `jessica-harness` | Middleware、Guard、Sensor、Acceptance、Supervisor 与 OS 隔离 | `jessica-core`、`jessica-observability` |
 | `jessica-providers` | OpenAI 兼容 Provider | `jessica-core`、`jessica-observability` |
 | `jessica-memory` | 事件存储与记忆 | `jessica-core` |
 | `jessica-engine` | 受治理 turn 生命周期、ports 与治理顺序 | `jessica-core`、`jessica-runtime`、`jessica-harness`、`jessica-memory`、`jessica-observability`（metrics） |
@@ -44,6 +44,7 @@ Workspace 使用 `resolver = "2"`，成员 crate 如下：
 
 - `jessica-core` 不得依赖任何其他内部 crate，也不得引入 wasmtime、sqlx/rusqlite、HTTP 客户端等实现层重依赖。
 - `jessica-runtime`、`jessica-sandbox` 只依赖 `jessica-core`；`jessica-harness`、`jessica-providers`、`jessica-mcp` 可额外依赖 `jessica-observability` 的指标原语。
+- `libc` 仅允许 `jessica-harness` 的隔离模块直接依赖；Linux 进程组、rlimits 与 `no_new_privs` 实现不得扩散到其他 crate。`[command_isolation]` 与 `[tools.bash].sandbox` 可热重载；`isolated` 必须在装配和每次执行前预检，能力不足时 fail-closed，禁止静默降级为 `process`。
 - `jessica-engine` 只依赖 `jessica-core`、`jessica-runtime`、`jessica-harness`、`jessica-memory` 和 `jessica-observability` 的指标原语；不得依赖 `jessica-cli`、`jessica-providers`、`jessica-tools`、`jessica-sandbox` 或日志订阅器。
 - `jessica-config` 是纯配置库，不依赖 engine/harness/providers/runtime/tools；配置到运行时类型的转换由 `jessica-app::config_map` 承担。
 - `jessica-mcp` 不依赖 `jessica-cli`、`jessica-app`、`jessica-tools`；它以中性 `McpToolDescriptor` 暴露工具。

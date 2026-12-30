@@ -3,20 +3,38 @@
 //! `jessica-tools` cannot depend on `jessica-harness`, so command-backed native
 //! tools accept a [`CommandRunner`]. This adapter is the production
 //! implementation: it maps a tool request onto
-//! [`jessica_harness::supervisor::run_supervised`], which clears the
+//! [`jessica_harness::run_supervised_with_policy`], which clears the
 //! environment, filters credential-bearing variables, enforces one deadline for
-//! spawn/read/wait, caps both streams, and kills the child on drop. No shell is
-//! involved.
+//! spawn/read/wait, caps both streams, and applies the configured isolation
+//! policy. No shell is involved.
 
 use std::sync::Arc;
 use std::time::Instant;
 
 use async_trait::async_trait;
-use jessica_harness::{CommandMetrics, CommandSpec, SupervisorError, run_supervised};
+use jessica_harness::{
+    CommandMetrics, CommandSpec, IsolationPolicy, SupervisorError, run_supervised_with_policy,
+};
 use jessica_tools::{CommandError, CommandOutput, CommandRequest, CommandRunner, CommandStream};
 
 /// Runs native-tool command requests through the Phase 9.2 supervisor.
-pub struct HarnessCommandRunner;
+#[derive(Debug, Clone, Default)]
+pub struct HarnessCommandRunner {
+    /// Isolation policy applied to every request.
+    isolation: IsolationPolicy,
+}
+
+impl HarnessCommandRunner {
+    /// Creates a runner that applies `isolation` to every command.
+    pub fn new(isolation: IsolationPolicy) -> Self {
+        Self { isolation }
+    }
+
+    /// Returns the policy applied to commands.
+    pub fn isolation_policy(&self) -> &IsolationPolicy {
+        &self.isolation
+    }
+}
 
 /// Decorates a [`CommandRunner`] with command execution metrics.
 pub struct ObservedCommandRunner {
@@ -39,7 +57,11 @@ impl CommandRunner for ObservedCommandRunner {
         let started = Instant::now();
         let result = self.inner.run(request).await;
         let timed_out = matches!(&result, Err(CommandError::Timeout { .. }));
+        let denied = matches!(&result, Err(CommandError::IsolationUnavailable { .. }));
         self.metrics.record(started.elapsed(), timed_out);
+        if denied {
+            self.metrics.record_denial();
+        }
         result
     }
 }
@@ -52,7 +74,7 @@ impl CommandRunner for HarnessCommandRunner {
             .with_current_dir(request.cwd)
             .with_env_allowlist(request.env_allowlist)
             .with_output_limit(request.output_limit);
-        match run_supervised(&spec, request.timeout).await {
+        match run_supervised_with_policy(&spec, request.timeout, &self.isolation).await {
             Ok(output) => Ok(CommandOutput {
                 exit_code: output.status.code(),
                 signal: signal_name(&output.status),
@@ -102,6 +124,10 @@ fn convert_error(error: SupervisorError) -> CommandError {
         },
         SupervisorError::Read { program, source } => CommandError::Read { program, source },
         SupervisorError::Wait { program, source } => CommandError::Wait { program, source },
+        SupervisorError::IsolationUnavailable(error) => CommandError::IsolationUnavailable {
+            mode: error.mode.as_str().to_owned(),
+            reason: error.reason,
+        },
     }
 }
 
@@ -126,7 +152,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_nonzero_exit_is_returned_as_a_completed_output() {
-        let output = HarnessCommandRunner
+        let output = HarnessCommandRunner::default()
             .run(request(
                 "sh",
                 &["-c", "printf out; printf err >&2; exit 7"],
@@ -143,7 +169,7 @@ mod tests {
 
     #[tokio::test]
     async fn literal_arguments_are_passed_without_shell_parsing() {
-        let output = HarnessCommandRunner
+        let output = HarnessCommandRunner::default()
             .run(request(
                 "printf",
                 &["%s", "a b; $(echo injected) *"],
@@ -157,7 +183,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_timeout_is_structured_and_names_the_program() {
-        let error = HarnessCommandRunner
+        let error = HarnessCommandRunner::default()
             .run(request("sleep", &["5"], Duration::from_millis(50)))
             .await
             .expect_err("sleep must time out");
@@ -172,7 +198,7 @@ mod tests {
     #[tokio::test]
     async fn a_missing_program_is_a_spawn_error() {
         let missing = format!("jessica-missing-{}", std::process::id());
-        let error = HarnessCommandRunner
+        let error = HarnessCommandRunner::default()
             .run(request(&missing, &[], Duration::from_secs(5)))
             .await
             .expect_err("a missing program must fail");
@@ -191,7 +217,7 @@ mod tests {
             std::process::id()
         ));
 
-        let error = HarnessCommandRunner
+        let error = HarnessCommandRunner::default()
             .run(request)
             .await
             .expect_err("a missing cwd must fail");
@@ -199,6 +225,27 @@ mod tests {
         assert!(
             matches!(error, CommandError::Spawn { .. }),
             "unexpected error: {error}"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn isolated_policy_is_applied_to_runner_commands() {
+        let runner = HarnessCommandRunner::new(IsolationPolicy::isolated().with_max_open_files(32));
+        let output = runner
+            .run(request(
+                "sh",
+                &["-c", "test \"$(ulimit -n)\" = 32 && printf isolated"],
+                Duration::from_secs(5),
+            ))
+            .await
+            .expect("isolated runner must execute the command");
+
+        assert_eq!(output.status.code(), Some(0));
+        assert_eq!(output.stdout.bytes, b"isolated");
+        assert_eq!(
+            runner.isolation_policy().mode,
+            jessica_harness::IsolationMode::Isolated
         );
     }
 }
@@ -221,6 +268,18 @@ mod observed_metrics_tests {
             Err(CommandError::Timeout {
                 program: "blocked".to_owned(),
                 timeout_ms: 1,
+            })
+        }
+    }
+
+    struct DeniedRunner;
+
+    #[async_trait]
+    impl CommandRunner for DeniedRunner {
+        async fn run(&self, _request: CommandRequest) -> Result<CommandOutput, CommandError> {
+            Err(CommandError::IsolationUnavailable {
+                mode: "isolated".to_owned(),
+                reason: "unsupported".to_owned(),
             })
         }
     }
@@ -265,5 +324,27 @@ mod observed_metrics_tests {
                 .count,
             1
         );
+    }
+
+    #[tokio::test]
+    async fn observed_runner_records_isolation_denial_metrics() {
+        let registry = MetricsRegistry::new();
+        let runner = ObservedCommandRunner::new(
+            Arc::new(DeniedRunner),
+            CommandMetrics::from_registry(&registry),
+        );
+        let result = runner.run(request()).await;
+        assert!(matches!(
+            result,
+            Err(CommandError::IsolationUnavailable { .. })
+        ));
+
+        let snapshot = registry.snapshot();
+        let denials = snapshot
+            .metrics
+            .iter()
+            .find(|metric| metric.name == "jessica_sandbox_denials_total")
+            .unwrap_or_else(|| panic!("missing denial metric in {snapshot:?}"));
+        assert_eq!(denials.counter, Some(1));
     }
 }

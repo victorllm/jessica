@@ -83,6 +83,7 @@ schema_version = 1
 "agent-client-protocol" = ["jessica-acp"]
 "ed25519-dalek" = ["jessica-evidence"]
 "getrandom" = ["jessica-app", "jessica-evidence"]
+"libc" = ["jessica-harness"]
 "reqwest" = ["jessica-providers"]
 "rusqlite" = ["jessica-memory"]
 "sha2" = [

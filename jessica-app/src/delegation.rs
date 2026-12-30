@@ -2,8 +2,9 @@
 //!
 //! A child agent shares the parent's filesystem boundary: [`ReadFileTool`] and
 //! [`WriteFileTool`] are rooted at the same workspace directory, and
-//! [`BashTool`] starts commands in that directory. The child gets no sandbox of
-//! its own.
+//! [`BashTool`] starts commands in that directory. Child commands inherit the
+//! parent's resolved isolation policy; they do not receive a weaker sandbox of
+//! their own.
 //!
 //! Child command tools inherit the turn's resolved supervisor settings rather
 //! than bare defaults: `bash` and `exec` use the same environment allowlist,
@@ -71,7 +72,9 @@ impl NativeChildToolFactory {
                 .timeout_for("exec", config.budget.tool_timeout()),
             root,
             result_manager,
-            command_runner: Arc::new(HarnessCommandRunner),
+            command_runner: Arc::new(HarnessCommandRunner::new(
+                crate::config_map::command_isolation(&config.resolved_command_isolation()),
+            )),
         }
     }
 

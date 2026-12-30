@@ -68,3 +68,6 @@ getrandom = "0.4"
 # schema types. Only `stdio` is enabled; default features, `process`, and
 # `unstable_protocol_v2` stay disabled so Jessica exposes stable ACP v1 only.
 agent-client-protocol = { version = "5.3.0", default-features = false, features = ["stdio"] }
+# ADR-0005 Slice 4 (approved): Linux OS isolation primitives (process groups,
+# rlimits, no_new_privs) are implemented only in jessica-harness.
+libc = "0.2"

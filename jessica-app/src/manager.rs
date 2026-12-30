@@ -35,6 +35,8 @@ pub async fn assemble_runtime_with_metrics(
     shutdown: Arc<ShutdownController>,
     metrics: MetricsRegistry,
 ) -> Result<(RuntimeAssembly, watch::Sender<Arc<HarnessConfig>>), AppError> {
+    let isolation = crate::config_map::command_isolation(&config.resolved_command_isolation());
+    isolation.preflight()?;
     let recorder = open_event_recorder(&config, &root).await?;
     let provider = build_provider_with_metrics(&config.reliability, Some(&metrics))?;
     let wasm_tools = load_wasm_tools(&config, &root).await?;
@@ -181,8 +183,8 @@ impl RuntimeManager {
                         }
                         Ok(Arc::new(runtime))
                     }
-                    Err(_) => {
-                        tracing::warn!("runtime assembly failed");
+                    Err(error) => {
+                        tracing::warn!(error = %error, "runtime assembly failed");
                         Err(RuntimeUnavailable)
                     }
                 }

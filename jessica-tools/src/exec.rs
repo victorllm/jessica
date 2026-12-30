@@ -226,6 +226,7 @@ fn render_error(error: &CommandError, duration_ms: u64) -> String {
         CommandError::Timeout { .. } => "timeout",
         CommandError::Read { .. } | CommandError::Wait { .. } => "io_error",
         CommandError::Unavailable { .. } => "unavailable",
+        CommandError::IsolationUnavailable { .. } => "isolation_unavailable",
         CommandError::Remote { .. } => "remote_error",
     };
     json!({
@@ -419,6 +420,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_isolation_denial_is_a_structured_error_result() {
+        let tool = ExecTool::new(
+            PathBuf::from("."),
+            Arc::new(FailingRunner("isolation")),
+            Duration::from_secs(2),
+            4096,
+        );
+
+        let result = tool.execute(json!({"program": "sh"})).await;
+
+        assert!(result.is_error, "an isolation denial must be a tool error");
+        let value: Value = serde_json::from_str(&result.content).expect("result must be JSON");
+        assert_eq!(value["status"], "isolation_unavailable");
+        assert!(
+            value["error"]
+                .as_str()
+                .is_some_and(|error| error.contains("unavailable"))
+        );
+    }
+
+    #[tokio::test]
     async fn cwd_escape_is_rejected_before_spawning() {
         let temp = TempDir::new("exec-cwd");
         let outside = TempDir::new("exec-cwd-outside");
@@ -488,6 +510,10 @@ mod tests {
                 "spawn" => Err(CommandError::Spawn {
                     program: request.program,
                     source: io::Error::other("not found"),
+                }),
+                "isolation" => Err(CommandError::IsolationUnavailable {
+                    mode: "isolated".to_owned(),
+                    reason: "kernel capability missing".to_owned(),
                 }),
                 _ => Err(CommandError::Timeout {
                     program: request.program,

@@ -41,6 +41,21 @@ const DEFAULT_ARTIFACT_DIR: &str = ".jessica/artifacts";
 const DEFAULT_ARTIFACT_RETENTION_DAYS: u64 = 7;
 /// Default total byte budget for retained artifacts.
 const DEFAULT_ARTIFACT_MAX_BYTES: u64 = 256 * 1024 * 1024;
+/// Default CPU-time limit for one isolated command, in seconds.
+const DEFAULT_ISOLATION_MAX_CPU_SECONDS: u64 = 10;
+/// Default address-space limit for one isolated command, in MiB.
+const DEFAULT_ISOLATION_MAX_MEMORY_MB: u64 = 512;
+/// Default created-file size limit for one isolated command, in MiB.
+const DEFAULT_ISOLATION_MAX_FILE_SIZE_MB: u64 = 64;
+/// Default process-count limit for one isolated command.
+///
+/// Linux applies `RLIMIT_NPROC` per real UID across all of the user's
+/// processes and threads, so the default is intentionally well above a typical
+/// desktop session's thread count. A tighter per-command-tree cap requires
+/// cgroup v2 and is deferred beyond Slice 4.
+const DEFAULT_ISOLATION_MAX_PROCESSES: u64 = 1024;
+/// Default open-file limit for one isolated command.
+const DEFAULT_ISOLATION_MAX_OPEN_FILES: u64 = 256;
 
 /// Default token budget for a session (prompt plus completion tokens).
 const DEFAULT_MAX_TOKENS: u64 = 1_000_000;
@@ -244,37 +259,164 @@ pub struct ToolLimitConfig {
     pub max_args_bytes: Option<usize>,
 }
 
+/// Command isolation mode shared by every supervised command path.
+///
+/// `process` is the compatibility mode and is not a security sandbox.
+/// `isolated` enables OS-enforced isolation and fails closed when the host
+/// cannot provide it. `container` is intentionally absent and rejected by
+/// configuration loading.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CommandIsolationMode {
+    /// Compatibility mode: deadline, cleared environment, and output caps only.
+    ///
+    /// Process-group cleanup, rlimits, and `no_new_privs` are not applied.
+    #[default]
+    Process,
+    /// OS-enforced isolation for commands, sensors, acceptance checks, and
+    /// delegated children. Unsupported platforms fail closed instead of
+    /// falling back to [`CommandIsolationMode::Process`].
+    Isolated,
+}
+
+/// Shared command isolation policy.
+///
+/// The policy is optional in TOML and defaults to `mode = "process"` so
+/// existing configurations keep their behavior. Setting
+/// `[tools.bash].sandbox = "isolated"` is an explicit opt-in that raises the
+/// effective shared mode to `isolated`; a `process` bash setting can never
+/// relax a globally isolated policy.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct CommandIsolationConfig {
+    /// Shared isolation mode. Defaults to `process`.
+    pub mode: CommandIsolationMode,
+    /// Maximum CPU time for one isolated command, in seconds. Must be positive.
+    pub max_cpu_seconds: u64,
+    /// Maximum address space for one isolated command, in MiB. Must be positive.
+    pub max_memory_mb: u64,
+    /// Maximum file size an isolated command may create, in MiB. Must be positive.
+    pub max_file_size_mb: u64,
+    /// Maximum process count available to an isolated command. Must be positive.
+    ///
+    /// Linux maps this to `RLIMIT_NPROC`, which is enforced per real UID across
+    /// the user's processes and threads rather than per command tree.
+    pub max_processes: u64,
+    /// Maximum open files available to an isolated command. Must be positive.
+    pub max_open_files: u64,
+}
+
+impl Default for CommandIsolationConfig {
+    fn default() -> Self {
+        Self {
+            mode: CommandIsolationMode::Process,
+            max_cpu_seconds: DEFAULT_ISOLATION_MAX_CPU_SECONDS,
+            max_memory_mb: DEFAULT_ISOLATION_MAX_MEMORY_MB,
+            max_file_size_mb: DEFAULT_ISOLATION_MAX_FILE_SIZE_MB,
+            max_processes: DEFAULT_ISOLATION_MAX_PROCESSES,
+            max_open_files: DEFAULT_ISOLATION_MAX_OPEN_FILES,
+        }
+    }
+}
+
+impl CommandIsolationConfig {
+    /// Rejects zero limits and values that cannot be converted to byte limits.
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        for (field, value) in [
+            ("command_isolation.max_cpu_seconds", self.max_cpu_seconds),
+            ("command_isolation.max_memory_mb", self.max_memory_mb),
+            ("command_isolation.max_file_size_mb", self.max_file_size_mb),
+            ("command_isolation.max_processes", self.max_processes),
+            ("command_isolation.max_open_files", self.max_open_files),
+        ] {
+            if value == 0 {
+                return Err(invalid(format!("{field} must be at least 1")));
+            }
+        }
+        if self.max_memory_mb.checked_mul(1024 * 1024).is_none() {
+            return Err(invalid(
+                "command_isolation.max_memory_mb is too large to convert to bytes",
+            ));
+        }
+        if self.max_file_size_mb.checked_mul(1024 * 1024).is_none() {
+            return Err(invalid(
+                "command_isolation.max_file_size_mb is too large to convert to bytes",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Resolves the effective shared policy, allowing bash to tighten but not
+    /// relax the global mode.
+    pub fn resolve(&self, bash: BashSandbox) -> ResolvedCommandIsolation {
+        let mode = match (self.mode, bash) {
+            (CommandIsolationMode::Isolated, _) | (_, BashSandbox::Isolated) => {
+                CommandIsolationMode::Isolated
+            }
+            (CommandIsolationMode::Process, BashSandbox::Process) => CommandIsolationMode::Process,
+        };
+        ResolvedCommandIsolation {
+            mode,
+            max_cpu_seconds: self.max_cpu_seconds,
+            max_memory_bytes: self.max_memory_mb.saturating_mul(1024 * 1024),
+            max_file_size_bytes: self.max_file_size_mb.saturating_mul(1024 * 1024),
+            max_processes: self.max_processes,
+            max_open_files: self.max_open_files,
+        }
+    }
+}
+
+/// Command isolation settings after the bash compatibility field is merged.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedCommandIsolation {
+    /// Effective shared isolation mode.
+    pub mode: CommandIsolationMode,
+    /// Effective CPU-time limit in seconds.
+    pub max_cpu_seconds: u64,
+    /// Effective address-space limit in bytes.
+    pub max_memory_bytes: u64,
+    /// Effective created-file size limit in bytes.
+    pub max_file_size_bytes: u64,
+    /// Effective process-count limit.
+    pub max_processes: u64,
+    /// Effective open-file limit.
+    pub max_open_files: u64,
+}
+
 /// Sandbox used to run the native `bash` tool.
 ///
-/// Only [`BashSandbox::Process`] is implemented. An unsupported value is
-/// rejected while loading, so a configuration cannot silently request
-/// isolation that the runtime does not provide.
+/// `process` preserves the compatibility supervisor. `isolated` is an explicit
+/// opt-in that raises the shared `[command_isolation]` mode to `isolated`.
+/// Unsupported values such as `container` are rejected while loading.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BashSandbox {
-    /// Run bash as a direct child process under the execution supervisor.
+    /// Run bash under the compatibility process supervisor.
     ///
-    /// The supervisor enforces a deadline and environment isolation. Process
-    /// groups and rlimits are not applied in this mode.
+    /// The supervisor enforces a deadline, cleared environment, and output
+    /// caps. This mode is not a security sandbox.
     #[default]
     Process,
+    /// Run bash and every other supervised command with OS isolation.
+    ///
+    /// Capability preflight and runtime enforcement are fail-closed.
+    Isolated,
 }
 
 /// Configuration for the native `bash` tool.
 ///
 /// Bash is disabled by default. It enters the catalog only when `enabled` is
 /// explicitly true, even if `policy.allowed_tools` and `tools.profile` include
-/// it. The `sandbox` field currently accepts only `"process"`; process-group
-/// cleanup and rlimits are a later task.
+/// it. `sandbox = "isolated"` tightens the shared command isolation mode.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct BashToolConfig {
     /// Whether bash may enter this turn's catalog.
     ///
-    /// Defaults to false. Enabling bash requires `sandbox = "process"`, which
-    /// is also the default.
+    /// Defaults to false.
     pub enabled: bool,
-    /// Sandbox mode. Only `"process"` is implemented.
+    /// Sandbox mode (`process` or `isolated`). This can tighten but never relax
+    /// `[command_isolation].mode`.
     pub sandbox: BashSandbox,
     /// Wall-clock timeout for this tool, in milliseconds.
     ///
@@ -1138,6 +1280,8 @@ pub struct HarnessConfig {
     pub approval: ApprovalConfig,
     /// Tool catalog profile, exposure budgets, and per-tool limits.
     pub tools: ToolsConfig,
+    /// Shared OS command isolation policy.
+    pub command_isolation: CommandIsolationConfig,
     /// Optional child-agent delegation.
     pub delegation: DelegationConfig,
     /// Provider retry and timeout settings. Disabled by default.
@@ -1229,6 +1373,17 @@ impl HarnessConfig {
         self.tools.resolved_supervisor(&self.budget)
     }
 
+    /// Resolves the shared command isolation policy for the next turn.
+    ///
+    /// `[tools.bash].sandbox = "isolated"` is an explicit opt-in and raises the
+    /// effective mode to `isolated`. A `process` bash setting never relaxes
+    /// `[command_isolation].mode = "isolated"`. Because the policy is consumed
+    /// when each turn is assembled, `[command_isolation]` and
+    /// `[tools.bash].sandbox` are hot-reloadable.
+    pub fn resolved_command_isolation(&self) -> ResolvedCommandIsolation {
+        self.command_isolation.resolve(self.tools.bash.sandbox)
+    }
+
     /// Rejects values that would make the assembly ambiguous or unusable.
     ///
     /// A zero token budget and a zero result-size limit are accepted: they are
@@ -1247,6 +1402,7 @@ impl HarnessConfig {
         self.context.validate()?;
         self.tools
             .validate(self.budget.tool_timeout_ms, self.budget.max_result_bytes)?;
+        self.command_isolation.validate()?;
         self.policy.validate()?;
         self.delegation.validate()?;
         self.reliability.validate()?;
@@ -1328,15 +1484,15 @@ impl HarnessConfig {
 /// Returns the first non-reloadable section that differs between two configs.
 ///
 /// The REPL may hot-reload `budget`, `context`, `policy`, `tools`,
-/// `delegation`, `sensor`, and `acceptance` because each turn rebuilds those
-/// components from its snapshot. `logging.level` and `logging.filter` are also
-/// reloadable through the logging filter; changing the logging format, sink, or
-/// file path rejects the whole reload. The remaining sections own long-lived
-/// resources, limits, or startup resolution created once at startup (the
-/// profile, event recorder, memory and skill databases, wasm modules, the
-/// provider reliability wrapper, ACP session limits, and metrics export), so
-/// any change to them rejects the whole reload. The returned name is used
-/// verbatim in the rejection log.
+/// `command_isolation`, `delegation`, `sensor`, and `acceptance` because each
+/// turn rebuilds those components from its snapshot. `logging.level` and
+/// `logging.filter` are also reloadable through the logging filter; changing
+/// the logging format, sink, or file path rejects the whole reload. The
+/// remaining sections own long-lived resources, limits, or startup resolution
+/// created once at startup (the profile, event recorder, memory and skill
+/// databases, wasm modules, the provider reliability wrapper, ACP session
+/// limits, and metrics export), so any change to them rejects the whole reload.
+/// The returned name is used verbatim in the rejection log.
 pub fn changed_immutable_section(
     current: &HarnessConfig,
     next: &HarnessConfig,
@@ -2339,6 +2495,11 @@ mod tests {
         );
         assert_eq!(config.tools.bash.sandbox, BashSandbox::Process);
         assert_eq!(config.tools.supervisor, SupervisorConfig::default());
+        assert_eq!(config.command_isolation, CommandIsolationConfig::default());
+        assert_eq!(
+            config.resolved_command_isolation().mode,
+            CommandIsolationMode::Process
+        );
 
         let supervisor = config.resolved_supervisor();
         assert_eq!(
@@ -2783,6 +2944,17 @@ mod tests {
         assert!(enabled.tools.bash.enabled);
         assert_eq!(enabled.tools.bash.sandbox, BashSandbox::Process);
 
+        let isolated =
+            HarnessConfig::from_toml_str("[tools.bash]\nenabled = true\nsandbox = \"isolated\"\n")
+                .expect("an isolated bash sandbox must be accepted");
+        assert!(isolated.tools.bash.enabled);
+        assert_eq!(isolated.tools.bash.sandbox, BashSandbox::Isolated);
+        assert_eq!(
+            isolated.resolved_command_isolation().mode,
+            CommandIsolationMode::Isolated,
+            "bash opt-in must raise the shared command isolation mode"
+        );
+
         for (toml, expected) in [
             (
                 "[tools.bash]\nenabled = true\nsandbox = \"container\"\n",
@@ -2798,6 +2970,75 @@ mod tests {
                 "expected `{expected}` in: {error}"
             );
         }
+    }
+
+    #[test]
+    fn command_isolation_config_parses_validates_and_merges_bash_sandbox() {
+        let config = HarnessConfig::from_toml_str(
+            "[command_isolation]\n\
+             mode = \"isolated\"\n\
+             max_cpu_seconds = 7\n\
+             max_memory_mb = 128\n\
+             max_file_size_mb = 32\n\
+             max_processes = 12\n\
+             max_open_files = 48\n",
+        )
+        .expect("a complete command isolation policy must parse");
+        let resolved = config.resolved_command_isolation();
+        assert_eq!(resolved.mode, CommandIsolationMode::Isolated);
+        assert_eq!(resolved.max_cpu_seconds, 7);
+        assert_eq!(resolved.max_memory_bytes, 128 * 1024 * 1024);
+        assert_eq!(resolved.max_file_size_bytes, 32 * 1024 * 1024);
+        assert_eq!(resolved.max_processes, 12);
+        assert_eq!(resolved.max_open_files, 48);
+
+        let bash_cannot_relax = HarnessConfig::from_toml_str(
+            "[command_isolation]\nmode = \"isolated\"\n\
+             [tools.bash]\nsandbox = \"process\"\n",
+        )
+        .expect("explicit bash process mode must still parse");
+        assert_eq!(
+            bash_cannot_relax.resolved_command_isolation().mode,
+            CommandIsolationMode::Isolated,
+            "tool-level sandbox may tighten but never relax the global policy"
+        );
+
+        for (field, value) in [
+            ("max_cpu_seconds", "0"),
+            ("max_memory_mb", "0"),
+            ("max_file_size_mb", "0"),
+            ("max_processes", "0"),
+            ("max_open_files", "0"),
+            ("max_memory_mb", "9223372036854775807"),
+            ("max_file_size_mb", "9223372036854775807"),
+        ] {
+            let document = format!("[command_isolation]\n{field} = {value}\n");
+            let error = HarnessConfig::from_toml_str(&document)
+                .expect_err("unusable command isolation limits must be rejected");
+            assert!(
+                error.to_string().contains(field),
+                "the error must name {field}: {error}"
+            );
+        }
+
+        let unknown = HarnessConfig::from_toml_str("[command_isolation]\nnetwork = true\n")
+            .expect_err("unsupported isolation fields must fail closed");
+        assert!(unknown.to_string().contains("network"), "{unknown}");
+    }
+
+    #[test]
+    fn command_isolation_changes_are_hot_reloadable() {
+        let current = HarnessConfig::from_toml_str("").expect("current config must parse");
+        let next = HarnessConfig::from_toml_str(
+            "[command_isolation]\nmode = \"isolated\"\nmax_open_files = 64\n\
+             [tools.bash]\nsandbox = \"isolated\"\n",
+        )
+        .expect("next config must parse");
+        assert_eq!(
+            changed_immutable_section(&current, &next),
+            None,
+            "command isolation is rebuilt for every turn"
+        );
     }
 
     #[test]
@@ -3184,6 +3425,10 @@ mod tests {
         assert_eq!(json["context"]["summary_max_tokens"], 2_000);
         assert_eq!(json["tools"]["bash"]["enabled"], false);
         assert_eq!(json["tools"]["bash"]["sandbox"], "process");
+        assert_eq!(json["command_isolation"]["mode"], "process");
+        assert_eq!(json["command_isolation"]["max_cpu_seconds"], 10);
+        assert_eq!(json["command_isolation"]["max_memory_mb"], 512);
+        assert_eq!(json["command_isolation"]["max_open_files"], 256);
     }
 
     #[test]
