@@ -33,6 +33,7 @@
 //! child is a bare [`crate::AgentLoop`], so it has no harness, memory, skills,
 //! sensors, or acceptance checks.
 
+#![allow(deprecated)]
 use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};

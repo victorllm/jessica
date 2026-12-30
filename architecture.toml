@@ -1,0 +1,115 @@
+# Architecture dependency policy for the Jessica workspace (ADR-0005).
+#
+# Enforced by:
+#   cargo run -p xtask -- check-boundaries --locked
+#
+# New workspace-internal edges or controlled external dependencies must be
+# added here explicitly after review. The default is deny.
+
+schema_version = 1
+
+# Workspace-internal dependencies.
+#
+# `[internal.allow]` lists allowed runtime and build edges. `[internal.dev_allow]`
+# lists additional dev-only edges; a dev dependency is accepted when it appears
+# in either the runtime allowlist or the dev allowlist for its crate.
+# Every workspace member must have an entry in `[internal.allow]`.
+[internal.allow]
+"jessica-acp" = [
+    "jessica-app",
+    "jessica-core",
+    "jessica-engine",
+    "jessica-mcp",
+    "jessica-observability",
+    "jessica-runtime",
+    "jessica-tools",
+]
+"jessica-app" = [
+    "jessica-config",
+    "jessica-core",
+    "jessica-engine",
+    "jessica-harness",
+    "jessica-memory",
+    "jessica-observability",
+    "jessica-providers",
+    "jessica-runtime",
+    "jessica-tools",
+]
+"jessica-cli" = [
+    "jessica-acp",
+    "jessica-app",
+    "jessica-config",
+    "jessica-core",
+    "jessica-engine",
+    "jessica-evidence",
+    "jessica-memory",
+    "jessica-observability",
+]
+"jessica-config" = []
+"jessica-core" = []
+"jessica-engine" = [
+    "jessica-core",
+    "jessica-harness",
+    "jessica-memory",
+    "jessica-observability",
+    "jessica-runtime",
+]
+"jessica-evidence" = [
+    "jessica-core",
+    "jessica-engine",
+    "jessica-memory",
+    "jessica-runtime",
+]
+"jessica-harness" = ["jessica-core", "jessica-observability"]
+"jessica-mcp" = ["jessica-core", "jessica-observability"]
+"jessica-memory" = ["jessica-core"]
+"jessica-observability" = []
+"jessica-providers" = ["jessica-core", "jessica-observability"]
+"jessica-runtime" = ["jessica-core"]
+"jessica-sandbox" = ["jessica-core"]
+"jessica-tools" = ["jessica-core", "jessica-sandbox"]
+"xtask" = []
+
+[internal.dev_allow]
+"jessica-acp" = ["jessica-config"]
+"jessica-cli" = ["jessica-harness", "jessica-runtime"]
+
+# Controlled external dependencies.
+#
+# Runtime/build dependencies on a controlled crate are only allowed for crates
+# listed in `[external.runtime_owners]`. Dev dependencies may also be allowed
+# through `[external.dev_owners]`.
+[external.runtime_owners]
+"agent-client-protocol" = ["jessica-acp"]
+"ed25519-dalek" = ["jessica-evidence"]
+"getrandom" = ["jessica-app", "jessica-evidence"]
+"libc" = ["jessica-harness"]
+"reqwest" = ["jessica-providers"]
+"rusqlite" = ["jessica-memory"]
+"sha2" = [
+    "jessica-cli",
+    "jessica-engine",
+    "jessica-evidence",
+    "jessica-memory",
+]
+"toml" = ["jessica-config", "xtask"]
+"tracing-subscriber" = ["jessica-observability"]
+"wasmtime" = ["jessica-sandbox"]
+"wasmtime-wasi" = ["jessica-sandbox"]
+
+[external.dev_owners]
+"rusqlite" = ["jessica-cli"]
+
+# Library source hygiene (ADR-0005):
+# - Library crates must use `tracing` for diagnostics or return render-ready
+#   output to the CLI.
+# - The trace-evidence modules below are the libraryized CLI trace command
+#   renderers; their direct output is user-visible CLI output and explicitly
+#   exempted from the print ban.
+[hygiene.allow_cli_output]
+"jessica-evidence/src/trace_audit.rs" = "CLI-visible trace audit rendering"
+"jessica-evidence/src/trace_bundle.rs" = "CLI-visible trace bundle rendering"
+"jessica-evidence/src/trace_digest.rs" = "CLI-visible trace digest rendering"
+"jessica-evidence/src/trace_lifecycle.rs" = "CLI-visible trace lifecycle rendering"
+"jessica-evidence/src/trace_sign.rs" = "CLI-visible trace sign/key rendering"
+"jessica-evidence/src/trace_verify.rs" = "CLI-visible trace verify/replay rendering"

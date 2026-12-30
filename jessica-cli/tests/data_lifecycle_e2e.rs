@@ -1,5 +1,6 @@
 //! End-to-end tests for `jessica data forget`.
 
+#![allow(deprecated)]
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU64, Ordering};

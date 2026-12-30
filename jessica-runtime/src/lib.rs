@@ -12,7 +12,10 @@ mod batch;
 mod delegation;
 mod recovery;
 
-pub use agent::{AgentLoop, BatchPolicy, DelegationBatchPolicy, TranscriptRun};
+pub use agent::{
+    AgentLoop, BatchPolicy, DelegationBatchPolicy, PreToolCheckpoint, PreToolDecision, PreToolGate,
+    TranscriptRun,
+};
 pub use delegation::{
     AgentChildExecutor, CHILD_AGENT_SYSTEM_PROMPT, CHILD_TOOL_TIMEOUT, ChildEventSink,
     ChildToolFactory, DELEGATE_TASK_TOOL_NAME, DelegateTaskArgs, DelegateTaskTool, DelegationError,

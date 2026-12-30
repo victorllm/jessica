@@ -42,7 +42,10 @@
 //!
 //! The worker never reads the host clock. Every queue timestamp comes from the
 //! injected [`WorkerClock`]. It does not write the agent event stream and does
-//! not expose any storage handle beyond the injected queue and sink.
+//! not expose any storage handle beyond the injected queue and sink. On each
+//! failed attempt it calls [`SkillJobQueue::attempt_failed`], which an
+//! event-backed queue may record in its own domain stream without changing the
+//! job's terminal state.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -184,6 +187,23 @@ pub trait SkillJobQueue: Send + Sync {
         at: WorkerTimestamp,
         last_error: &str,
     ) -> Result<(), SkillQueueError>;
+
+    /// Records one failed worker attempt before a retry or terminal failure.
+    ///
+    /// Backends that maintain an event stream append an `attempt_failed` fact
+    /// without changing the job's terminal state. The default implementation is
+    /// a no-op for minimal queue adapters and test doubles.
+    async fn attempt_failed(
+        &self,
+        job: &SkillJob,
+        attempt: u32,
+        retryable: bool,
+        error: &str,
+        at: WorkerTimestamp,
+    ) -> Result<(), SkillQueueError> {
+        let _ = (job, attempt, retryable, error, at);
+        Ok(())
+    }
 }
 
 /// Errors raised by a [`SkillJobQueue`].
@@ -417,6 +437,19 @@ impl SkillWorker {
                 Err(DistillError::Permanent { message }) => ClassifiedFailure::permanent(message),
             };
 
+            let failed_at = self.clock.now();
+            let attempt_number = u32::try_from(attempt).unwrap_or(u32::MAX);
+            self.queue
+                .attempt_failed(
+                    job,
+                    attempt_number,
+                    failure.retryable,
+                    &failure.message,
+                    failed_at,
+                )
+                .await
+                .map_err(queue_error)?;
+
             if failure.retryable && attempt < self.config.max_attempts {
                 attempt += 1;
                 continue;
@@ -424,7 +457,7 @@ impl SkillWorker {
 
             let last_error = redact_job_error(&failure.message);
             self.queue
-                .fail(job, self.clock.now(), &last_error)
+                .fail(job, failed_at, &last_error)
                 .await
                 .map_err(queue_error)?;
             return Ok(WorkerOutcome::Failed);

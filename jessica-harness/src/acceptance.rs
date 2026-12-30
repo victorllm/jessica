@@ -1,5 +1,6 @@
 //! Acceptance-check orchestration across agent attempts.
 
+#![allow(deprecated)]
 use std::future::Future;
 use std::sync::Arc;
 

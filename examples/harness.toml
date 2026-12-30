@@ -62,7 +62,23 @@ artifact_max_bytes = 268_435_456
 #
 # [tools.bash]
 # enabled = true
-# sandbox = "process"
+# sandbox = "process"       # process | isolated; isolated raises the shared mode
+
+# Shared OS command isolation policy. `process` keeps compatibility behavior
+# (cleared env, allowlist, deadline, output caps) and is not a security sandbox.
+# `isolated` enables Linux process-group cleanup, rlimits, no_new_privs, a
+# Landlock filesystem boundary, and default network denial; unsupported hosts
+# fail closed.
+#
+# [command_isolation]
+# mode = "process"          # process | isolated
+# network = false           # default deny; true explicitly allows IP networking
+# max_cpu_seconds = 10
+# max_memory_mb = 512
+# max_file_size_mb = 64
+# max_processes = 1024      # Linux RLIMIT_NPROC is per real UID
+# max_open_files = 256
+# writable_roots = []       # extra writable dirs, relative to workspace root
 
 # Command-backed tools, the sensor, and the acceptance check run with a cleared
 # environment. Only these names are passed through in addition to the built-in
@@ -88,3 +104,24 @@ args = [
   "grep -q 'deterministic Rust agent runtime' examples/typo.md || { echo 'examples/typo.md still contains the misspelled word; expected phrase: deterministic Rust agent runtime'; exit 1; }",
 ]
 max_retries = 2
+
+# Process-wide structured logging. Defaults to warnings on stderr with
+# redaction enabled; ACP never uses stdout as a logging sink.
+#
+# [logging]
+# level = "warn"          # error | warn | info | debug | trace
+# format = "auto"         # auto | pretty | json (auto: pretty on TTY, JSONL otherwise)
+# sink = "stderr"         # stderr | file | ring
+# file = ".jessica/jessica.log"
+# ring_capacity = 1024
+# redact = true
+# file_max_bytes = 10485760
+# filter = "jessica_acp=debug,jessica_engine=info"
+
+# Optional runtime metrics snapshot export. Metrics stay in process when
+# export = "none"; "file" writes atomic JSON periodically and at exit.
+#
+# [metrics]
+# export = "none"        # none | file
+# file = ".jessica/metrics.json"
+# interval_secs = 60

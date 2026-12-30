@@ -8,14 +8,21 @@ members = [
     "jessica-tools",
     "jessica-memory",
     "jessica-engine",
+    "jessica-config",
+    "jessica-observability",
+    "jessica-mcp",
+    "jessica-evidence",
+    "jessica-app",
+    "jessica-acp",
     "jessica-cli",
+    "xtask",
 ]
 resolver = "2"
 
 # Task 7.0b：版本单一来源。成员 crate 使用 `version.workspace = true`，
 # `jessica --version` 读取同一个 CARGO_PKG_VERSION，禁止在其他文件重复版本号。
 [workspace.package]
-version = "0.20.1"
+version = "0.21.0"
 
 # 第三方依赖版本集中管理，成员 crate 通过 `dep.workspace = true` 继承。
 [workspace.dependencies]
@@ -24,6 +31,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
 tracing = "0.1"
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "registry", "std"] }
 async-trait = "0.1"
 futures = "0.3"
 # Task 1.1: OpenAI-compatible provider needs a streaming HTTP client.
@@ -60,3 +68,6 @@ getrandom = "0.4"
 # schema types. Only `stdio` is enabled; default features, `process`, and
 # `unstable_protocol_v2` stay disabled so Jessica exposes stable ACP v1 only.
 agent-client-protocol = { version = "5.3.0", default-features = false, features = ["stdio"] }
+# ADR-0005 Slice 4 (approved): Linux OS isolation primitives (process groups,
+# rlimits, no_new_privs) are implemented only in jessica-harness.
+libc = "0.2"

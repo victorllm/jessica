@@ -2,6 +2,7 @@
 name = "jessica-cli"
 version.workspace = true
 edition = "2024"
+publish = false
 
 # Task 7.0b: the installed command is `jessica`. The package name stays
 # `jessica-cli` so existing `-p jessica-cli` build/test commands keep working.
@@ -12,27 +13,25 @@ path = "src/main.rs"
 [dependencies]
 jessica-core = { path = "../jessica-core" }
 jessica-engine = { path = "../jessica-engine" }
-jessica-runtime = { path = "../jessica-runtime" }
-jessica-sandbox = { path = "../jessica-sandbox" }
-jessica-harness = { path = "../jessica-harness" }
-jessica-providers = { path = "../jessica-providers" }
-jessica-tools = { path = "../jessica-tools" }
 jessica-memory = { path = "../jessica-memory" }
+jessica-config = { path = "../jessica-config" }
+jessica-evidence = { path = "../jessica-evidence" }
+jessica-app = { path = "../jessica-app" }
+jessica-acp = { path = "../jessica-acp" }
+jessica-observability = { path = "../jessica-observability", features = ["logging"] }
 async-trait = { workspace = true }
-futures = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
-ed25519-dalek = { workspace = true }
-getrandom = { workspace = true }
 thiserror = { workspace = true }
-tokio = { workspace = true }
 tracing = { workspace = true }
-tokio-util = { workspace = true }
-toml = { workspace = true }
-agent-client-protocol = { workspace = true }
+tokio = { workspace = true }
 
 [dev-dependencies]
-# Task 7.4: trace-verification E2E tests need to seed a structurally corrupt
-# trace, which the append-only store API intentionally cannot produce.
+# Trace-verification E2E tests seed a structurally corrupt trace that the
+# append-only store API intentionally cannot produce.
 rusqlite = { workspace = true }
+# CLI end-to-end fixtures exercise runtime/harness wire contracts directly.
+jessica-runtime = { path = "../jessica-runtime" }
+jessica-harness = { path = "../jessica-harness" }
+tokio-util = { workspace = true }

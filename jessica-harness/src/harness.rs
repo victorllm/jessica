@@ -1,5 +1,6 @@
 //! Middleware assembly around one agent run.
 
+#![allow(deprecated)]
 use std::future::Future;
 use std::sync::Arc;
 
@@ -172,6 +173,19 @@ impl Harness {
     where
         F: Future<Output = SessionEndReason>,
     {
+        self.run_with_output(session_id, agent).await
+    }
+
+    /// Runs `agent` while invoking hooks and returns the agent's output unchanged.
+    ///
+    /// This is the general form of [`Harness::run`]. The hook lifecycle and
+    /// event-drain rules are identical; only the output type is generalized so
+    /// callers can preserve structured runtime results instead of collapsing
+    /// them to a terminal reason.
+    pub async fn run_with_output<F, T>(&self, session_id: &SessionId, agent: F) -> T
+    where
+        F: Future<Output = T>,
+    {
         let mut receiver = self.events.subscribe();
 
         for hook in &self.hooks {
@@ -180,9 +194,9 @@ impl Harness {
 
         tokio::pin!(agent);
 
-        let reason = loop {
+        let output = loop {
             tokio::select! {
-                reason = &mut agent => break reason,
+                output = &mut agent => break output,
                 event = receiver.recv() => match event {
                     Ok(event) => self.dispatch_event(&event).await,
                     Err(broadcast::error::RecvError::Lagged(skipped)) => {
@@ -215,7 +229,7 @@ impl Harness {
             hook.on_session_end(session_id).await;
         }
 
-        reason
+        output
     }
 
     /// Delivers one event to every hook in registration order.

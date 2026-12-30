@@ -6,6 +6,7 @@
 //! uninterrupted tail exactly, and neither the model nor the tool may observe
 //! work that was already recorded.
 
+#![allow(deprecated)]
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;

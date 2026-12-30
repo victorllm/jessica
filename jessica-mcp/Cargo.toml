@@ -1,0 +1,15 @@
+[package]
+name = "jessica-mcp"
+version.workspace = true
+edition = "2024"
+publish = false
+
+[dependencies]
+jessica-core = { path = "../jessica-core" }
+jessica-observability = { path = "../jessica-observability" }
+async-trait = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tokio-util = { workspace = true }

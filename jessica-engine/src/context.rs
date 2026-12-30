@@ -27,6 +27,7 @@
 //!
 //! When [`ContextConfig::enabled`] is false the wrapper is not installed at all.
 
+#![allow(deprecated)]
 use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::fmt::Write as _;

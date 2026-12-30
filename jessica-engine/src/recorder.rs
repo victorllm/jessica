@@ -12,7 +12,7 @@
 //! [`EventJournal`] is the narrow write interface used by [`crate::TurnJournal`].
 //! Tests inject deterministic failures through it; production code uses
 //! [`EventRecorder`], which performs every database operation on the blocking
-//! pool.
+//! pool and commits a trace batch in one storage transaction.
 //!
 //! [`SqliteTraceStore`] implements the turn-oriented [`TraceStore`] port on top
 //! of the same canonical [`EventStore`] implementation. It writes
@@ -20,6 +20,7 @@
 //! recovery requires one), and `turn_ended` in the same transactions as the
 //! canonical store. There is deliberately no second storage implementation.
 
+#![allow(deprecated)]
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -27,7 +28,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use async_trait::async_trait;
 use jessica_core::trace::{TraceEvent, TracePayload, TraceTurnMode, TurnId};
 use jessica_core::types::{AgentEvent, Message, SessionId};
-use jessica_memory::{EventStore, EventStoreError, Timestamp};
+use jessica_memory::{EventStore, EventStoreError, Timestamp, TracedWrite};
 use jessica_runtime::RecordedEvent;
 use thiserror::Error;
 use tokio::task::JoinError;
@@ -36,11 +37,24 @@ use crate::api::TurnOutcome;
 use crate::error::EngineError;
 use crate::ports::{SessionStore, TraceStore, TurnTrace};
 
+/// One trace entry and optional legacy mirror queued for a batch write.
+#[derive(Debug, Clone)]
+pub struct TracedRecord {
+    /// Trace envelope to append.
+    pub trace: TraceEvent,
+    /// Optional legacy event mirror committed in the same transaction.
+    pub legacy: Option<(SessionId, AgentEvent)>,
+}
+
 /// Write-only interface for session metadata and versioned traces.
 ///
 /// The pump owns one implementation for a whole turn. Keeping the interface
 /// narrow lets behavior tests force storage failures without touching the
 /// filesystem, while production uses [`EventRecorder`].
+///
+/// `record_traced_batch` has a default implementation that routes through
+/// `record_traced`, preserving source compatibility for test doubles and
+/// embedder implementations that only implement the single-record path.
 #[async_trait]
 pub trait EventJournal: Send + Sync {
     /// Records the immutable bootstrap messages of a new session.
@@ -61,6 +75,18 @@ pub trait EventJournal: Send + Sync {
         trace: TraceEvent,
         legacy: Option<(SessionId, AgentEvent)>,
     ) -> Result<(), RecorderError>;
+
+    /// Atomically appends a batch of trace entries and optional legacy mirrors.
+    ///
+    /// Production implementations should commit the batch in one storage
+    /// transaction. The default implementation preserves compatibility by
+    /// forwarding every entry to [`EventJournal::record_traced`] in order.
+    async fn record_traced_batch(&self, records: Vec<TracedRecord>) -> Result<(), RecorderError> {
+        for record in records {
+            self.record_traced(record.trace, record.legacy).await?;
+        }
+        Ok(())
+    }
 }
 
 /// A persisted session ready to be replayed.
@@ -288,6 +314,33 @@ impl EventJournal for EventRecorder {
                 .as_ref()
                 .map(|(session_id, event)| (session_id, event));
             lock_store(&store).append_traced(&trace, legacy, timestamp)?;
+            Ok(())
+        })
+        .await
+        .map_err(RecorderError::Task)?
+        .map_err(RecorderError::Store)
+    }
+
+    async fn record_traced_batch(&self, records: Vec<TracedRecord>) -> Result<(), RecorderError> {
+        if records.is_empty() {
+            return Ok(());
+        }
+        let store = Arc::clone(&self.store);
+        tokio::task::spawn_blocking(move || {
+            let timestamps: Vec<Timestamp> = records.iter().map(|_| now()).collect();
+            let writes: Vec<TracedWrite<'_>> = records
+                .iter()
+                .zip(timestamps)
+                .map(|(record, timestamp)| TracedWrite {
+                    trace: &record.trace,
+                    legacy: record
+                        .legacy
+                        .as_ref()
+                        .map(|(session_id, event)| (session_id, event)),
+                    timestamp,
+                })
+                .collect();
+            lock_store(&store).append_traced_batch(&writes)?;
             Ok(())
         })
         .await
@@ -709,6 +762,115 @@ mod tests {
         assert!(
             matches!(&error, RecorderError::Integrity { message } if message.contains("conflicting bootstrap messages")),
             "unexpected error: {error:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn event_recorder_commits_a_trace_batch_and_legacy_mirror_together() {
+        let database = TempPath::new("trace-batch");
+        let recorder = EventRecorder::open(database.as_path().to_path_buf())
+            .await
+            .expect("recorder should open");
+        let session = SessionId::new("batch-session");
+        let turn = TurnId::new("batch-turn");
+        let session_started = AgentEvent::SessionStarted {
+            session_id: session.clone(),
+            messages: Vec::new(),
+        };
+        let delta = AgentEvent::ModelDelta {
+            text: "batched".to_owned(),
+        };
+        let session_ended = AgentEvent::SessionEnded {
+            session_id: session.clone(),
+            reason: jessica_core::types::SessionEndReason::Completed,
+        };
+        let records = vec![
+            TracedRecord {
+                trace: TraceEvent::new(
+                    turn.clone(),
+                    None,
+                    Some(session.clone()),
+                    TracePayload::TurnStarted {
+                        mode: TraceTurnMode::Fresh,
+                        messages: vec![Message::user("go")],
+                    },
+                ),
+                legacy: None,
+            },
+            TracedRecord {
+                trace: TraceEvent::new(
+                    turn.clone(),
+                    Some(1),
+                    Some(session.clone()),
+                    TracePayload::Agent {
+                        event: session_started.clone(),
+                    },
+                ),
+                legacy: Some((session.clone(), session_started)),
+            },
+            TracedRecord {
+                trace: TraceEvent::new(
+                    turn.clone(),
+                    Some(1),
+                    Some(session.clone()),
+                    TracePayload::Agent {
+                        event: delta.clone(),
+                    },
+                ),
+                legacy: Some((session.clone(), delta)),
+            },
+            TracedRecord {
+                trace: TraceEvent::new(
+                    turn.clone(),
+                    Some(1),
+                    Some(session.clone()),
+                    TracePayload::Agent {
+                        event: session_ended.clone(),
+                    },
+                ),
+                legacy: Some((session.clone(), session_ended)),
+            },
+            TracedRecord {
+                trace: TraceEvent::new(
+                    turn.clone(),
+                    None,
+                    None,
+                    TracePayload::TurnEnded {
+                        reason: jessica_core::types::SessionEndReason::Completed,
+                    },
+                ),
+                legacy: None,
+            },
+        ];
+
+        recorder
+            .record_traced_batch(records)
+            .await
+            .expect("batch must commit");
+        drop(recorder);
+
+        let store = EventStore::open(database.as_path()).expect("store must reopen");
+        let trace = store
+            .trace_turn(&turn)
+            .expect("trace read")
+            .expect("trace must exist");
+        assert!(trace.closed());
+        assert_eq!(
+            trace
+                .events()
+                .iter()
+                .map(|entry| entry.seq())
+                .collect::<Vec<_>>(),
+            vec![1, 2, 3, 4, 5]
+        );
+        assert_eq!(
+            store
+                .events(&session)
+                .expect("legacy read")
+                .iter()
+                .map(|event| event.seq())
+                .collect::<Vec<_>>(),
+            vec![1, 2, 3]
         );
     }
 }

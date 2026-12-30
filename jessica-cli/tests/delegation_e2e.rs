@@ -10,6 +10,7 @@
 //! never execute a child agent, and a session interrupted inside `delegate_task`
 //! is rejected rather than replayed.
 
+#![allow(deprecated)]
 use std::collections::VecDeque;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -20,7 +21,6 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use jessica_core::trace::TracePayload;
 use jessica_core::types::{
     AgentEvent, BudgetKind, Message, SessionEndReason, SessionId, ToolCall, ToolResult,
 };
@@ -725,7 +725,7 @@ fn delegated_child_trajectory_is_verifiable_trace_evidence() {
     let child_indices: Vec<usize> = entries
         .iter()
         .enumerate()
-        .filter(|(_, entry)| matches!(&entry.event().payload, TracePayload::ChildAgent { .. }))
+        .filter(|(_, entry)| entry.event().child_call_id().is_some())
         .map(|(index, _)| index)
         .collect();
     assert_eq!(
@@ -737,19 +737,17 @@ fn delegated_child_trajectory_is_verifiable_trace_evidence() {
         let envelope = entries[*index].event();
         assert_eq!(envelope.attempt, Some(1));
         assert_eq!(envelope.session_id.as_ref(), Some(&child_session));
-        match &envelope.payload {
-            TracePayload::ChildAgent { call_id, .. } => {
-                assert_eq!(call_id, "call_delegate");
-            }
-            other => panic!("expected child evidence at entry {index}, found {other:?}"),
-        }
+        assert_eq!(envelope.child_call_id(), Some("call_delegate"));
+        assert!(envelope.legacy_agent_event().is_some());
     }
 
-    let child_events: Vec<&AgentEvent> = child_indices
+    let child_events: Vec<AgentEvent> = child_indices
         .iter()
-        .map(|index| match &entries[*index].event().payload {
-            TracePayload::ChildAgent { event, .. } => event,
-            other => panic!("expected child evidence at entry {index}, found {other:?}"),
+        .map(|index| {
+            entries[*index]
+                .event()
+                .legacy_agent_event()
+                .unwrap_or_else(|| panic!("expected child evidence at entry {index}"))
         })
         .collect();
     match &child_events[0] {
@@ -783,23 +781,28 @@ fn delegated_child_trajectory_is_verifiable_trace_evidence() {
     let child_start = entries
         .iter()
         .position(|entry| {
-            matches!(
-                &entry.event().payload,
-                TracePayload::Agent {
-                    event: AgentEvent::ChildSessionStarted { child_session_id, call_id }
-                } if child_session_id == &child_session && call_id == "call_delegate"
-            )
+            entry.event().child_call_id().is_none()
+                && matches!(
+                    entry.event().legacy_agent_event(),
+                    Some(AgentEvent::ChildSessionStarted {
+                        child_session_id,
+                        call_id,
+                    }) if child_session_id == child_session && call_id == "call_delegate"
+                )
         })
         .expect("the parent must bracket the child start");
     let child_end = entries
         .iter()
         .position(|entry| {
-            matches!(
-                &entry.event().payload,
-                TracePayload::Agent {
-                    event: AgentEvent::ChildSessionEnded { child_session_id, call_id, .. }
-                } if child_session_id == &child_session && call_id == "call_delegate"
-            )
+            entry.event().child_call_id().is_none()
+                && matches!(
+                    entry.event().legacy_agent_event(),
+                    Some(AgentEvent::ChildSessionEnded {
+                        child_session_id,
+                        call_id,
+                        ..
+                    }) if child_session_id == child_session && call_id == "call_delegate"
+                )
         })
         .expect("the parent must bracket the child end");
     assert!(
@@ -810,19 +813,16 @@ fn delegated_child_trajectory_is_verifiable_trace_evidence() {
         *child_indices.last().unwrap() < child_end,
         "child evidence must precede the parent end"
     );
-    match &entries[child_end].event().payload {
-        TracePayload::Agent {
-            event:
-                AgentEvent::ChildSessionEnded {
-                    reason,
-                    rounds,
-                    tool_calls,
-                    tool_errors,
-                    ..
-                },
-        } => {
-            assert_eq!(*reason, SessionEndReason::Completed);
-            assert_eq!((*rounds, *tool_calls, *tool_errors), (2, 1, 0));
+    match entries[child_end].event().legacy_agent_event() {
+        Some(AgentEvent::ChildSessionEnded {
+            reason,
+            rounds,
+            tool_calls,
+            tool_errors,
+            ..
+        }) => {
+            assert_eq!(reason, SessionEndReason::Completed);
+            assert_eq!((rounds, tool_calls, tool_errors), (2, 1, 0));
         }
         other => panic!("expected the parent child end, found {other:?}"),
     }
@@ -888,7 +888,7 @@ fn delegated_child_trajectory_is_verifiable_trace_evidence() {
         .iter()
         .filter_map(|entry| {
             let encoded: Value = serde_json::from_str(entry["payload_json"].as_str()?).ok()?;
-            (encoded["payload"]["kind"] == "child_agent").then_some(encoded)
+            (encoded["parent_call_id"] == "call_delegate").then_some(encoded)
         })
         .collect();
     assert_eq!(
@@ -897,7 +897,8 @@ fn delegated_child_trajectory_is_verifiable_trace_evidence() {
         "the bundle carries every child event"
     );
     for payload in child_payloads {
-        assert_eq!(payload["payload"]["call_id"], "call_delegate");
+        assert_eq!(payload["parent_call_id"], "call_delegate");
+        assert_eq!(payload["payload"]["kind"], "event");
         assert_eq!(payload["session_id"], json!(child_session.as_str()));
         assert_eq!(payload["attempt"], 1);
     }
@@ -912,7 +913,7 @@ fn delegated_child_trajectory_is_verifiable_trace_evidence() {
             entry["payload_json"].as_str().is_some_and(|raw| {
                 raw.contains("child answer")
                     && serde_json::from_str::<Value>(raw)
-                        .is_ok_and(|encoded| encoded["payload"]["kind"] == "child_agent")
+                        .is_ok_and(|encoded| encoded["parent_call_id"] == "call_delegate")
             })
         })
         .expect("the bundle must carry the child model output as evidence");
@@ -1675,7 +1676,10 @@ fn concurrent_delegations_keep_call_order_in_the_parent_and_trace() {
     let mut child_starts: Vec<(usize, String, SessionId)> = Vec::new();
     let mut child_ends: Vec<(usize, String, SessionId)> = Vec::new();
     for (index, entry) in entries.iter().enumerate() {
-        let TracePayload::Agent { event } = &entry.event().payload else {
+        if entry.event().child_call_id().is_some() {
+            continue;
+        }
+        let Some(event) = entry.event().legacy_agent_event() else {
             continue;
         };
         match event {

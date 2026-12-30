@@ -1,5 +1,6 @@
 //! Behaviour tests for harness middleware assembly.
 
+#![allow(deprecated)]
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 

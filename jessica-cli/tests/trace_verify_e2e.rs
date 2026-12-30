@@ -6,6 +6,7 @@
 //! not create a missing database or migrate a database without the trace
 //! schema.
 
+#![allow(deprecated)]
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -84,7 +85,7 @@ fn json_report_distinguishes_ok_open_gap_and_corrupt_turns() {
 
     let ok = report_turn(&report, "turn-ok");
     assert_eq!(ok["status"], "ok");
-    assert_eq!(ok["schema_version"], 4);
+    assert_eq!(ok["schema_version"], 5);
     assert_eq!(ok["entries"], 10);
     assert_eq!(
         ok["problems"]
@@ -106,7 +107,7 @@ fn json_report_distinguishes_ok_open_gap_and_corrupt_turns() {
 
     let open = report_turn(&report, "turn-open");
     assert_eq!(open["status"], "open");
-    assert_eq!(open["schema_version"], 4);
+    assert_eq!(open["schema_version"], 5);
     assert_eq!(open["entries"], 2);
     let open_digest = open["digest"]
         .as_str()
@@ -314,7 +315,7 @@ fn replay_rebuilds_a_recorded_compressed_view_without_a_provider() {
     assert!(json.status.success());
     let report = json_report(&json);
     let turn = report_turn(&report, "turn-compressed");
-    assert_eq!(turn["schema_version"], 4);
+    assert_eq!(turn["schema_version"], 5);
     assert_eq!(turn["status"], "ok");
     assert_eq!(turn["replay"]["status"], "ok");
     assert_eq!(turn["replay"]["events"], 5);
@@ -1917,4 +1918,321 @@ fn detached_turn_and_lifecycle_signatures_verify_against_an_explicit_trust_sourc
         json_report(&tampered_output)["signatures"][0]["status"],
         "invalid"
     );
+}
+
+#[test]
+fn unknown_v5_events_are_preserved_verified_exported_and_skipped_by_replay() {
+    let temp = TempDir::new("v5-unknown-events");
+    let database = temp.path.join("events.sqlite");
+    let turn = "turn-v5-unknown";
+    let session = SessionId::new("session-v5-unknown");
+    let turn_id = TurnId::new(turn);
+    let mut store = EventStore::open(&database).expect("event store should open");
+    append(
+        &mut store,
+        &TraceEvent::new(
+            turn_id.clone(),
+            None,
+            Some(session.clone()),
+            TracePayload::TurnStarted {
+                mode: TraceTurnMode::Fresh,
+                messages: vec![Message::user("hello")],
+            },
+        ),
+        None,
+        1_000,
+    );
+
+    let session_started = AgentEvent::SessionStarted {
+        session_id: session.clone(),
+        messages: Vec::new(),
+    };
+    append(
+        &mut store,
+        &TraceEvent::new(
+            turn_id.clone(),
+            Some(1),
+            Some(session.clone()),
+            TracePayload::from_agent_event(session_started.clone())
+                .expect("runtime event must encode"),
+        ),
+        Some((&session, &session_started)),
+        1_001,
+    );
+
+    let round_started = AgentEvent::RoundStarted { round: 1 };
+    append(
+        &mut store,
+        &TraceEvent::new(
+            turn_id.clone(),
+            Some(1),
+            Some(session.clone()),
+            TracePayload::from_agent_event(round_started.clone())
+                .expect("runtime event must encode"),
+        ),
+        Some((&session, &round_started)),
+        1_002,
+    );
+    append(
+        &mut store,
+        &TraceEvent::new(
+            turn_id.clone(),
+            Some(1),
+            Some(session.clone()),
+            TracePayload::Event {
+                event_kind: jessica_core::event::EventKind::new("skill.job.enqueued"),
+                version: 1,
+                payload: json!({"job_key": "job-1", "source_digest": "a".repeat(64)}),
+            },
+        ),
+        None,
+        1_003,
+    );
+    append(
+        &mut store,
+        &TraceEvent::new(
+            turn_id.clone(),
+            Some(1),
+            Some(session.clone()),
+            TracePayload::Event {
+                event_kind: jessica_core::event::EventKind::new("governance.policy.denied"),
+                version: 2,
+                payload: json!({"future": true}),
+            },
+        ),
+        None,
+        1_004,
+    );
+
+    let delta = AgentEvent::ModelDelta {
+        text: "answer".to_owned(),
+    };
+    append(
+        &mut store,
+        &TraceEvent::new(
+            turn_id.clone(),
+            Some(1),
+            Some(session.clone()),
+            TracePayload::from_agent_event(delta.clone()).expect("runtime event must encode"),
+        ),
+        Some((&session, &delta)),
+        1_005,
+    );
+    let round_finished = AgentEvent::RoundFinished {
+        round: 1,
+        usage: Some(TokenUsage::new(3, 2)),
+    };
+    append(
+        &mut store,
+        &TraceEvent::new(
+            turn_id.clone(),
+            Some(1),
+            Some(session.clone()),
+            TracePayload::from_agent_event(round_finished.clone())
+                .expect("runtime event must encode"),
+        ),
+        Some((&session, &round_finished)),
+        1_006,
+    );
+    let session_ended = AgentEvent::SessionEnded {
+        session_id: session.clone(),
+        reason: SessionEndReason::Completed,
+    };
+    append(
+        &mut store,
+        &TraceEvent::new(
+            turn_id.clone(),
+            Some(1),
+            Some(session.clone()),
+            TracePayload::from_agent_event(session_ended.clone())
+                .expect("runtime event must encode"),
+        ),
+        Some((&session, &session_ended)),
+        1_007,
+    );
+    append(
+        &mut store,
+        &TraceEvent::new(
+            turn_id,
+            None,
+            None,
+            TracePayload::TurnEnded {
+                reason: SessionEndReason::Completed,
+            },
+        ),
+        None,
+        1_008,
+    );
+    drop(store);
+
+    let config = write_config(&temp, &database);
+    let verified = run_verify(&config, &["--turn", turn, "--json"]);
+    assert!(
+        verified.status.success(),
+        "unknown v5 events must not make the trace invalid:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&verified.stdout),
+        String::from_utf8_lossy(&verified.stderr)
+    );
+    let report = json_report(&verified);
+    let turn_report = report_turn(&report, turn);
+    assert_eq!(turn_report["status"], "ok");
+    assert_eq!(turn_report["schema_version"], 5);
+    assert_eq!(problem_kinds(turn_report), Vec::<&str>::new());
+    let unsupported = turn_report["unsupported_events"]
+        .as_array()
+        .expect("unsupported events must be reported");
+    assert_eq!(unsupported.len(), 2);
+    assert_eq!(unsupported[0]["kind"], "skill.job.enqueued");
+    assert_eq!(unsupported[0]["version"], 1);
+    assert_eq!(unsupported[1]["kind"], "governance.policy.denied");
+    assert_eq!(unsupported[1]["version"], 2);
+
+    let replayed = run_verify(&config, &["--turn", turn, "--replay", "--json"]);
+    assert!(
+        replayed.status.success(),
+        "unknown events must be skipped by replay:\n{}",
+        String::from_utf8_lossy(&replayed.stderr)
+    );
+    let replay_report = json_report(&replayed);
+    assert_eq!(report_turn(&replay_report, turn)["replay"]["status"], "ok");
+
+    let bundle = temp.path.join("v5-bundle.json");
+    let exported = run_trace(
+        &config,
+        "export",
+        &["--turn", turn, "--out", bundle.to_str().expect("utf8 path")],
+    );
+    assert!(
+        exported.status.success(),
+        "v5 trace with unknown events must export:\n{}",
+        String::from_utf8_lossy(&exported.stderr)
+    );
+    let verified_bundle = run_trace(
+        &config,
+        "verify-bundle",
+        &["--bundle", bundle.to_str().expect("utf8 path"), "--json"],
+    );
+    assert!(
+        verified_bundle.status.success(),
+        "exported v5 bundle must verify:\n{}",
+        String::from_utf8_lossy(&verified_bundle.stderr)
+    );
+    let bundle_report = json_report(&verified_bundle);
+    assert_eq!(bundle_report["summary"]["turns"], 1);
+    assert_eq!(bundle_report["summary"]["ok"], 1);
+    let bundle_json: Value =
+        serde_json::from_slice(&std::fs::read(&bundle).expect("bundle should be readable"))
+            .expect("bundle must be JSON");
+    let raw_payloads: Vec<String> = bundle_json["turns"][0]["entries"]
+        .as_array()
+        .expect("entries must be an array")
+        .iter()
+        .filter_map(|entry| entry["payload_json"].as_str().map(str::to_owned))
+        .collect();
+    assert!(
+        raw_payloads
+            .iter()
+            .any(|payload| payload.contains("\"event_kind\":\"skill.job.enqueued\"")),
+        "bundle must retain the unknown event verbatim"
+    );
+}
+
+#[test]
+fn legacy_v4_traces_remain_verifiable_exportable_and_bundle_safe() {
+    let temp = TempDir::new("v4-legacy");
+    let database = temp.path.join("events.sqlite");
+    let turn = "turn-v4-legacy";
+    let session = SessionId::new("session-v4-legacy");
+    let turn_id = TurnId::new(turn);
+    let mut store = EventStore::open(&database).expect("event store should open");
+
+    let mut started_trace = TraceEvent::new(
+        turn_id.clone(),
+        None,
+        Some(session.clone()),
+        TracePayload::TurnStarted {
+            mode: TraceTurnMode::Fresh,
+            messages: vec![Message::user("legacy v4")],
+        },
+    );
+    started_trace.schema_version = 4;
+    append(&mut store, &started_trace, None, 2_000);
+
+    for (offset, event) in [
+        AgentEvent::SessionStarted {
+            session_id: session.clone(),
+            messages: vec![Message::user("legacy v4")],
+        },
+        AgentEvent::RoundStarted { round: 1 },
+        AgentEvent::ModelDelta {
+            text: "v4 answer".to_owned(),
+        },
+        AgentEvent::RoundFinished {
+            round: 1,
+            usage: Some(TokenUsage::new(2, 1)),
+        },
+        AgentEvent::SessionEnded {
+            session_id: session.clone(),
+            reason: SessionEndReason::Completed,
+        },
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut trace = traced_agent(&turn_id, &session, 1, event.clone());
+        trace.schema_version = 4;
+        append(
+            &mut store,
+            &trace,
+            Some((&session, &event)),
+            2_001 + i64::try_from(offset).expect("offset fits"),
+        );
+    }
+    let mut ended_trace = TraceEvent::new(
+        turn_id,
+        None,
+        None,
+        TracePayload::TurnEnded {
+            reason: SessionEndReason::Completed,
+        },
+    );
+    ended_trace.schema_version = 4;
+    append(&mut store, &ended_trace, None, 2_010);
+    drop(store);
+
+    let config = write_config(&temp, &database);
+    let verified = run_verify(&config, &["--turn", turn, "--json"]);
+    assert!(
+        verified.status.success(),
+        "v4 trace must verify:\n{}",
+        String::from_utf8_lossy(&verified.stderr)
+    );
+    let report = json_report(&verified);
+    let turn_report = report_turn(&report, turn);
+    assert_eq!(turn_report["status"], "ok");
+    assert_eq!(turn_report["schema_version"], 4);
+    assert_eq!(problem_kinds(turn_report), Vec::<&str>::new());
+
+    let bundle = temp.path.join("v4-bundle.json");
+    let exported = run_trace(
+        &config,
+        "export",
+        &["--turn", turn, "--out", bundle.to_str().expect("utf8 path")],
+    );
+    assert!(
+        exported.status.success(),
+        "v4 trace must export:\n{}",
+        String::from_utf8_lossy(&exported.stderr)
+    );
+    let bundle_verified = run_trace(
+        &config,
+        "verify-bundle",
+        &["--bundle", bundle.to_str().expect("utf8 path"), "--json"],
+    );
+    assert!(
+        bundle_verified.status.success(),
+        "v4 bundle must verify:\n{}",
+        String::from_utf8_lossy(&bundle_verified.stderr)
+    );
+    assert_eq!(json_report(&bundle_verified)["summary"]["ok"], 1);
 }

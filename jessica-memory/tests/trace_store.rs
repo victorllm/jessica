@@ -1,11 +1,12 @@
 //! Behavioral tests for the versioned trace store.
 
+#![allow(deprecated)]
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use jessica_core::trace::{TraceEvent, TraceGapReason, TracePayload, TraceTurnMode, TurnId};
 use jessica_core::types::{AgentEvent, Message, SessionEndReason, SessionId};
-use jessica_memory::{EventStore, EventStoreError, Timestamp};
+use jessica_memory::{EventStore, EventStoreError, Timestamp, TracedWrite};
 use rusqlite::{Connection, params};
 use serde_json::json;
 
@@ -223,7 +224,7 @@ fn a_complete_turn_is_written_losslessly_and_reads_back_closed() {
 
     let raw: String = appended[3].payload_json().to_owned();
     let raw: serde_json::Value = serde_json::from_str(&raw).expect("payload must be JSON");
-    assert_eq!(raw["schema_version"], json!(4));
+    assert_eq!(raw["schema_version"], json!(5));
     assert_eq!(raw["attempt"], json!(1));
     assert_eq!(raw["session_id"], json!("cli-complete"));
     assert_eq!(raw["payload"]["kind"], json!("agent"));
@@ -412,7 +413,7 @@ fn child_agent_evidence_round_trips_as_trace_only_entries() {
         .expect("child payload should exist");
     let raw_payload: serde_json::Value =
         serde_json::from_str(&raw_payload).expect("payload must be JSON");
-    assert_eq!(raw_payload["schema_version"], json!(4));
+    assert_eq!(raw_payload["schema_version"], json!(5));
     assert_eq!(raw_payload["attempt"], json!(1));
     assert_eq!(raw_payload["session_id"], json!("child-session"));
     assert_eq!(raw_payload["payload"]["kind"], json!("child_agent"));
@@ -975,7 +976,7 @@ fn envelope_context_is_validated_before_storage() {
     ));
 
     let mut future = started(&turn, &session);
-    future.schema_version = 5;
+    future.schema_version = 6;
     let error = store
         .append_traced(&future, None, Timestamp::from_millis(2))
         .expect_err("an unknown schema version must be rejected");
@@ -1146,7 +1147,7 @@ fn a_trace_append_and_its_legacy_mirror_roll_back_together() {
         .execute(
             "INSERT INTO trace_events \
              (turn_id, seq, schema_version, payload_kind, payload_json, timestamp) \
-             VALUES (?1, 3, 4, 'gap', '{}', 0)",
+             VALUES (?1, 3, 5, 'gap', '{}', 0)",
             [turn.as_str()],
         )
         .expect("the competing row should insert");
@@ -1158,7 +1159,10 @@ fn a_trace_append_and_its_legacy_mirror_roll_back_together() {
             Timestamp::from_millis(3),
         )
         .expect_err("the duplicate trace sequence must fail the whole append");
-    assert!(matches!(error, EventStoreError::TraceStore { .. }));
+    assert!(
+        matches!(error, EventStoreError::TraceStore { .. }),
+        "unexpected error: {error:?}"
+    );
 
     let legacy = store.events(&session).expect("legacy events should load");
     assert_eq!(
@@ -1478,7 +1482,7 @@ fn structurally_corrupt_traces_are_rejected_instead_of_partially_returned() {
         .execute(
             "INSERT INTO trace_events \
              (turn_id, seq, schema_version, payload_kind, event_type, payload_json, timestamp) \
-             VALUES (?1, 1, 4, 'agent', 'model_delta', ?2, 0)",
+             VALUES (?1, 1, 5, 'agent', 'model_delta', ?2, 0)",
             params![missing_start.as_str(), agent_payload],
         )
         .expect("row should insert");
@@ -1499,7 +1503,7 @@ fn structurally_corrupt_traces_are_rejected_instead_of_partially_returned() {
                 "INSERT INTO trace_events \
                  (turn_id, seq, schema_version, payload_kind, event_type, attempt, session_id, \
                   payload_json, timestamp) \
-                 VALUES (?1, ?2, 4, ?3, ?4, NULL, ?5, ?6, 0)",
+                 VALUES (?1, ?2, 5, ?3, ?4, NULL, ?5, ?6, 0)",
                 params![
                     gap_turn.as_str(),
                     seq,
@@ -1532,7 +1536,7 @@ fn structurally_corrupt_traces_are_rejected_instead_of_partially_returned() {
         .execute(
             "INSERT INTO trace_events \
              (turn_id, seq, schema_version, payload_kind, event_type, payload_json, timestamp) \
-             VALUES (?1, 1, 4, 'gap', NULL, ?2, 0)",
+             VALUES (?1, 1, 5, 'gap', NULL, ?2, 0)",
             params![wrong_kind_turn.as_str(), wrong_kind_payload],
         )
         .expect("row should insert");
@@ -1550,7 +1554,7 @@ fn structurally_corrupt_traces_are_rejected_instead_of_partially_returned() {
             "INSERT INTO trace_events \
              (turn_id, seq, schema_version, payload_kind, event_type, session_id, payload_json, \
               timestamp) \
-             VALUES (?1, 1, 4, 'turn_started', NULL, ?2, ?3, 0)",
+             VALUES (?1, 1, 5, 'turn_started', NULL, ?2, ?3, 0)",
             params![
                 wrong_closed_turn.as_str(),
                 session.as_str(),
@@ -1808,7 +1812,7 @@ fn traces_from_a_future_schema_version_are_rejected_on_read() {
     let turn = TurnId::new("turn-future-read");
     let session = SessionId::new("cli-future-read");
     let mut start = started(&turn, &session);
-    start.schema_version = 5;
+    start.schema_version = 6;
     connection
         .execute(
             "INSERT INTO trace_heads (turn_id, last_seq, closed, created_at) VALUES (?1, 1, 0, 0)",
@@ -1820,7 +1824,7 @@ fn traces_from_a_future_schema_version_are_rejected_on_read() {
             "INSERT INTO trace_events \
              (turn_id, seq, schema_version, payload_kind, event_type, session_id, payload_json, \
               timestamp) \
-             VALUES (?1, 1, 5, 'turn_started', NULL, ?2, ?3, 0)",
+             VALUES (?1, 1, 6, 'turn_started', NULL, ?2, ?3, 0)",
             params![
                 turn.as_str(),
                 session.as_str(),
@@ -1838,7 +1842,7 @@ fn traces_from_a_future_schema_version_are_rejected_on_read() {
         matches!(
             &error,
             EventStoreError::TraceInvalid { message, .. }
-                if message.contains("unsupported trace schema version 5")
+                if message.contains("unsupported trace schema version 6")
         ),
         "unexpected error: {error:?}"
     );
@@ -1962,6 +1966,367 @@ fn a_read_only_open_rejects_a_newer_schema_without_touching_it() {
                 found: 5,
                 supported: 4
             }
+        ),
+        "unexpected error: {error:?}"
+    );
+}
+
+#[test]
+fn batch_append_matches_single_append_sequence_chain_and_legacy_mirror() {
+    let turn = TurnId::new("turn-batch-parity");
+    let session = SessionId::new("session-batch-parity");
+    let session_started = AgentEvent::SessionStarted {
+        session_id: session.clone(),
+        messages: Vec::new(),
+    };
+    let first = AgentEvent::ModelDelta {
+        text: "one".to_owned(),
+    };
+    let second = AgentEvent::ModelDelta {
+        text: "two".to_owned(),
+    };
+    let session_ended = AgentEvent::SessionEnded {
+        session_id: session.clone(),
+        reason: SessionEndReason::Completed,
+    };
+    let traces = [
+        started(&turn, &session),
+        agent(&turn, 1, &session, session_started.clone()),
+        agent(&turn, 1, &session, first.clone()),
+        agent(&turn, 1, &session, second.clone()),
+        agent(&turn, 1, &session, session_ended.clone()),
+        ended(&turn, SessionEndReason::Completed),
+    ];
+    let timestamps: Vec<Timestamp> = (10..16).map(Timestamp::from_millis).collect();
+
+    let mut single = EventStore::open_in_memory().expect("single store must open");
+    single
+        .append_traced(&traces[0], None, timestamps[0])
+        .expect("turn_started");
+    single
+        .append_traced(
+            &traces[1],
+            Some((&session, &session_started)),
+            timestamps[1],
+        )
+        .expect("session_started");
+    single
+        .append_traced(&traces[2], Some((&session, &first)), timestamps[2])
+        .expect("first delta");
+    single
+        .append_traced(&traces[3], Some((&session, &second)), timestamps[3])
+        .expect("second delta");
+    single
+        .append_traced(&traces[4], Some((&session, &session_ended)), timestamps[4])
+        .expect("session_ended");
+    single
+        .append_traced(&traces[5], None, timestamps[5])
+        .expect("turn_ended");
+
+    let mut batch = EventStore::open_in_memory().expect("batch store must open");
+    let writes = [
+        TracedWrite {
+            trace: &traces[0],
+            legacy: None,
+            timestamp: timestamps[0],
+        },
+        TracedWrite {
+            trace: &traces[1],
+            legacy: Some((&session, &session_started)),
+            timestamp: timestamps[1],
+        },
+        TracedWrite {
+            trace: &traces[2],
+            legacy: Some((&session, &first)),
+            timestamp: timestamps[2],
+        },
+        TracedWrite {
+            trace: &traces[3],
+            legacy: Some((&session, &second)),
+            timestamp: timestamps[3],
+        },
+        TracedWrite {
+            trace: &traces[4],
+            legacy: Some((&session, &session_ended)),
+            timestamp: timestamps[4],
+        },
+        TracedWrite {
+            trace: &traces[5],
+            legacy: None,
+            timestamp: timestamps[5],
+        },
+    ];
+    batch
+        .append_traced_batch(&writes)
+        .expect("batch must commit atomically");
+
+    let single_trace = single
+        .trace_turn(&turn)
+        .expect("single trace read")
+        .expect("single trace exists");
+    let batch_trace = batch
+        .trace_turn(&turn)
+        .expect("batch trace read")
+        .expect("batch trace exists");
+    assert_eq!(single_trace.closed(), batch_trace.closed());
+    assert_eq!(single_trace.events().len(), batch_trace.events().len());
+    for (left, right) in single_trace.events().iter().zip(batch_trace.events()) {
+        assert_eq!(left.seq(), right.seq());
+        assert_eq!(left.payload_json(), right.payload_json());
+        assert_eq!(left.timestamp(), right.timestamp());
+    }
+    assert_eq!(
+        single
+            .events(&session)
+            .expect("single legacy events")
+            .iter()
+            .map(|event| (event.seq(), event.event()))
+            .collect::<Vec<_>>(),
+        batch
+            .events(&session)
+            .expect("batch legacy events")
+            .iter()
+            .map(|event| (event.seq(), event.event()))
+            .collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn batch_append_rolls_back_all_entries_when_one_entry_is_invalid() {
+    let mut store = EventStore::open_in_memory().expect("store must open");
+    let turn = TurnId::new("turn-batch-rollback");
+    let session = SessionId::new("session-batch-rollback");
+    store
+        .append_traced(&started(&turn, &session), None, Timestamp::from_millis(1))
+        .expect("turn_started must commit");
+
+    let delta = AgentEvent::ModelDelta {
+        text: "should roll back".to_owned(),
+    };
+    let duplicate_start = started(&turn, &session);
+    let writes = [
+        TracedWrite {
+            trace: &agent(&turn, 1, &session, delta.clone()),
+            legacy: Some((&session, &delta)),
+            timestamp: Timestamp::from_millis(2),
+        },
+        TracedWrite {
+            trace: &duplicate_start,
+            legacy: None,
+            timestamp: Timestamp::from_millis(3),
+        },
+    ];
+    let error = store
+        .append_traced_batch(&writes)
+        .expect_err("duplicate turn_started must fail the whole batch");
+    assert!(
+        matches!(error, EventStoreError::TraceLifecycle { .. }),
+        "unexpected error: {error:?}"
+    );
+
+    let trace = store
+        .trace_turn(&turn)
+        .expect("trace read")
+        .expect("trace exists");
+    assert_eq!(
+        trace.events().len(),
+        1,
+        "only committed turn_started remains"
+    );
+    assert!(
+        store.events(&session).expect("legacy read").is_empty(),
+        "the failed batch must not leave a legacy mirror row"
+    );
+}
+
+#[test]
+fn batch_append_allocates_independent_legacy_sequences_for_multiple_sessions() {
+    let mut store = EventStore::open_in_memory().expect("store must open");
+    let turn = TurnId::new("turn-batch-sessions");
+    let first_session = SessionId::new("session-a");
+    let second_session = SessionId::new("session-b");
+    let first = AgentEvent::ModelDelta {
+        text: "a1".to_owned(),
+    };
+    let second = AgentEvent::ModelDelta {
+        text: "a2".to_owned(),
+    };
+    let other = AgentEvent::ModelDelta {
+        text: "b1".to_owned(),
+    };
+    let traces = [
+        started(&turn, &first_session),
+        agent(&turn, 1, &first_session, first.clone()),
+        agent(&turn, 1, &first_session, second.clone()),
+        agent(&turn, 1, &second_session, other.clone()),
+        ended(&turn, SessionEndReason::Completed),
+    ];
+    let writes = [
+        TracedWrite {
+            trace: &traces[0],
+            legacy: None,
+            timestamp: Timestamp::from_millis(10),
+        },
+        TracedWrite {
+            trace: &traces[1],
+            legacy: Some((&first_session, &first)),
+            timestamp: Timestamp::from_millis(11),
+        },
+        TracedWrite {
+            trace: &traces[2],
+            legacy: Some((&first_session, &second)),
+            timestamp: Timestamp::from_millis(12),
+        },
+        TracedWrite {
+            trace: &traces[3],
+            legacy: Some((&second_session, &other)),
+            timestamp: Timestamp::from_millis(13),
+        },
+        TracedWrite {
+            trace: &traces[4],
+            legacy: None,
+            timestamp: Timestamp::from_millis(14),
+        },
+    ];
+    store
+        .append_traced_batch(&writes)
+        .expect("batch must commit");
+
+    let first_events = store.events(&first_session).expect("first session events");
+    let second_events = store
+        .events(&second_session)
+        .expect("second session events");
+    assert_eq!(
+        first_events
+            .iter()
+            .map(|event| event.seq())
+            .collect::<Vec<_>>(),
+        vec![1, 2]
+    );
+    assert_eq!(
+        second_events
+            .iter()
+            .map(|event| event.seq())
+            .collect::<Vec<_>>(),
+        vec![1]
+    );
+    assert!(
+        store
+            .trace_turn(&turn)
+            .expect("trace read")
+            .expect("trace exists")
+            .closed()
+    );
+}
+
+#[test]
+fn v5_generic_events_preserve_unknown_kind_version_chain_and_reopen() {
+    let database = TempDatabase::new("v5-generic");
+    let turn = TurnId::new("turn-v5-generic");
+    let session = SessionId::new("cli-v5-generic");
+    let unknown_payload = json!({"nested": {"value": 42}, "items": ["a", "b"]});
+    let unknown = TraceEvent::new(
+        turn.clone(),
+        Some(1),
+        Some(session.clone()),
+        TracePayload::Event {
+            event_kind: jessica_core::event::EventKind::new("future.domain.event"),
+            version: 9,
+            payload: unknown_payload.clone(),
+        },
+    );
+    let delta = AgentEvent::ModelDelta {
+        text: "generic".to_owned(),
+    };
+    let delta_trace = TraceEvent::new(
+        turn.clone(),
+        Some(1),
+        Some(session.clone()),
+        TracePayload::from_agent_event(delta.clone()).expect("runtime event must encode"),
+    );
+
+    let mut store = EventStore::open(database.path()).expect("store should open");
+    store
+        .append_traced(&started(&turn, &session), None, Timestamp::from_millis(1))
+        .expect("turn_started must append");
+    store
+        .append_traced(&unknown, None, Timestamp::from_millis(2))
+        .expect("unknown domain event must be preserved without a legacy mirror");
+    store
+        .append_traced(
+            &delta_trace,
+            Some((&session, &delta)),
+            Timestamp::from_millis(3),
+        )
+        .expect("runtime event must append with its mirror");
+    store
+        .append_traced(
+            &ended(&turn, SessionEndReason::Completed),
+            None,
+            Timestamp::from_millis(4),
+        )
+        .expect("turn_ended must append");
+    let digest = store
+        .trace_turn(&turn)
+        .expect("trace should read")
+        .expect("trace should exist")
+        .digest()
+        .to_owned();
+    assert_eq!(digest.len(), 64, "the chain digest must be SHA-256 hex");
+
+    let raw_connection = Connection::open(database.path()).expect("raw connection should open");
+    let raw: String = raw_connection
+        .query_row(
+            "SELECT payload_json FROM trace_events WHERE turn_id = ?1 AND seq = 2",
+            [turn.as_str()],
+            |row| row.get(0),
+        )
+        .expect("raw payload should be readable");
+    drop(raw_connection);
+    let raw: serde_json::Value = serde_json::from_str(&raw).expect("payload must be JSON");
+    assert_eq!(raw["payload"]["kind"], json!("event"));
+    assert_eq!(raw["payload"]["event_kind"], json!("future.domain.event"));
+    assert_eq!(raw["payload"]["version"], json!(9));
+    assert_eq!(raw["payload"]["payload"], unknown_payload);
+    drop(store);
+
+    let reopened = EventStore::open(database.path()).expect("store should reopen");
+    let trace = reopened
+        .trace_turn(&turn)
+        .expect("trace should read after reopen")
+        .expect("trace should exist");
+    assert!(trace.closed());
+    assert_eq!(trace.digest(), digest);
+    assert_eq!(trace.events()[1].event().payload, unknown.payload);
+    assert!(trace.events()[1].event().legacy_agent_event().is_none());
+    assert_eq!(trace.events()[2].event().legacy_agent_event(), Some(delta));
+}
+
+#[test]
+fn v5_runtime_events_with_a_session_require_a_legacy_mirror() {
+    let mut store = EventStore::open_in_memory().expect("store should open");
+    let turn = TurnId::new("turn-v5-mirror");
+    let session = SessionId::new("cli-v5-mirror");
+    store
+        .append_traced(&started(&turn, &session), None, Timestamp::from_millis(1))
+        .expect("turn_started must append");
+    let event = AgentEvent::ModelDelta {
+        text: "unmirrored".to_owned(),
+    };
+    let trace = TraceEvent::new(
+        turn,
+        Some(1),
+        Some(session),
+        TracePayload::from_agent_event(event).expect("runtime event must encode"),
+    );
+    let error = store
+        .append_traced(&trace, None, Timestamp::from_millis(2))
+        .expect_err("a session-scoped runtime event without a mirror must be rejected");
+    assert!(
+        matches!(
+            &error,
+            EventStoreError::TraceInvalid { message, .. }
+                if message.contains("required legacy mirror")
         ),
         "unexpected error: {error:?}"
     );

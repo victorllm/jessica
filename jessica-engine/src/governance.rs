@@ -16,6 +16,7 @@
 //! error result and may adapt. Permission denial, cancellation, timeout, and
 //! delivery failure are also model-facing errors and never run the tool.
 
+#![allow(deprecated)]
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -79,6 +80,21 @@ impl GovernanceState {
     /// Returns whether a budget trip has already occurred.
     pub fn tripped(&self) -> bool {
         self.tripped.load(Ordering::SeqCst)
+    }
+
+    /// Marks the turn as tripped without emitting an event.
+    ///
+    /// The synchronous pre-tool gate uses this to reserve the single trip while
+    /// `AgentLoop` emits the structured `BudgetExceeded` event through the
+    /// producer sink. The first caller receives `true`; later callers observe
+    /// that the trip was already recorded.
+    pub(crate) fn reserve_trip(&self) -> bool {
+        if self.tripped.swap(true, Ordering::SeqCst) {
+            false
+        } else {
+            self.cancel.cancel();
+            true
+        }
     }
 
     /// Returns the number of tokens charged so far.

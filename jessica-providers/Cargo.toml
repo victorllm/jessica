@@ -2,9 +2,11 @@
 name = "jessica-providers"
 version.workspace = true
 edition = "2024"
+publish = false
 
 [dependencies]
 jessica-core = { path = "../jessica-core" }
+jessica-observability = { path = "../jessica-observability" }
 async-trait = { workspace = true }
 futures = { workspace = true }
 reqwest = { workspace = true }

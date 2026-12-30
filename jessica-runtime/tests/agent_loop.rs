@@ -1,5 +1,6 @@
 //! Behaviour tests for the agent loop.
 
+#![allow(deprecated)]
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -994,4 +995,313 @@ async fn a_rejected_event_and_the_rest_of_the_run_are_never_broadcast() {
         !observed.contains(&rejected),
         "the rejected event must not appear on the observer channel"
     );
+}
+
+/// Control gate that always stops before tools execute.
+struct StopBeforeTools {
+    observed_round: Arc<Mutex<Option<u32>>>,
+}
+
+impl jessica_runtime::PreToolGate for StopBeforeTools {
+    fn check(
+        &self,
+        checkpoint: &jessica_runtime::PreToolCheckpoint<'_>,
+    ) -> jessica_runtime::PreToolDecision {
+        *self.observed_round.lock().expect("round mutex poisoned") = Some(checkpoint.round);
+        assert_eq!(checkpoint.tool_calls.len(), 1);
+        jessica_runtime::PreToolDecision::Stop {
+            event: Some(Box::new(AgentEvent::BudgetExceeded {
+                kind: BudgetKind::Stuck,
+                message: "pre-tool gate stopped the round".to_owned(),
+            })),
+        }
+    }
+}
+
+#[tokio::test]
+async fn pre_tool_gate_stops_before_any_tool_side_effect() {
+    let executions = Arc::new(Mutex::new(Vec::new()));
+    let mut tools = ToolRegistry::new();
+    tools
+        .register(Arc::new(RecordingTool::new(
+            "echo",
+            Arc::clone(&executions),
+            ToolResult::success("call-1", "executed"),
+        )))
+        .expect("tool must register");
+    let provider = Arc::new(MockProvider::new(vec![tool_call_response("call-1")]));
+    let (events, mut receiver) = broadcast::channel(64);
+    let observed_round = Arc::new(Mutex::new(None));
+    let agent = AgentLoop::new(provider, Arc::new(tools), test_budget(2), events)
+        .with_pre_tool_gate(Arc::new(StopBeforeTools {
+            observed_round: Arc::clone(&observed_round),
+        }));
+
+    let run = agent
+        .run_with_transcript(
+            session_id(),
+            vec![Message::user("go")],
+            None,
+            CancellationToken::new(),
+        )
+        .await;
+
+    assert_eq!(run.reason, SessionEndReason::BudgetExceeded);
+    assert_eq!(
+        *observed_round.lock().expect("round mutex poisoned"),
+        Some(1)
+    );
+    assert!(
+        executions
+            .lock()
+            .expect("executions mutex poisoned")
+            .is_empty(),
+        "the tool must not execute after a stop decision"
+    );
+    let emitted = drain(&mut receiver);
+    assert!(
+        !emitted
+            .iter()
+            .any(|event| matches!(event, AgentEvent::ToolCallStarted { .. })),
+        "a stopped round must not announce a started tool call"
+    );
+    assert_eq!(
+        emitted,
+        vec![
+            started(vec![Message::user("go")]),
+            round_started(1),
+            round_finished(1),
+            AgentEvent::BudgetExceeded {
+                kind: BudgetKind::Stuck,
+                message: "pre-tool gate stopped the round".to_owned(),
+            },
+            ended(SessionEndReason::BudgetExceeded),
+        ]
+    );
+}
+
+/// Control gate that records how many calls were in the stopped batch.
+struct StopBatchBeforeDispatch {
+    seen: Arc<Mutex<Vec<usize>>>,
+}
+
+impl jessica_runtime::PreToolGate for StopBatchBeforeDispatch {
+    fn check(
+        &self,
+        checkpoint: &jessica_runtime::PreToolCheckpoint<'_>,
+    ) -> jessica_runtime::PreToolDecision {
+        self.seen
+            .lock()
+            .expect("batch size mutex poisoned")
+            .push(checkpoint.tool_calls.len());
+        jessica_runtime::PreToolDecision::Stop {
+            event: Some(Box::new(AgentEvent::BudgetExceeded {
+                kind: BudgetKind::Stuck,
+                message: "batch stopped before dispatch".to_owned(),
+            })),
+        }
+    }
+}
+
+#[tokio::test]
+async fn pre_tool_gate_stops_a_delegation_batch_before_any_child_dispatches() {
+    let executions = Arc::new(Mutex::new(Vec::new()));
+    let mut tools = ToolRegistry::new();
+    tools
+        .register(Arc::new(RecordingTool::new(
+            jessica_runtime::DELEGATE_TASK_TOOL_NAME,
+            Arc::clone(&executions),
+            ToolResult::success("call-1", "child output"),
+        )))
+        .expect("delegate tool must register");
+    let provider = Arc::new(MockProvider::new(vec![Response::Events(vec![
+        LlmEvent::ToolCallRequested {
+            call: ToolCall::new(
+                "call-1",
+                jessica_runtime::DELEGATE_TASK_TOOL_NAME,
+                json!({"task": "one"}),
+            ),
+        },
+        LlmEvent::ToolCallRequested {
+            call: ToolCall::new(
+                "call-2",
+                jessica_runtime::DELEGATE_TASK_TOOL_NAME,
+                json!({"task": "two"}),
+            ),
+        },
+        LlmEvent::Done { usage: None },
+    ])]));
+    let (events, mut receiver) = broadcast::channel(64);
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let agent = AgentLoop::new(provider, Arc::new(tools), test_budget(2), events)
+        .with_batch_policy(Arc::new(jessica_runtime::DelegationBatchPolicy::new(2)))
+        .with_pre_tool_gate(Arc::new(StopBatchBeforeDispatch {
+            seen: Arc::clone(&seen),
+        }));
+
+    let run = agent
+        .run_with_transcript(
+            session_id(),
+            vec![Message::user("delegate")],
+            None,
+            CancellationToken::new(),
+        )
+        .await;
+
+    assert_eq!(run.reason, SessionEndReason::BudgetExceeded);
+    assert_eq!(*seen.lock().expect("batch mutex poisoned"), vec![2]);
+    assert!(
+        executions
+            .lock()
+            .expect("executions mutex poisoned")
+            .is_empty(),
+        "no batch member may run after a stop decision"
+    );
+    assert!(
+        !drain(&mut receiver)
+            .iter()
+            .any(|event| matches!(event, AgentEvent::ToolCallStarted { .. }))
+    );
+}
+
+#[tokio::test]
+async fn deterministic_delta_coalescing_merges_until_fragment_threshold_and_flushes_before_done() {
+    let provider = Arc::new(MockProvider::new(vec![Response::Events(vec![
+        LlmEvent::TextDelta {
+            text: "a".to_owned(),
+        },
+        LlmEvent::TextDelta {
+            text: "b".to_owned(),
+        },
+        LlmEvent::TextDelta {
+            text: "c".to_owned(),
+        },
+        LlmEvent::TextDelta {
+            text: "d".to_owned(),
+        },
+        LlmEvent::TextDelta {
+            text: "e".to_owned(),
+        },
+        LlmEvent::Done { usage: None },
+    ])]));
+    let (events, mut receiver) = broadcast::channel(64);
+    let agent = AgentLoop::new(
+        provider,
+        Arc::new(ToolRegistry::new()),
+        test_budget(2),
+        events,
+    )
+    .with_delta_coalescing(1024, 3);
+
+    let run = agent
+        .run_with_transcript(
+            session_id(),
+            vec![Message::user("go")],
+            None,
+            CancellationToken::new(),
+        )
+        .await;
+
+    assert_eq!(run.reason, SessionEndReason::Completed);
+    assert_eq!(run.messages.last(), Some(&Message::assistant("abcde")));
+    let emitted = drain(&mut receiver);
+    let deltas: Vec<&str> = emitted
+        .iter()
+        .filter_map(|event| match event {
+            AgentEvent::ModelDelta { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(deltas, vec!["abc", "de"]);
+}
+
+#[tokio::test]
+async fn deterministic_delta_coalescing_flushes_on_byte_threshold_and_terminal() {
+    let provider = Arc::new(MockProvider::new(vec![Response::Events(vec![
+        LlmEvent::TextDelta {
+            text: "ab".to_owned(),
+        },
+        LlmEvent::TextDelta {
+            text: "cd".to_owned(),
+        },
+        LlmEvent::TextDelta {
+            text: "ef".to_owned(),
+        },
+        LlmEvent::TextDelta {
+            text: "gh".to_owned(),
+        },
+        LlmEvent::TextDelta {
+            text: "ij".to_owned(),
+        },
+        LlmEvent::Done { usage: None },
+    ])]));
+    let (events, mut receiver) = broadcast::channel(64);
+    let agent = AgentLoop::new(
+        provider,
+        Arc::new(ToolRegistry::new()),
+        test_budget(2),
+        events,
+    )
+    .with_delta_coalescing(4, 100);
+
+    let run = agent
+        .run_with_transcript(
+            session_id(),
+            vec![Message::user("go")],
+            None,
+            CancellationToken::new(),
+        )
+        .await;
+
+    assert_eq!(run.reason, SessionEndReason::Completed);
+    let emitted = drain(&mut receiver);
+    let deltas: Vec<&str> = emitted
+        .iter()
+        .filter_map(|event| match event {
+            AgentEvent::ModelDelta { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(deltas, vec!["abcd", "efgh", "ij"]);
+}
+
+#[tokio::test]
+async fn deterministic_delta_coalescing_flushes_partial_text_on_cancellation() {
+    let provider = Arc::new(MockProvider::new(vec![Response::EventsThenPending(vec![
+        LlmEvent::TextDelta {
+            text: "partial".to_owned(),
+        },
+    ])]));
+    let (events, mut receiver) = broadcast::channel(64);
+    let cancel = CancellationToken::new();
+    let agent = AgentLoop::new(
+        provider,
+        Arc::new(ToolRegistry::new()),
+        test_budget(4),
+        events,
+    )
+    .with_delta_coalescing(1024, 8);
+    let task_cancel = cancel.clone();
+
+    let handle = tokio::spawn(async move {
+        agent
+            .run_with_transcript(session_id(), vec![Message::user("go")], None, task_cancel)
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    cancel.cancel();
+    let run = tokio::time::timeout(Duration::from_secs(1), handle)
+        .await
+        .expect("the agent must stop after cancellation")
+        .expect("the agent task must not panic");
+
+    assert_eq!(run.reason, SessionEndReason::Cancelled);
+    let emitted = drain(&mut receiver);
+    assert!(
+        emitted.contains(&AgentEvent::ModelDelta {
+            text: "partial".to_owned()
+        }),
+        "buffered text must be flushed before the terminal event: {emitted:?}"
+    );
+    assert_eq!(emitted.last(), Some(&ended(SessionEndReason::Cancelled)));
 }

@@ -1,5 +1,6 @@
 //! Behaviour tests for the single-level child agent executor.
 
+#![allow(deprecated)]
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};

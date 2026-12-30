@@ -316,10 +316,8 @@ async fn an_external_embedder_runs_a_tool_turn_with_a_required_trace() {
     );
     assert!(
         events.iter().any(|stored| matches!(
-            &stored.event().payload,
-            TracePayload::Agent {
-                event: AgentEvent::ToolCallStarted { call }
-            } if call.name == "echo"
+            stored.event().legacy_agent_event(),
+            Some(AgentEvent::ToolCallStarted { call }) if call.name == "echo"
         )),
         "the trace must contain the tool call: {events:?}"
     );

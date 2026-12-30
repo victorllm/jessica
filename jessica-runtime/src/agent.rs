@@ -1,9 +1,10 @@
 //! Agent-loop state machine.
 //!
-//! The loop is intentionally free of Phase 2 governance. Only the structural
-//! round limit is enforced here; token, tool-timeout, stuck and result-size
-//! limits are added by harness guards later.
+//! The loop owns structural round and tool-call limits plus an optional
+//! synchronous pre-tool control gate. Concrete governance policies are injected
+//! by the caller; the runtime never depends on harness, engine, or storage.
 
+#![allow(deprecated)]
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
@@ -22,6 +23,107 @@ use tokio_util::sync::CancellationToken;
 use crate::batch::BatchScope;
 use crate::delegation::DELEGATE_TASK_TOOL_NAME;
 use crate::recovery::SessionCheckpoint;
+
+/// One model round offered to a pre-tool control gate.
+///
+/// The gate runs after the model response and before any requested tool is
+/// admitted. It therefore sees the complete assistant output and every tool
+/// call in the round, while no tool side effect has happened yet.
+#[derive(Debug, Clone, Copy)]
+pub struct PreToolCheckpoint<'a> {
+    /// One-based model round number within the session.
+    pub round: u32,
+    /// Assistant text accumulated in this round.
+    pub last_output: &'a str,
+    /// Tool calls requested by this model response, in provider order.
+    pub tool_calls: &'a [ToolCall],
+}
+
+/// Decision produced by a [`PreToolGate`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum PreToolDecision {
+    /// Admission may continue and the requested tools may execute.
+    Allow,
+    /// Stop the run before any requested tool executes.
+    ///
+    /// When `event` is present, the loop records and broadcasts it before the
+    /// terminal event. `None` means the gate already recorded the stop event
+    /// through its own producer-side path.
+    Stop {
+        /// Structured budget event to record before the terminal event.
+        ///
+        /// Boxed so the common `Allow` path does not pay for the large event
+        /// payload inline.
+        event: Option<Box<AgentEvent>>,
+    },
+}
+
+/// Synchronous control checkpoint evaluated before tool execution.
+///
+/// The loop owns the execution decision: a `Stop` decision prevents every
+/// requested tool in the round from running. A gate must be deterministic and
+/// must not perform I/O; adapters that need to persist a stop event should do
+/// so through their own producer-side state before returning.
+pub trait PreToolGate: Send + Sync {
+    /// Evaluates one model round before any requested tool is admitted.
+    fn check(&self, checkpoint: &PreToolCheckpoint<'_>) -> PreToolDecision;
+}
+
+/// Deterministic thresholds for coalescing consecutive provider text deltas.
+#[derive(Debug, Clone, Copy)]
+struct DeltaCoalescing {
+    /// Flush once the buffered UTF-8 byte length reaches this threshold.
+    max_bytes: usize,
+    /// Flush once this many provider deltas have been buffered.
+    max_deltas: usize,
+}
+
+/// Buffers provider text deltas until a deterministic structural boundary.
+struct DeltaBuffer {
+    /// Disabled when `None`, preserving one emitted delta per provider event.
+    config: Option<DeltaCoalescing>,
+    /// Text accumulated since the last flush.
+    text: String,
+    /// Number of provider deltas accumulated since the last flush.
+    deltas: usize,
+}
+
+impl DeltaBuffer {
+    /// Creates a buffer with the optional coalescing thresholds.
+    fn new(config: Option<DeltaCoalescing>) -> Self {
+        Self {
+            config,
+            text: String::new(),
+            deltas: 0,
+        }
+    }
+
+    /// Buffers `text` and returns a completed delta to emit when a threshold is hit.
+    fn push(&mut self, text: &str) -> Option<String> {
+        let Some(config) = self.config else {
+            return Some(text.to_owned());
+        };
+        if !text.is_empty() {
+            self.text.push_str(text);
+            self.deltas = self.deltas.saturating_add(1);
+        }
+        if self.text.len() >= config.max_bytes || self.deltas >= config.max_deltas {
+            self.take()
+        } else {
+            None
+        }
+    }
+
+    /// Flushes any buffered text before a structural boundary.
+    fn take(&mut self) -> Option<String> {
+        self.deltas = 0;
+        if self.text.is_empty() {
+            None
+        } else {
+            Some(std::mem::take(&mut self.text))
+        }
+    }
+}
 
 /// Decides whether a round of tool calls runs as a bounded sibling batch.
 ///
@@ -100,8 +202,9 @@ pub struct TranscriptRun {
 /// `Budget::max_rounds` is the maximum number of model calls. When the final
 /// allowed round still requests tools, those tools are executed as in any other
 /// round, and the session then ends with [`SessionEndReason::BudgetExceeded`]
-/// because the model can no longer see their results. The other budget
-/// dimensions are enforced by Phase 2 guards, not by this loop.
+/// because the model can no longer see their results. Other budget dimensions
+/// are enforced by an optional [`PreToolGate`] and by wrappers supplied by the
+/// caller, not by the loop itself.
 pub struct AgentLoop {
     provider: Arc<dyn LlmProvider>,
     tools: Arc<ToolRegistry>,
@@ -109,6 +212,8 @@ pub struct AgentLoop {
     events: broadcast::Sender<AgentEvent>,
     sink: Option<Arc<dyn EventSink>>,
     batch: Option<Arc<dyn BatchPolicy>>,
+    pre_tool_gate: Option<Arc<dyn PreToolGate>>,
+    delta_coalescing: Option<DeltaCoalescing>,
 }
 
 impl AgentLoop {
@@ -130,6 +235,8 @@ impl AgentLoop {
             events,
             sink: None,
             batch: None,
+            pre_tool_gate: None,
+            delta_coalescing: None,
         }
     }
 
@@ -151,6 +258,31 @@ impl AgentLoop {
     /// Without a policy every round runs tools sequentially in call order.
     pub fn with_batch_policy(mut self, policy: Arc<dyn BatchPolicy>) -> Self {
         self.batch = Some(policy);
+        self
+    }
+
+    /// Attaches the synchronous control gate evaluated before tool execution.
+    ///
+    /// Without a gate every requested tool is admitted. With a gate, a `Stop`
+    /// decision prevents every requested tool in the round from running and
+    /// ends the session with [`SessionEndReason::BudgetExceeded`].
+    pub fn with_pre_tool_gate(mut self, gate: Arc<dyn PreToolGate>) -> Self {
+        self.pre_tool_gate = Some(gate);
+        self
+    }
+
+    /// Enables deterministic coalescing of consecutive model text deltas.
+    ///
+    /// The buffer flushes when it reaches `max_bytes` UTF-8 bytes or
+    /// `max_deltas` provider fragments, and at every non-text structural
+    /// boundary (`ToolCallRequested`, `Done`, `Error`, cancellation). No wall
+    /// clock is consulted, so the event boundaries remain deterministic for a
+    /// given provider event sequence.
+    pub fn with_delta_coalescing(mut self, max_bytes: usize, max_deltas: usize) -> Self {
+        self.delta_coalescing = Some(DeltaCoalescing {
+            max_bytes: max_bytes.max(1),
+            max_deltas: max_deltas.max(1),
+        });
         self
     }
 
@@ -185,6 +317,10 @@ impl AgentLoop {
     /// Unknown tools are reported to the model as failed [`ToolResult`]s
     /// instead of terminating the session, allowing the model to correct
     /// itself.
+    ///
+    /// When a [`PreToolGate`] returns [`PreToolDecision::Stop`], no requested
+    /// tool in that round is announced or executed; an optional stop event is
+    /// recorded before the terminal `SessionEnded(BudgetExceeded)` event.
     pub async fn run(
         &self,
         session_id: SessionId,
@@ -234,13 +370,44 @@ impl AgentLoop {
         checkpoint: SessionCheckpoint,
         cancel: CancellationToken,
     ) -> SessionEndReason {
-        let (session_id, messages, rounds_completed, end_reason) = checkpoint.into_parts();
-        if let Some(reason) = end_reason {
-            return reason;
-        }
-        self.run_loop(session_id, messages, rounds_completed, false, cancel, None)
+        self.resume_with_transcript(checkpoint, None, cancel)
             .await
             .reason
+    }
+
+    /// Resumes from a checkpoint and returns the structured transcript.
+    ///
+    /// This is the transcript-preserving form of [`AgentLoop::resume`]. A
+    /// checkpoint that already contains a terminal event returns the recorded
+    /// reason and its recorded messages without emitting any event.
+    pub async fn resume_with_transcript(
+        &self,
+        checkpoint: SessionCheckpoint,
+        max_tool_calls: Option<u32>,
+        cancel: CancellationToken,
+    ) -> TranscriptRun {
+        let (session_id, messages, rounds_completed, end_reason) = checkpoint.into_parts();
+        if let Some(reason) = end_reason {
+            return TranscriptRun {
+                reason,
+                messages,
+                rounds: 0,
+                tool_calls: 0,
+                tool_errors: 0,
+                first_tool_error: None,
+                error: None,
+                tool_call_limit_hit: false,
+            };
+        }
+        self.run_loop(
+            session_id,
+            messages,
+            rounds_completed,
+            false,
+            cancel,
+            max_tool_calls,
+        )
+        .await
     }
 
     /// Runs rounds until completion, cancellation, error, or budget exhaustion.
@@ -314,6 +481,31 @@ impl AgentLoop {
                 return self
                     .finish(session_id, SessionEndReason::Completed, messages, state)
                     .await;
+            }
+
+            if let Some(gate) = &self.pre_tool_gate {
+                let checkpoint = PreToolCheckpoint {
+                    round,
+                    last_output: messages
+                        .last()
+                        .map_or("", |message| message.content.as_str()),
+                    tool_calls: &tool_calls,
+                };
+                if let PreToolDecision::Stop { event } = gate.check(&checkpoint) {
+                    if let Some(event) = event
+                        && !self.emit(*event).await
+                    {
+                        return aborted_run(messages, state);
+                    }
+                    return self
+                        .finish(
+                            session_id,
+                            SessionEndReason::BudgetExceeded,
+                            messages,
+                            state,
+                        )
+                        .await;
+                }
             }
 
             if let Some(limit) =
@@ -594,29 +786,53 @@ impl AgentLoop {
 
         let mut content = String::new();
         let mut tool_calls = Vec::new();
+        let mut deltas = DeltaBuffer::new(self.delta_coalescing);
         let usage: Option<TokenUsage>;
 
         loop {
             let event = tokio::select! {
                 biased;
-                _ = cancel.cancelled() => return ModelTurn::Cancelled,
+                _ = cancel.cancelled() => {
+                    if !self.flush_delta(&mut deltas).await {
+                        return ModelTurn::SinkFailed;
+                    }
+                    return ModelTurn::Cancelled;
+                }
                 event = stream.next() => event,
             };
 
             match event {
                 Some(LlmEvent::TextDelta { text }) => {
                     content.push_str(&text);
-                    if !self.emit(AgentEvent::ModelDelta { text }).await {
+                    if let Some(text) = deltas.push(&text)
+                        && !self.emit(AgentEvent::ModelDelta { text }).await
+                    {
                         return ModelTurn::SinkFailed;
                     }
                 }
-                Some(LlmEvent::ToolCallRequested { call }) => tool_calls.push(call),
+                Some(LlmEvent::ToolCallRequested { call }) => {
+                    if !self.flush_delta(&mut deltas).await {
+                        return ModelTurn::SinkFailed;
+                    }
+                    tool_calls.push(call);
+                }
                 Some(LlmEvent::Done { usage: done_usage }) => {
+                    if !self.flush_delta(&mut deltas).await {
+                        return ModelTurn::SinkFailed;
+                    }
                     usage = done_usage;
                     break;
                 }
-                Some(LlmEvent::Error { message }) => return ModelTurn::Failed(message),
+                Some(LlmEvent::Error { message }) => {
+                    if !self.flush_delta(&mut deltas).await {
+                        return ModelTurn::SinkFailed;
+                    }
+                    return ModelTurn::Failed(message);
+                }
                 None => {
+                    if !self.flush_delta(&mut deltas).await {
+                        return ModelTurn::SinkFailed;
+                    }
                     return ModelTurn::Failed("LLM stream ended without a Done event".to_owned());
                 }
             }
@@ -626,6 +842,14 @@ impl AgentLoop {
             content,
             tool_calls,
             usage,
+        }
+    }
+
+    /// Flushes buffered provider text through the producer sink before a boundary.
+    async fn flush_delta(&self, buffer: &mut DeltaBuffer) -> bool {
+        match buffer.take() {
+            Some(text) => self.emit(AgentEvent::ModelDelta { text }).await,
+            None => true,
         }
     }
 

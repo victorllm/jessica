@@ -1,7 +1,7 @@
 //! Shared helpers for native-tool behavior tests.
 
 use std::path::{Path, PathBuf};
-use std::process::ExitStatus;
+use std::process::{ExitStatus, Stdio};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -111,4 +111,81 @@ impl CommandRunner for RecordingRunner {
             .expect("the runner must have a canned output");
         Ok(output)
     }
+}
+
+/// Test-only runner that executes a request with the host's real process API
+/// while preserving the production request contract. Production paths always
+/// use `jessica-harness`'s supervised runner instead.
+pub(crate) struct ProcessRunner;
+
+#[async_trait]
+impl CommandRunner for ProcessRunner {
+    async fn run(&self, request: CommandRequest) -> Result<CommandOutput, CommandError> {
+        let mut command = tokio::process::Command::new(&request.program);
+        command
+            .args(&request.args)
+            .current_dir(&request.cwd)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .env_clear();
+        for name in ["PATH", "HOME", "LANG", "TERM", "TMPDIR"]
+            .into_iter()
+            .map(str::to_owned)
+            .chain(request.env_allowlist.iter().cloned())
+        {
+            if let Some(value) = std::env::var_os(&name) {
+                command.env(name, value);
+            }
+        }
+        let output = tokio::time::timeout(request.timeout, command.output())
+            .await
+            .map_err(|_| CommandError::Timeout {
+                program: request.program.clone(),
+                timeout_ms: u64::try_from(request.timeout.as_millis()).unwrap_or(u64::MAX),
+            })?
+            .map_err(|source| CommandError::Spawn {
+                program: request.program.clone(),
+                source,
+            })?;
+        let stdout = cap_stream(output.stdout, request.output_limit);
+        let stderr = cap_stream(output.stderr, request.output_limit);
+        Ok(CommandOutput {
+            exit_code: output.status.code(),
+            signal: signal_name(&output.status),
+            status: output.status,
+            merged: false,
+            stdout,
+            stderr,
+        })
+    }
+}
+
+fn cap_stream(bytes: Vec<u8>, limit: usize) -> CommandStream {
+    let total_bytes = bytes.len() as u64;
+    if bytes.len() <= limit {
+        CommandStream {
+            bytes,
+            truncated: false,
+            total_bytes,
+        }
+    } else {
+        CommandStream {
+            bytes: bytes[..limit].to_vec(),
+            truncated: true,
+            total_bytes,
+        }
+    }
+}
+
+#[cfg(unix)]
+fn signal_name(status: &ExitStatus) -> Option<String> {
+    use std::os::unix::process::ExitStatusExt;
+    status.signal().map(|signal| signal.to_string())
+}
+
+#[cfg(not(unix))]
+fn signal_name(_status: &ExitStatus) -> Option<String> {
+    None
 }

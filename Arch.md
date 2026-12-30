@@ -1,6 +1,6 @@
 # Jessica 架构（当前实现）
 
-> 状态快照：2026-12-09，对应 workspace 版本 `0.20.1`。
+> 状态快照：2026-12-30，对应 workspace 版本 `0.21.0`。
 >
 > 除第 13 节末尾明确标注为“设计（尚未实现）”的子节外，本文只描述**已经落地并可验收**的架构，不描述未来计划。`README.md` 面向使用与行为说明，`PLAN.md` 面向任务与进度，本文面向代码结构与运行时数据流。若三者冲突，以代码与验收测试为准。
 
@@ -33,10 +33,9 @@ Jessica 是一个确定性 Rust Agent 运行时，核心目标不是让模型“
 └───────────────────────────────┬──────────────────────────────────────┘
                                 │
 ┌───────────────────────────────▼──────────────────────────────────────┐
-│ jessica-cli：适配器与进程级组合根                                     │
-│  TOML/config · provider 构造 · native/WASM/MCP 工具 · 终端/ACP 输出   │
-│  sensors · acceptance check · memory/skill 装配 · 信号处理             │
-│  实现 engine ports ──► build_engine 每轮装配一个 Engine               │
+│ jessica-cli：薄命令行适配器                                           │
+│  参数解析 · 模式分发 · 文本/JSON 渲染 · 信号处理 · 进程退出           │
+│  领域能力经 jessica-config / evidence / app / acp / mcp 库调用         │
 └───────────────────────────────┬──────────────────────────────────────┘
                                 │
 ┌───────────────────────────────▼──────────────────────────────────────┐
@@ -69,35 +68,46 @@ Jessica 是一个确定性 Rust Agent 运行时，核心目标不是让模型“
 │ SQLite EventStore / TraceStore / TraceChain / Memory / Skill 存储     │
 └──────────────────────────────────────────────────────────────────────┘
 
-除 `jessica-tools → jessica-sandbox`、`jessica-engine → runtime/harness/memory` 和 `jessica-cli → 全部实现层` 外，实现层只依赖 jessica-core；engine 拥有唯一受治理 turn 路径，CLI 只做适配与最终装配。
+除 `jessica-tools → jessica-sandbox`、`jessica-engine → runtime/harness/memory`、指标观测所用的中性 `jessica-observability` 以及 ADR-0004 定义的领域/应用库依赖外，实现层只依赖 jessica-core；engine 拥有唯一受治理 turn 路径，CLI 只做薄适配、渲染与最终进程装配。
 ```
 
 ---
 
 ## 3. Workspace 与依赖方向
 
-Workspace 使用 `resolver = "2"`，版本单一来源为根 `Cargo.toml` 的 `[workspace.package] version = "0.20.1"`。
+Workspace 使用 `resolver = "2"`，版本单一来源为根 `Cargo.toml` 的 `[workspace.package] version = "0.21.0"`。
 
 | Crate | 角色 | 允许的内部依赖 | 关键实现依赖 |
 | --- | --- | --- | --- |
 | `jessica-core` | 冻结契约与公共类型 | 无 | `serde`、`serde_json`、`thiserror`、`async-trait`、`futures` |
 | `jessica-runtime` | Agent 循环、恢复、单层委派 | `jessica-core` | `tokio`、`tokio-util` |
 | `jessica-sandbox` | wasmtime / WASI 沙箱 | `jessica-core` | `wasmtime`、`wasmtime-wasi` |
-| `jessica-harness` | Middleware、Guard、Policy、Sensor、Acceptance、Skills、Supervisor | `jessica-core` | `tokio`、`tracing` |
-| `jessica-providers` | OpenAI 兼容 / Anthropic Provider 与可靠性层 | `jessica-core` | `reqwest`、`tokio` |
+| `jessica-harness` | Middleware、Guard、Policy、Sensor、Acceptance、Skills、Supervisor、OS 命令隔离 | `jessica-core`、`jessica-observability` | `tokio`、`tracing`、`libc` |
+| `jessica-providers` | OpenAI 兼容 / Anthropic Provider 与可靠性层 | `jessica-core`、`jessica-observability` | `reqwest`、`tokio` |
 | `jessica-tools` | 原生工具与 WASM 工具适配 | `jessica-core`、`jessica-sandbox` | `tokio` |
 | `jessica-memory` | 事件溯源、trace 存储、分层记忆、技能库 | `jessica-core` | `rusqlite`、`sha2`、`tokio` |
-| `jessica-engine` | 受治理 turn 装配、ports、journal/pump、acceptance、resume、replay | `jessica-core`、`jessica-runtime`、`jessica-harness`、`jessica-memory` | `tokio`、`tokio-util`、`thiserror`、`sha2`、`async-trait` |
-| `jessica-cli` | 可执行入口、进程级资源装配、ACP 适配 | 所有实现层（含 `jessica-engine`） | `agent-client-protocol`、`toml`、`tokio` |
+| `jessica-engine` | 受治理 turn 装配、ports、journal/pump、acceptance、resume、replay | `jessica-core`、`jessica-runtime`、`jessica-harness`、`jessica-memory`、`jessica-observability` | `tokio`、`tokio-util`、`thiserror`、`sha2`、`async-trait` |
+| `jessica-config` | 纯配置 schema、TOML 解析、校验、热加载 | 无 | `serde`、`serde_json`、`toml`、`tokio`、`thiserror` |
+| `jessica-observability` | 中性日志与运行指标原语（MetricsRegistry、快照、格式化、脱敏、有界 sink） | 无 | `tracing`、`tracing-subscriber`、`serde`、`serde_json`、`thiserror` |
+| `jessica-mcp` | MCP stdio 客户端、工具发现与调用 | `jessica-core`、`jessica-observability` | `tokio`、`serde`、`thiserror` |
+| `jessica-evidence` | trace 证据审计、verifier、replay、digest、bundle、signature、lifecycle | `jessica-core`、`jessica-memory`、`jessica-engine`、`jessica-runtime` | `serde`、`sha2`、`ed25519-dalek`、`getrandom`、`tokio` |
+| `jessica-app` | 运行时装配、engine ports、工具目录、记忆/技能/委派适配、config map | `jessica-core`、`jessica-config`、`jessica-engine`、`jessica-runtime`、`jessica-harness`、`jessica-providers`、`jessica-tools`、`jessica-memory`、`jessica-observability` | `tokio`、`async-trait`、`thiserror`、`tracing` |
+| `jessica-acp` | ACP v1 服务、会话、持久化索引、事件投影、客户端终端 | `jessica-core`、`jessica-engine`、`jessica-runtime`、`jessica-tools`、`jessica-mcp`、`jessica-app`、`jessica-observability` | `agent-client-protocol`、`tokio`、`serde_json`、`thiserror` |
+| `jessica-cli` | 薄命令行适配器：参数解析、模式分发、输出渲染、进程信号 | `jessica-core`、`jessica-engine`、`jessica-memory`、`jessica-config`、`jessica-evidence`、`jessica-app`、`jessica-acp`、`jessica-observability` | `tokio`、`serde_json`、`sha2`、`thiserror` |
+| `xtask` | 开发/CI 依赖边界检查工具（不发布） | 无 | `serde`、`serde_json`、`toml`、`thiserror` |
 
 依赖规则：
 
 - 任何内部依赖只能指向更低层，禁止反向或循环依赖。
 - `jessica-core` 不依赖任何内部 crate，也不引入 wasmtime、SQLite、HTTP 客户端或 ACP。
-- `jessica-runtime`、`jessica-sandbox`、`jessica-harness` 只依赖 `jessica-core`。
+- `jessica-runtime`、`jessica-sandbox` 只依赖 `jessica-core`；`jessica-harness`、`jessica-providers`、`jessica-mcp` 可额外依赖中性的 `jessica-observability` 指标原语。
+- `libc` 仅 `jessica-harness` 的隔离模块直接依赖，用于 Linux 进程组、rlimits 和 `no_new_privs`；其他 workspace crate 不得直接依赖它。
 - `jessica-tools` 自 Task 3.3 起可依赖 `jessica-sandbox`。
-- `jessica-engine` 只依赖 `jessica-core`、`jessica-runtime`、`jessica-harness`、`jessica-memory`；不得依赖 CLI、provider、工具或沙箱实现。
-- `jessica-cli` 是唯一进程级组合根，拥有 provider、数据库、MCP、ACP 和配置等资源；但受治理 turn 只能经 `jessica-engine` 装配。
+- `jessica-engine` 只依赖 `jessica-core`、`jessica-runtime`、`jessica-harness`、`jessica-memory` 和 `jessica-observability` 的 metrics 模块；不得依赖 CLI、provider、工具、沙箱实现或日志订阅器。
+- `jessica-config` 不依赖 engine/harness/providers/runtime/tools；`jessica-mcp` 不依赖 CLI/app/tools；`jessica-evidence` 不依赖 config/app/ACP/CLI；`jessica-app` 不依赖 ACP/CLI；`jessica-acp` 不依赖 CLI，正常依赖中不直接依赖 config。
+- `jessica-cli` 是唯一进程级组合根，但只负责命令解析、模式分发、渲染、信号与装配；CLI 领域能力分别位于 config、MCP、evidence、app 与 ACP 库 crate。
+- `jessica-observability` 是不依赖任何领域 crate 的中性叶子 crate；日志部分由组合根启用 `logging` feature 并安装全局 subscriber，库 crate 只发 `tracing` 事件；metrics 部分以显式注入的 `MetricsRegistry` 共享，不使用全局可变单例。
+- `architecture.toml` 是内部依赖白名单、受控外部依赖归属与库层打印卫生的唯一策略文件；`xtask check-boundaries` 通过 `cargo metadata --locked` 检查实际依赖图、workspace 依赖继承和 git/通配依赖禁令，并扫描库 crate `src/` 的直接 print 宏，CI 的 `architecture` job 与本地验收命令强制执行。dev-only 内部边单独列在 `[internal.dev_allow]`，运行时依赖不得借用 dev 白名单；CLI 渲染例外必须登记在 `[hygiene.allow_cli_output]`。
 
 这条依赖线不是形式要求，而是为了保证：
 
@@ -123,9 +133,14 @@ graph TD
         SANDBOX["jessica-sandbox<br/>wasmtime / WASI"]
         TOOLS["jessica-tools<br/>native tools / WASM adapter"]
         ENGINE["jessica-engine<br/>governed turn / ports / journal / pump"]
+        CFG["jessica-config<br/>schema / validation / hot reload"]
+        MCP["jessica-mcp<br/>stdio client / tool discovery"]
+        EVID["jessica-evidence<br/>verify / replay / digest / bundle / sign"]
     end
 
-    CLI["jessica-cli<br/>进程级组合根 + 适配器<br/>CLI / ACP / MCP / policy simulate"]
+    APP["jessica-app<br/>runtime assembly / engine ports / tool catalog"]
+    ACP["jessica-acp<br/>ACP server / session / store / events / terminal"]
+    CLI["jessica-cli<br/>薄适配器 / args / dispatch / render"]
 
     RT --> CORE
     HARNESS --> CORE
@@ -139,14 +154,32 @@ graph TD
     ENGINE --> HARNESS
     ENGINE --> MEM
 
+    MCP --> CORE
+    EVID --> CORE
+    EVID --> MEM
+    EVID --> ENGINE
+    EVID --> RT
+    APP --> CORE
+    APP --> CFG
+    APP --> ENGINE
+    APP --> RT
+    APP --> HARNESS
+    APP --> PROV
+    APP --> MEM
+    APP --> TOOLS
+    ACP --> CORE
+    ACP --> ENGINE
+    ACP --> RT
+    ACP --> TOOLS
+    ACP --> MCP
+    ACP --> APP
     CLI --> CORE
-    CLI --> RT
-    CLI --> HARNESS
-    CLI --> PROV
-    CLI --> MEM
-    CLI --> SANDBOX
-    CLI --> TOOLS
     CLI --> ENGINE
+    CLI --> MEM
+    CLI --> CFG
+    CLI --> EVID
+    CLI --> APP
+    CLI --> ACP
 
     EXT0["serde / serde_json<br/>thiserror / async-trait / futures"]:::ext
     EXT1["tokio / tokio-util"]:::ext
@@ -176,7 +209,49 @@ graph TD
 
 - `jessica-core` 只依赖轻量契约与序列化库，不接触 wasmtime、SQLite、HTTP 或 ACP。
 - 实现层内部边只有 `jessica-tools → jessica-sandbox`，以及 `jessica-engine` 对 runtime/harness/memory 的受控依赖。
-- `jessica-engine` 是唯一受治理 turn 装配点；`jessica-cli` 是唯一进程级资源汇合点，通过 engine 运行 turn。
+- `jessica-engine` 是唯一受治理 turn 装配点；`jessica-app` 承担应用装配，`jessica-cli` 只做薄适配、渲染与进程退出。
+
+### 3.3 CLI 领域能力库化（ADR-0004）
+
+P1 将 `jessica-cli` 中的领域能力与呈现逻辑分离：
+
+- `jessica-config`：配置 schema、TOML 解析、校验、热加载；不依赖 engine/provider/tools。
+- `jessica-mcp`：stdio MCP 客户端、分页工具发现、内容受限错误；以中性 `McpToolDescriptor` 暴露工具。
+- `jessica-evidence`：trace verify/replay/digest/audit/manifest/sign/bundle/lifecycle；库层不解析 CLI 参数、不调用 `process::exit`。
+- `jessica-app`：`RuntimeAssembly` / `RuntimeManager`、engine ports、工具目录、memory/skills/delegation 装配和配置转换。
+- `jessica-acp`：ACP v1 服务、会话、持久化索引、事件投影、MCP/终端适配；通过 `AcpOptions` 与 `RuntimeManager` 接收宿主能力。
+- `jessica-cli`：薄壳，保留 `main`、`args`、`dispatch`、`repl`、`data_lifecycle`、`policy_command`、信号与终端呈现。
+
+```text
+jessica-core
+  ├── jessica-config (pure; no engine/provider/tools)
+  ├── jessica-mcp (core only)
+  ├── jessica-evidence (core + memory + engine + runtime)
+  ├── jessica-app (core + config + engine + runtime + harness + providers + tools + memory)
+  ├── jessica-acp (core + engine + runtime + tools + mcp + app)
+  └── jessica-cli (thin adapter over the libraries above)
+```
+
+应用与库 crate 的边界由根目录 `architecture.toml` 固定，并由 `cargo run -p xtask -- check-boundaries --locked` 通过 `cargo metadata` 检查；`jessica-cli` 不再直接依赖 `agent-client-protocol`、`toml`、`ed25519-dalek` 或 `getrandom`。
+
+### 3.4 可观测性边界（ADR-0005）
+
+- `jessica-config` 定义可选的 `[logging]` 与 `[metrics]` schema；`jessica-observability` 提供中性的 `LogSettings` / `MetricsSettings`，`jessica-cli/src/{logging,metrics}.rs` 负责配置映射、日志初始化和指标文件导出。
+- `jessica-observability` 的 `logging` feature 提供 subscriber、pretty/JSON 格式、stderr/file/ring sink、脱敏与 ring buffer；`jessica-cli` 在加载配置后安装一次全局 subscriber。
+- 库 crate 不初始化全局 subscriber、不写 stdout；`xtask` 强制检查库层 print 宏，仅 `architecture.toml` 显式登记的 `jessica-evidence` CLI trace 渲染文件例外。`jessica-acp` 保持协议库无副作用，ACP 入口拒绝 `ring` sink、只允许 stderr/file。CLI 的 console、交互审批提示和 resume 提示均由 `jessica-cli` 注入或渲染。
+- `logging.level` 与 `logging.filter`（tracing target 前缀指令，如 `jessica_acp=debug`）可热重载；`format`、`sink`、`file`、`ring_capacity`、`redact`、`file_max_bytes` 启动期固定，变更会拒绝整份配置重载。
+- 脱敏覆盖敏感字段名、bearer 凭据、敏感 key/value 赋值和 URL userinfo；默认不记录 prompt、工具参数和环境变量。
+- `jessica-observability::metrics` 提供注入式 `MetricsRegistry`、Counter、Gauge、固定桶 Histogram 和确定性 JSON 快照（schema_version = 1）；标签限制为静态低基数维度并校验数量/长度，禁止 session id、prompt、原始错误文本和路径作为标签。
+- `RuntimeManager` / `RuntimeAssembly` 持有 registry 并暴露 `metrics_snapshot()`；journal（含 `jessica_journal_commit_batch_size`）、ACP 会话/prompt、skills、MCP、provider、命令/sensor/acceptance 通过显式句柄记录首批指标。`EngineBuilder::metrics` 是只增不改的注入入口，不改变 A 级 turn 契约。
+- `[metrics] export = "none" | "file"` 控制 CLI 可选 JSON 文件导出；`file` 模式周期原子写入并在退出时写最终快照，路径相对工作区解析。`[metrics]` 为启动期配置，变更会拒绝重载；ACP 协议不新增消息、不写 stdout。
+
+### 3.5 依赖与供应链审计（ADR-0005）
+
+- 根目录 `deny.toml` 是依赖审计策略：advisories 拒绝漏洞、unsound、unmaintained 和 yanked 版本；licenses 使用人工复核的宽松许可证 allowlist；bans 禁止外部通配依赖、未经复核的重复版本和指定禁用 crate；sources 只允许 crates.io。
+- 所有 workspace 内部 crate 显式标记 `publish = false`；`licenses.private.ignore = true` 只豁免内部 crate，不豁免第三方依赖。`allow-wildcard-paths = true` 只允许内部 path 依赖，不放开外部版本通配。
+- 2026-12-30 基线审计已将 wasmtime 系列升级到 50.0.5、serde 1.0.230、serde_json 1.0.157、pin-project-lite 0.2.19、url 2.5.9、curve25519-dalek 4.1.4，当前没有 advisory ignore；`bans.skip` 仅保留 9 个经复核的上游重复版本基线，每条带 owner 和复核日期。
+- CI 的 `audit` job 下载固定版本 `cargo-deny` 0.22.3 二进制、校验 SHA-256 后执行 `cargo deny --locked check all --show-stats`；本地命令为 `cargo deny --locked check all`。
+- 新增第三方 crate 或删除/延长基线例外，必须同步修改 `deny.toml`、审批记录和本 ADR 的实施状态。
 
 ---
 
@@ -186,7 +261,8 @@ graph TD
 
 | 模块 | 内容 |
 | --- | --- |
-| `types` | `SessionId`、`Message`、`Role`、`ToolCall`、`ToolResult`、`TokenUsage`、`Budget`、`SessionEndReason`、`PermissionDecision`、`AgentEvent` |
+| `types` | `SessionId`、`Message`、`Role`、`ToolCall`、`ToolResult`、`TokenUsage`、`Budget`、`SessionEndReason`、`PermissionDecision`、`AgentEvent`（旧 v1–v4 兼容层） |
+| `event` | `RuntimeEvent`、`DomainEvent`、`EventEnvelope`、`EventAttribution`、`EventKind`、`EventData`、`EventRegistry`、`LegacyMirrorPolicy`、`ReplayRole` |
 | `llm` | `LlmProvider`、`LlmEvent`、`LlmError`、流式响应契约 |
 | `tool` | `Tool`、`ToolSchema`、`ToolRegistry` |
 | `guard` | `Guard`、`GuardContext`、`GuardDecision` |
@@ -207,18 +283,14 @@ graph TD
 - `Sensor` 在工具结果产生后运行；`Hook` 在生命周期节点运行。两者都是扩展点，不决定内核循环结构。
 - `EventSink` 位于广播之前：生产者必须先 `emit` 成功，再广播事件；sink 失败必须终止本轮，而不是静默丢事件。
 
-### 4.2 事件模型
+### 4.2 分层事件模型（ADR-0003）
 
-`AgentEvent` 是跨层可观察事实的唯一载体，当前包含：
+事件系统分为两层，避免一个巨型枚举同时承担运行时状态机与所有领域审计语义：
 
-- 会话：`SessionStarted`、`SessionEnded`
-- 模型轮次：`RoundStarted`、`RoundFinished`
-- 文本：`ModelDelta`
-- 工具：`ToolCallStarted`、`ToolCallFinished`
-- 治理：`PolicyDenied`、`PermissionDecided`、`BudgetExceeded`
-- 验收：`AcceptanceFailed`
-- 委派：`ChildSessionStarted`、`ChildSessionEnded`
-- 错误：`Error`
+1. **封闭运行时事件 `RuntimeEvent`**：只包含驱动 AgentLoop、恢复和确定性回放的状态机事实：`SessionStarted`、`RoundStarted`、`ModelDelta`、`RoundFinished`、`ToolCallStarted`、`ToolCallFinished`、`Error`、`SessionEnded`。该枚举可穷尽匹配，serde tag 为 `type`，是 A 级冻结契约。
+2. **开放领域事件 `EventEnvelope` / `DomainEvent`**：治理、验收、上下文、委派、技能等使用稳定 `kind`（`governance.policy.denied`、`context.compressed`、`delegation.child.started`、`skill.job.enqueued` 等）和独立 `version`。`EventAttribution` 显式记录 `Turn` / `Attempt` / `Child` / `Work` 归属；`EventData` 定义强类型载荷、legacy mirror 策略与 replay 角色；`EventRegistry` 注册并校验已知 schema。
+
+`AgentEvent` 仅作为旧 v1–v4 trace 与运行时广播的兼容解码/发射层保留。新领域能力不得向 `AgentEvent` 增加变体；既有治理、验收、上下文、委派变体已 deprecated。旧事件通过唯一兼容适配层映射到 `DomainEvent`，读取路径可无重写地读取 v1–v4 证据。
 
 事件必须可序列化，因为事件存储会逐字节保存其 JSON 表示。`SessionStarted` 携带 bootstrap messages；这是恢复与回放能够重建完整对话的原因之一。
 
@@ -310,9 +382,11 @@ Harness 不接管 AgentLoop，而是在同一事件流旁边提供确定性检�
 - `check_guards`：按注册顺序返回第一个超限事件；
 - `authorize_tool_call`：返回 allow 或结构化的 `PolicyDenied`；
 - `run_sensors`：工具结果后按顺序运行全部 Sensor；
-- `run`：在 AgentLoop 运行期间按顺序调用 Hook；Guard、Policy 和 Sensor 是调用方在明确检查点触发的，不由 `run` 隐式轮询。
+- `run` / `run_with_output`：在 AgentLoop 运行期间按顺序调用 Hook，并保留运行结果；Guard、Policy 和 Sensor 是调用方在明确检查点触发的，不由 `run` 隐式轮询。
 
 engine 与 CLI 当前都以空 hooks 构造 Harness；Hook 是保留的扩展点，不是现有治理链的必需环节。
+
+P0 之后，`check_guards` 只由 engine 的同步 `PreToolGate` 在工具执行前调用，**不再由 `EventPump` 调用**。EventPump 只负责投影、渲染和协议输出；sensor 由独立 worker 运行。
 
 ### 6.2 四类 Guard
 
@@ -320,7 +394,7 @@ engine 与 CLI 当前都以空 hooks 构造 Harness；Hook 是保留的扩展点
 | --- | --- | --- |
 | `TokenBudgetGuard` | 累计 prompt + completion tokens | `BudgetKind::TokenLimit` |
 | `ToolTimeoutGuard` | 工具实测耗时 | `BudgetKind::ToolTimeout` |
-| `StuckDetectionGuard` | 连续无进展轮次（无工具、输出未变化） | `BudgetKind::Stuck` |
+| `StuckDetectionGuard` | 连续无进展轮次（输出未变化且没有新的工具名/参数） | `BudgetKind::Stuck` |
 | `ResultSizeGuard` | 工具结果字节数 | `BudgetKind::ResultSize` |
 
 Guard 的顺序是确定性的；多个条件同时满足时，第一个注册的 Guard 获胜，避免“哪个计时器先到”造成不确定结果。
@@ -352,15 +426,20 @@ Guard 的顺序是确定性的；多个条件同时满足时，第一个注册�
 - 凭据相关变量（Provider key、云凭据、SCM token、SSH、动态链接器注入变量等）在加载和执行两处都被过滤；
 - 一个总 deadline 覆盖 spawn、读管道、等待退出；
 - stdout / stderr 分别限制字节数，超限截断并记录原始长度；
-- `kill_on_drop` 保证直接子进程在 future 被丢弃时被杀掉。
+- `process` 模式保持兼容行为，只用 `kill_on_drop` 杀直接子进程，明确不是安全沙箱；
+- `isolated` 模式在 Linux 上为每个命令创建独立 session/进程组，设置 `RLIMIT_CPU`、`RLIMIT_AS`、`RLIMIT_FSIZE`、`RLIMIT_NOFILE`、`RLIMIT_NPROC`、`RLIMIT_CORE = 0`、`PR_SET_NO_NEW_PRIVS` 与 parent-death signal；
+- Landlock 文件系统边界使 `/usr`、`/bin`、`/sbin`、`/lib*`、`/etc`、`/opt`、`/dev`、`/sys` 只读；工作目录、配置的 `writable_roots` 和专用 0700 `TMPDIR` 可写，`$HOME` 与凭据目录拒绝访问，`/proc` 仅开放受监督进程自身；
+- 默认 `network = false` 同时使用 Landlock ABI 4 TCP bind/connect 拒绝和仅拦截 `socket(AF_INET/AF_INET6)` 的窄 seccomp 过滤器；`network = true` 显式放开，默认模式要求 Landlock ABI 4 + seccomp，`network = true` 要求 Landlock ABI 3+；
+- 超时、取消、drop 或正常结束后，对残留进程组执行 `SIGTERM` → 宽限期 → `SIGKILL`，避免后台孙进程逃逸；
+- 运行装配与每次命令启动前执行能力预检；平台或内核不支持时返回结构化 `IsolationUnavailable`，绝不静默降级为 `process`。
 
-当前**没有**进程组清理和 rlimit；这是已记录的边界，不是隐含能力。
+`bash`、`exec`、git 工具、`CommandSensor`、`CommandAcceptanceCheck` 和 delegation child 都通过同一个 `CommandRunner` / `IsolationPolicy` 执行。`isolated` 模式不允许外部 ACP 终端后端绕过 Jessica 的 OS 边界；`tools.bash.sandbox = "isolated"` 只能收紧而不能放宽共享 `[command_isolation]`。隔离模式通过结构化 `tracing` 字段和 `jessica_sandbox_denials_total` 指标旁路观测，不修改 A 级 trace schema。
 
 ---
 
 ## 7. `jessica-engine`：受治理 turn 运行时与 CLI/ACP 适配器
 
-`jessica-engine` 是唯一拥有完整受治理 turn 的层。它只依赖 `jessica-core`、`jessica-runtime`、`jessica-harness` 与 `jessica-memory`，通过 ports 接收宿主资源；CLI 与 ACP 都是它的适配器。Task E5（2026-11-28）冻结了它的公共 API。
+`jessica-engine` 是唯一拥有完整受治理 turn 的层。它只依赖 `jessica-core`、`jessica-runtime`、`jessica-harness`、`jessica-memory` 与中性指标原语 `jessica-observability`，通过 ports 接收宿主资源；CLI 与 ACP 都是它的适配器。Task E5（2026-11-28）冻结了它的公共 API。
 
 ### 7.1 角色与入口
 
@@ -404,8 +483,8 @@ engine 的 `build_turn_setup` 按以下顺序装配（CLI 不再保有这些步�
 10. **子 Agent 执行器**：过滤后的父 catalog 原生工具集合作为 narrowing 依据，因此 profile 排除的工具不会成为子工具。
 11. **最终 catalog**：加入 `delegate_task`（若启用）后检查暴露预算；预算只统计 profile ∩ allowlist 的条目。
 12. **GovernedTool 注册表**：只包装最终暴露的工具。
-13. **AgentLoop**：绑定 counting provider、registry、budget、events 和 journal sink。
-14. **EventPump**：从 harness 广播通道消费事件，重建 transcript、渲染、跑传感器、检查 guards。
+13. **AgentLoop**：绑定 counting provider、registry、budget、events、journal sink 和同步 `PreToolGate`；guard 在模型轮次结束后、任何工具执行前同步求值。
+14. **EventPump**：从 harness 广播通道消费事件，做 transcript 投影、渲染和协议输出；工具结果送入独立有界 sensor worker。EventPump 不检查 guard，也不阻塞在 sensor 上。
 
 初始对话顺序固定为：
 
@@ -444,23 +523,27 @@ graph LR
         GOV --> DEL
     end
 
-    LOOP["AgentLoop<br/>provider + registry + budget + events + sink"]
+    LOOP["AgentLoop<br/>provider + registry + budget + events + sink<br/>+ synchronous PreToolGate"]
     REG["ToolRegistry<br/>只含已暴露且已包装的工具"]
+    GATE["PreToolGate<br/>round guards → reserve trip / stop"]
     J["TurnJournal<br/>有界队列 1024"]
     DB[("SQLite<br/>legacy events + trace + chain")]
-    PUMP["EventPump<br/>transcript / render / sensors / guard 检查"]
+    PUMP["EventPump<br/>transcript projection / render / protocol"]
+    SW["Sensor worker<br/>bounded queue / serial order"]
     H["Harness<br/>guards / allowlist policy / sensors"]
     GS["GovernanceState<br/>tokens / tripped / cancel"]
 
     LOOP --> TCP
     LOOP --> REG
     REG --> GOV
+    LOOP --> GATE
+    GATE --> H
+    GATE -.->|"reserve trip"| GS
     LOOP --> J
     J --> DB
-    GOV --> H
-    PUMP --> H
-    PUMP --> GS
-    PUMP --> J
+    PUMP --> SW
+    SW --> H
+    PUMP -.->|"read trip state for render override"| GS
     LOOP -.->|"broadcast"| PUMP
     GS -.->|"trip → cancel"| LOOP
 
@@ -481,7 +564,7 @@ graph LR
 - 内核只看到 `Arc<dyn LlmProvider>` 和 `Arc<dyn Tool>`；计数、重试和治理都在装饰链上。
 - `TokenCountingProvider` 在 provider 侧执行 token 预算；`GovernedTool` 在工具侧执行策略、审批、超时和结果边界。
 - `TurnJournal` 同时是 `AgentLoop` 和 `GovernanceState` 的 sink，因此治理事件也进入同一 trace。
-- `EventPump` 是观察侧：重建 transcript、运行 sensors、检查 guards；它能触发 `GovernanceState.trip` 并取消轮次，但不决定工具是否执行。
+- `PreToolGate` 是控制面：在工具执行前同步求值 guard，命中后预留唯一 trip 并阻止整轮工具。`EventPump` 是观察面：只做投影、渲染、协议输出和 sensor 投递，不决定工具是否执行。
 
 #### 7.3.2 单轮时序图
 
@@ -497,7 +580,9 @@ sequenceDiagram
     participant DB as SQLite
     participant P as TokenCountingProvider
     participant L as AgentLoop
+    participant GATE as PreToolGate
     participant EP as EventPump
+    participant SW as Sensor worker
     participant H as Harness
     participant GS as GovernanceState
     participant G as GovernedTool
@@ -506,7 +591,7 @@ sequenceDiagram
     U->>E: run_turn_request(input)
     E->>E: config_snapshot() 整轮唯一快照
     E->>E: build_turn_setup(...)
-    Note over E,L: guards → policy/v2 → approval → sensors<br/>cancel token → journal → counting provider<br/>catalog → registry → agent → pump
+    Note over E,L: guards → policy/v2 → approval → sensors<br/>cancel token → journal → counting provider<br/>catalog → registry → agent + PreToolGate → pump
     E->>MS: recall memory / skills 各一次
     MS-->>E: 可选 guide，失败则省略
 
@@ -523,7 +608,7 @@ sequenceDiagram
         J->>DB: bootstrap messages
         J-->>E: ack
         E->>EP: register(session_id, messages)
-        E->>H: run(agent.run(...))
+        E->>H: run_with_output(agent.run_with_transcript(...))
         H->>L: 驱动循环
 
         L->>J: SessionStarted
@@ -552,41 +637,43 @@ sequenceDiagram
             J-->>L: enqueue ack
             L->>EP: broadcast(RoundFinished)
 
-            loop 每个 tool call
-                L->>J: ToolCallStarted
+            L->>GATE: check(round, output, tool_calls)
+            alt guard 超限
+                GATE-->>L: Stop(BudgetExceeded)
+                L->>J: BudgetExceeded
                 J-->>L: enqueue ack
-                L->>EP: broadcast(ToolCallStarted)
-                EP->>H: check_guards(token / stuck / result)
-                alt guard 超限
-                    EP->>GS: trip(BudgetExceeded)
-                    GS->>J: emit BudgetExceeded
-                    GS->>EP: broadcast(BudgetExceeded)
-                    GS->>L: cancel()
-                end
-
-                L->>G: execute_with_call(call)
-                G->>H: authorize_tool_call (AllowlistPolicy)
-                G->>G: PolicyV2 deny / ask / allow / legacy
-                opt ask 或敏感工具
-                    G->>U: 审批摘要（经终端门或 ACP 门）
-                    U-->>G: allow_once / reject_once
-                end
-                G->>G: timeout(execute)
-                G->>G: 执行 native / WASM / MCP / delegate
-                G->>G: ResultManager → ResultSizeGuard
-                G-->>L: ToolResult
-
-                L->>J: ToolCallFinished
+                L->>EP: broadcast(BudgetExceeded)
+                L->>J: SessionEnded(BudgetExceeded)
                 J-->>L: enqueue ack
-                L->>EP: broadcast(ToolCallFinished)
-                EP->>H: run_sensors(call, result)
+                L->>EP: broadcast(SessionEnded)
+            else guard 允许
+                loop 每个 tool call
+                    L->>J: ToolCallStarted
+                    J-->>L: enqueue ack
+                    L->>EP: broadcast(ToolCallStarted)
+                    L->>G: execute_with_call(call)
+                    G->>H: authorize_tool_call (AllowlistPolicy)
+                    G->>G: PolicyV2 deny / ask / allow / legacy
+                    opt ask 或敏感工具
+                        G->>U: 审批摘要（经终端门或 ACP 门）
+                        U-->>G: allow_once / reject_once
+                    end
+                    G->>G: timeout(execute)
+                    G->>G: 执行 native / WASM / MCP / delegate
+                    G->>G: ResultManager → ResultSizeGuard
+                    G-->>L: ToolResult
+                    L->>J: ToolCallFinished
+                    J-->>L: enqueue ack
+                    L->>EP: broadcast(ToolCallFinished)
+                    EP->>SW: enqueue(call, result)
+                end
             end
         end
 
         L->>J: SessionEnded
-        L-->>E: SessionEndReason
-        E->>EP: wait_for(session_id) 与 journal failure 竞速
-        EP-->>E: transcript snapshot
+        L-->>E: TranscriptRun（权威结果）
+        E->>EP: wait_for(session_id)（仅观察刷新，不取权威 transcript）
+        EP-->>E: observation status / lagged
         Note over E,J: sink/队列失败时 AgentLoop 不广播 SessionEnded<br/>engine 通过 failure_signal 提前失败
 
         opt 配置了 acceptance
@@ -609,7 +696,7 @@ sequenceDiagram
     J->>DB: 排空队列并提交 turn_ended（此前每条事件 legacy + trace 同事务）
     J-->>E: ack —— 轮次成功边界
 
-    alt 持久化或广播完整性失败
+    alt 持久化失败
         E->>J: flush()（不写 turn_ended）
         E-->>U: TraceIncomplete
     else Completed 且未 trip
@@ -620,10 +707,12 @@ sequenceDiagram
 
 读图要点：
 
-- 所有事件先进入 `TurnJournal` 的有界队列（满则背压），再广播；单事件 sink 只确认入队，`finish_turn` 的 ack 才是轮次成功边界。
-- acceptance 的所有 attempt 共享同一个 `turn_id`，每个 attempt 拥有自己的 `session_id`。
-- 审批等待发生在工具超时计时开始之前。
-- sink、writer 或广播完整性失败时不写 `turn_ended`，调用方看到 `TraceIncomplete`，而不是正常完成。
+- 所有事件先进入 `TurnJournal` 的有界队列（满则背压），再广播；单事件 sink 只确认入队，writer 按批次提交，`finish_turn` 的 ack 才是轮次成功边界。
+- `Finish` 将 `turn_ended` 与最后待提交事件放在同一事务；`Flush` 只刷新已捕获尾部而不写 `turn_ended`。
+- acceptance 的所有 attempt 共享同一个 `turn_id`，每个 attempt 拥有自己的 `session_id`；acceptance 使用 runtime 返回的 `TranscriptRun`，不依赖 pump snapshot。
+- guard 在 `PreToolGate` 中同步求值，命中时整轮工具都不执行；EventPump 不参与控制决策。
+- sensor 进入独立有界 worker；pump 不等待 sensor，慢 sensor 不会导致广播 lag。
+- sink 或 writer 失败时不写 `turn_ended`，调用方看到 `TraceIncomplete`；单纯的观察滞后只设置 `TurnOutcome::lagged`。
 
 ### 7.4 单次工具调用的治理顺序
 
@@ -653,25 +742,33 @@ sequenceDiagram
 事件有两条并行路径：
 
 ```text
-生产者 ──► EventSink / TurnJournal ──► SQLite（legacy + trace + chain）
+生产者 ──► PreToolGate（同步 guard 决策，控制工具是否执行）
    │
-   └────► broadcast ──► EventPump（渲染 / transcript / sensor / guard 检查）
+   ├────► EventSink / TurnJournal ──► SQLite（legacy + trace + chain）
+   │
+   └────► broadcast ──► EventPump（投影 / 渲染 / 协议）
+                              │
+                              └──► bounded queue ──► Sensor worker
 ```
 
 - `TurnJournal` 位于生产者路径，而不是有损广播之后。
-- 队列有界（1024）；满队列施加背压，不丢事件。
-- 单个 writer task 在一个 SQLite 事务中提交 legacy 事件和 trace 条目。
+- 队列按事件数和估算字节数双预算有界：1024 个数据槽位 + 4 个控制保留槽位，总字节预算 8 MiB（其中 256 KiB 保留给控制/终态事件）；满队列施加背压，不丢已接受事件。
+- 单个 writer task 将连续的 `Trace` / `TraceBatch` 聚合成批次（默认上限 128 条、512 KiB 估算字节、2ms linger），通过 `EventJournal::record_traced_batch` 在一个 SQLite 事务中提交 legacy mirror、trace 条目与哈希链。
+- `SessionStart`、带 ack 的 Trace、`Flush`、`Finish` 和 `Shutdown` 是屏障；`Finish` 将 `turn_ended` 放入同一最终批次，提交成功后才回复 ack。
 - 一个成功轮次只有在 writer 提交了全部排队事件和终止 `turn_ended` 后才报告成功。
 - 持久化关闭时 journal 是惰性的，运行时回到普通广播行为。
-- 完整性失败后不再启动新 attempt，也不写 `turn_ended`；调用方看到 `TraceIncomplete`，而不是一个“正常完成”的结果。
+- 生产者事件、writer 或 `turn_ended` 失败后不再启动新 attempt，也不写 `turn_ended`；调用方看到 `TraceIncomplete`。
+- 广播 lag 只影响观察面：它设置 `TurnOutcome::lagged`，不会写 `Gap` 条目，也不会阻止完整生产者 trace 的 `turn_ended`。
+- sensor 队列有界；队列满时记录观察损失并告警，不阻塞事件消费、不改变轮次证据。
+- ACP 每 prompt 输出队列有界（1024 条更新 + 8 条控制保留，4 MiB 估算字节）；同步 `UpdateSink` 使用 `try_send`，溢出时取消 prompt 且不提交截断历史，审批和 barrier 使用保留控制容量。
 
 EventPump 负责：
 
-- 从事件流重建对话（Acceptance 需要完整对话，而 AgentLoop 只返回终止原因）；
+- 从事件流重建用于投影、渲染和公共 `SessionSnapshot` 的对话视图；engine 的 acceptance 与最终结果使用 runtime 返回的 `TranscriptRun`；
 - 终端渲染或协议静默输出；
-- 每个工具结果后运行 sensors；
-- 每个工具调用开始时，用当前轮输出、累计 token 和工具调用信息检查 guards；
-- 向 ACP 的 `UpdateSink` 发布有序事件。
+- 向 ACP 的 `UpdateSink` 发布有序事件；
+- 把配对后的工具调用/结果投递到独立 sensor worker，自身不等待 sensor；
+- 不再检查 guard，也不再调用 `governance.trip`。
 
 ### 7.6 完成后的记忆与技能
 
@@ -722,14 +819,22 @@ CLI 仍是进程级组合根，但一轮生命周期全部委托 engine。
 
 适配器实现 `ToolProvider`、`ToolPermissionGate`、`MemoryPort`、`SkillPort`、`SessionStore`、`SystemPromptSource`、`IdSource`、`PumpConsole`、`TurnObserver`、`ToolResultManager`、`ChildToolFactory` 与 `AcceptanceCheck`；终端渲染、ACP 协议、TOML、provider/WASM/MCP 构造都留在 CLI。离线 replay 位于 `jessica_engine::replay`，CLI 子命令只负责加载与输出。
 
-### 7.8 API 冻结与版本策略
+### 7.8 分级冻结与版本策略
 
-`jessica-engine` 的公共 API 于 Task E5（2026-11-28）冻结：任何公共类型、Trait、方法、变体或字段的变更都需要单开 Task。crate 保持 `#![deny(missing_docs)]`，公共错误用 `thiserror` 结构化，`TracePolicy` 必须显式。冻结不等于不可扩展：`EngineError` 为 `#[non_exhaustive]`，调用方必须保留通配分支。
+冻结按 ADR-0003 分为三级，兼顾内核稳定性与领域演进：
+
+- **A 级（真正冻结）**：`RuntimeEvent` 既有变体与 serde 标签、`EventEnvelope` / `EventAttribution` / `TracePayload` 信封结构、`TraceEvent` 的 turn/attempt/session/parent_call_id 字段、`jessica-core` 能力 Trait、`Engine::{run_turn_request, resume_turn}` 等高层入口签名和治理不变量。
+- **B 级（版本化可扩展）**：领域事件 `kind` 与载荷、`EventSchema` / `EventRegistry`、事件元数据（mirror/replay/projection）、通过 builder 或 `#[non_exhaustive]` 扩展的配置类型。
+- **C 级（内部实现）**：`TurnJournal`、`EventPump`、`EventStore` 内部结构，trace verifier/replay/ACP projector 内部 dispatch，以及具体投影 DTO。
+
+规则：新增 `kind` 或可选字段是兼容变更；修改必填字段或语义必须提升事件自身的 `version`；修改 `RuntimeEvent`、信封结构或 `Engine` 入口才需要单独评审。`AgentEvent` 不再新增领域变体，仅保留兼容解码与运行时广播。crate 保持 `#![deny(missing_docs)]`，公共错误用 `thiserror` 结构化，`TracePolicy` 必须显式。
 
 版本遵循 semver：1.0 之前 minor 版本可含破坏性变更，patch 只含修复与文档；1.0 起按标准 semver。依赖边界与公开示例的检查命令：
 
 ```bash
 cargo tree -p jessica-engine --edges normal
+cargo run -p xtask -- check-boundaries --locked
+cargo deny --locked check all
 cargo run -p jessica-engine --example governed_turn
 ```
 
@@ -743,7 +848,7 @@ cargo run -p jessica-engine --example governed_turn
 | --- | --- | --- | --- |
 | Native | `jessica-tools` | 每轮按 workspace 重建 | 文件工具受 workspace 约束；bash/exec 受 supervisor 约束 |
 | WASM | `jessica-tools::WasmTool` + `jessica-sandbox` | 启动时编译，跨轮共享 handle | WASI p1，无网络，只读 preopen |
-| MCP | `jessica-cli::mcp` | 每个 ACP 会话独立子进程 | 宿主无法证明安全性，按外部进程处理 |
+| MCP | `jessica-mcp` + `jessica-acp` | 每个 ACP 会话独立子进程 | 宿主无法证明安全性，按外部进程处理 |
 | Delegation | `jessica-runtime::DelegateTaskTool` | 每轮构建 | 单层子 Agent，只拿原生工具子集 |
 
 ### 8.2 宿主拥有 descriptor
@@ -919,29 +1024,32 @@ Artifact 存储：
 
 ### 9.2 Trace schema
 
-当前生产者版本 `TRACE_SCHEMA_VERSION = 4`，可读版本 1–4。
+当前 producer 版本 `TRACE_SCHEMA_VERSION = 5`（信封结构版本），可读版本 1–5。信封版本与事件版本分离：新增领域事件的 kind 或版本不升级全局 trace 版本。
 
 `TraceEvent` 是版本化信封：
 
 - `turn_id`：一次用户可见轮次；验收的所有 attempt 共享同一个 `TurnId`；
 - `attempt`：one-based 验收尝试；子 Agent 条目指向父 attempt；
 - `session_id`：所属会话；子 Agent 条目指向子会话；
+- `parent_call_id`（v5 可选）：通用子事件指向触发委派的父工具调用；
 - `payload`：
   - `TurnStarted`
   - `TurnEnded`
-  - `Agent { event }`
-  - `ChildAgent { call_id, event }`（v3）
+  - `Event { event_kind, version, payload }`（v5）：统一运行时/领域事件载荷；外层 serde tag 已占用 `kind`，因此 JSON 字段名为 `event_kind`；
+  - `Agent { event }` / `ChildAgent { call_id, event }`：仅旧 v1–v4 兼容读取，新写入不再使用；
   - `Gap { skipped, reason }`：记录广播丢失，出现即表示证据不完整
 
-`AgentEvent::ContextCompressed`（v4）是 trace-only 证据，位于对应 provider 调用之前，记录调用序号、策略版本、被替换范围与 digest、完整摘要内容与 digest、压缩后视图 digest、前后估算 token、触发原因与摘要 provider/model。它不进入 legacy 事件流，也不广播。
+v5 的 `RuntimeEvent` 载荷保留 `type` 标签；领域事件载荷是独立 `kind`/`version` 下的 JSON body。`context.compressed`（原 v4 证据）位于对应 provider 调用之前，记录调用序号、策略版本、被替换范围与 digest、摘要内容、压缩后视图 digest、前后估算 token、触发原因与 provider/model；它不进入 legacy 事件流，也不广播。
+
+未知事件必须可保留：读取器不因未知 `kind` 或更高 `version` 拒绝 trace；存储层保留原始 payload 并继续验证哈希链；verifier 把未知事件写入 `unsupported_events` 而不是 `problems`/`corrupt`；replay 跳过未知、observe-only 与不可重放事件；`trace export`/bundle 保留并哈希原始字节。
 
 不变量：
 
-- 一个 trace 以 `turn_started` 开始；
-- 以 `turn_ended` 结束才算 closed；
-- 没有 terminal marker 的 trace 可读，但显式报告为不完整，绝不自动当作完整；
+- 一个 trace 以 `turn_started` 开始；以 `turn_ended` 结束才算 closed；
+- 没有 terminal marker 的 trace 可读，但显式报告为不完整；
 - v1 trace 不得包含 v2-only 事件；v2 不得包含 `ChildAgent`；v4 之前的 trace 不得包含 `ContextCompressed`；
-- 读取器拒绝比当前 build 更新的版本。
+- 读取器拒绝比当前 build 更新的信封版本，但必须保留未知的事件 kind/version；
+- v1–v4 旧 trace 不重写，继续可读、可验证、可导出。
 
 ### 9.3 存储与哈希链
 
@@ -1135,20 +1243,23 @@ Workspace scope 是 canonical workspace path 的 SHA-256 前 16 位十六进制�
 ```text
 完成的轮次
   → SkillTrigger 判断阈值（工具调用数、轮次数）
-  → SQLite job 入队（幂等）
-  → 后台 worker 调用受控 provider 蒸馏
+  → skills.db 追加 skill.job.enqueued（确定性 job_key 幂等）
+  → 后台 worker claim / 蒸馏 / skill_written / complete|fail
   → 生成 draft 技能
   → 人工 `jessica skills activate <id>`
   → SkillGuide 只检索 active 技能
 ```
 
-- 作业状态只存在 `skills.db`；
-- worker 不读取也不写 agent 事件流；
-- 蒸馏在后台运行，不阻塞轮次；
-- 进程退出前有界 drain，超时只告警；
-- 默认 `auto_activate = false`，新技能是 draft；
-- 技能上下文作为可选系统消息注入，有独立字节预算；
-- 技能内容明确标记为“历史任务自动提炼，仅供参考，不代表当前事实”。
+`skills.db` 内的职责与一致性边界：
+
+- **权威事件流**：`skill_job_events` 为 append-only 表，记录 `skill.job.enqueued`、`claimed`、`attempt_failed`、`reclaimed`、`skill_written`、`completed`、`failed`，每条事件带独立 `version`；
+- **内容寻址 source**：`skill_job_sources(digest PRIMARY KEY, source_json, ...)` 避免事件重复保存原始 prompt/答案；事件只保存 digest、计数与脱敏错误；
+- **物化投影**：`skill_jobs` 是投影，每个入队/claim/reclaim/complete/fail 在同一 `BEGIN IMMEDIATE` 事务中追加事件并更新投影；`rebuild_from_events()` 可重建并用 `projection_matches_events()` 校验一致性；
+- **确定性 `job_key`**：由 `(workspace_scope, session_id, turn_index)` 哈希生成，作为事件流主键和 resume 幂等键；
+- **跨库边界**：turn trace（`events.db`）与技能任务（`skills.db`）没有跨库事务。技能入队保持 fail-open/至少一次语义，依赖确定性 `job_key` 去重；若未来要求“轮次提交必然留下入队意图”，再引入 `events.db` post-turn outbox；
+- **回放隔离**：replay 不打开 `skills.db`，技能任务事件为 `ReplayRole::NonReplayable`；
+- worker 不读写 agent 事件流；蒸馏在后台运行，不阻塞轮次；进程退出前有界 drain，超时只告警；
+- 默认 `auto_activate = false`，新技能是 draft；技能上下文作为可选系统消息注入，有独立字节预算，并明确标记为“历史任务自动提炼，仅供参考，不代表当前事实”。
 
 `jessica skills` 子命令用于列表、查看、激活、停用和清理；它不装配运行时。
 
@@ -1167,7 +1278,7 @@ Workspace scope 是 canonical workspace path 的 SHA-256 前 16 位十六进制�
 5. 父侧一次审批覆盖整个子运行；子工具不再单独发权限请求。
 6. 子 Agent 无父历史、无记忆、无技能、无传感器、无验收、不能继续委派。
 7. 子工具使用父轮次解析后的 supervisor 设置和父 ResultManager。
-8. 子事件通过 `ChildEventSink` 进入 trace，使用 `TracePayload::ChildAgent` 嵌套在父 turn 链下；不会进入父 legacy 事件流。
+8. 子事件通过 `ChildEventSink` 进入 trace；v5 使用 `TracePayload::Event` 加信封 `parent_call_id` 嵌套在父 turn 链下（旧 `TracePayload::ChildAgent` 仍可读），不会进入父 legacy 事件流。
 
 限制：
 
@@ -1309,6 +1420,7 @@ Preset 不会自动启用 memory、skills 或 reliability；这些子系统写�
 - `[context]`
 - `[policy]`
 - `[tools]`（含 `[tools.bash]` 和 `[tools.supervisor]`）
+- `[command_isolation]`
 - `[sensor]`
 - `[acceptance]`
 - `[delegation]`
@@ -1342,15 +1454,16 @@ Preset 不会自动启用 memory、skills 或 reliability；这些子系统写�
 7. **证据优先于自述**：轮次成功以 journal 提交完所有事件和 `turn_ended` 为准，而不是模型说“完成了”。
 8. **不静默丢事件**：生产者侧有界队列施加背压；完整性失败让轮次失败，而不是产生不完整却显示成功的 trace。
 9. **回放无副作用**：replay 不调用模型、不执行工具、不读宿主时钟、不产生随机数。
+10. **控制面与观察面分离**：影响工具执行的 guard 必须在副作用前同步完成；EventPump 只能投影、渲染和异步观察，不能决定执行或改变 trace 完整性；观察损失只通过 `TurnOutcome::lagged` 暴露。
 
 ### 16.2 明确的安全边界
 
-- `bash` 和 `exec` **不是**强安全沙箱：Jessica 不解析 shell 命令，`exec` 接受任意 program + args；真实隔离依赖宿主环境、supervisor 和操作者的工作区选择。
-- 没有进程组终止和 rlimit：子进程再派生的孙进程可能在超时/取消后继续存活。
+- `bash` 和 `exec` 在默认 `process` 模式下**不是**强安全沙箱：Jessica 不解析 shell 命令，`exec` 接受任意 program + args，只有直接子进程终止与无 rlimit 的兼容 supervision。显式 `[command_isolation] mode = "isolated"` 才启用 Linux 进程组、rlimits、`no_new_privs`、Landlock 文件系统边界与默认网络拒绝，且能力不满足时 fail-closed。
+- `isolated` 依赖内核 Landlock/seccomp，仅提供进程/文件系统/网络边界，不防御内核漏洞、侧信道或本地特权守护进程，不能宣传为 VM/容器级隔离。
 - Artifact 未加密，可能包含敏感输出；sidecar 只保证不含凭据元数据，正文不脱敏。
 - Trace 链只能证明“相对于外部锚点未被修改”；拥有完整数据库写权限的攻击者可以重写并重算。
 - ACP 客户端、MCP server 和 WASM guest 都应视为不可信或半可信输入源；各自有边界，但不等于完整 OS 级隔离。
-- 当前没有 trace/artifact 的隐私删除机制。
+- 隐私删除由 `data forget` / `trace forget` 覆盖；artifact 正文仍不加密，必要时需按敏感证据管理。
 
 ---
 
@@ -1370,7 +1483,7 @@ Preset 不会自动启用 memory、skills 或 reliability；这些子系统写�
 ### 17.2 其他已记录边界
 
 - **Task 9.7b 未实现**：没有 `glob` 工具，没有 regex `grep`，没有 `globset`/`regex` 依赖。
-- **无进程组/rlimit**：超时只杀直接子进程；孙进程可能存活。
+- **命令隔离分层边界**：默认 `process` 模式无进程组清理/rlimit/Landlock；`isolated` 已有进程组、rlimits、`no_new_privs`、Landlock 文件系统边界、默认禁网与显式 `network = true`。cgroup 级 per-tree 资源统计和通用 seccomp allowlist/deny-list 仍属后续事项。
 - **工具串行**：`parallel_safe` 当前对所有工具为 false；宿主尚未并发调度工具。
 - **WASM 子 Agent 不支持**：委派只给原生工具子集。
 - **委派单层**：子 Agent 永远拿不到 `delegate_task`。
@@ -1379,7 +1492,6 @@ Preset 不会自动启用 memory、skills 或 reliability；这些子系统写�
 - **Hook 未内置**：Harness 支持 Hook，但 engine 与 CLI 当前用空 hooks 装配；它是扩展点。
 - **记忆向量非语义**：`DeterministicEmbedder` 只保证可复现，不提供语义嵌入能力。
 - **技能默认 draft**：不会自动激活。
-- **Trace 保留/删除未实现**：事件库和 bundle 需按敏感证据管理。
 - **Release 目前 Linux x86_64**：预编译安装包为 `jessica-linux-x86_64.tar.gz`，校验和不是签名。
 - **审计需要 schema v2**：v1 事件库必须先由当前读写版本打开一次完成迁移，只读审计不会迁移。
 
@@ -1391,7 +1503,7 @@ Preset 不会自动启用 memory、skills 或 reliability；这些子系统写�
 
 ```bash
 cargo fmt --check
-cargo clippy --workspace --all-targets -- -D warnings
+cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace
 ```
 
@@ -1399,7 +1511,7 @@ cargo test --workspace
 
 ```bash
 cargo test -p <crate>
-cargo clippy -p <crate> -- -D warnings
+cargo clippy -p <crate> --locked -- -D warnings
 ```
 
 验收纪律：
@@ -1429,7 +1541,7 @@ cargo clippy -p <crate> -- -D warnings
 | 恢复 reducer | `jessica-runtime/src/recovery.rs` |
 | 委派收窄与子执行器 | `jessica-runtime/src/delegation.rs` |
 | Harness / Guards / Policy | `jessica-harness/src/{harness,guards,policy}.rs` |
-| Sensors / Acceptance / Supervisor | `jessica-harness/src/{sensors,acceptance,supervisor}.rs` |
+| Sensors / Acceptance / Supervisor / Isolation | `jessica-harness/src/{sensors,acceptance,supervisor,isolation}.rs` |
 | Provider 与可靠性 | `jessica-providers/src/{lib,provider,reliability,sse,stream}.rs` |
 | 原生工具 | `jessica-tools/src/{bash,exec,file,edit,patch,grep,list_dir,git,command,workspace,wasm}.rs` |
 | WASM 沙箱 | `jessica-sandbox/src/{lib,policy}.rs` |
@@ -1441,17 +1553,20 @@ cargo clippy -p <crate> -- -D warnings
 | Engine 事件存储与离线回放 | `jessica-engine/src/{recorder,replay}.rs` |
 | Engine artifact / result / `read_artifact` | `jessica-engine/src/artifacts.rs` |
 | Embedder 示例 | `jessica-engine/examples/governed_turn.rs` |
-| CLI 组合根与端口适配 | `jessica-cli/src/{app,engine_ports}.rs` |
-| 配置 | `jessica-cli/src/config.rs` |
-| 工具目录与 descriptor | `jessica-engine/src/tooling.rs`（descriptor、`CatalogProfile`、catalog）；`jessica-cli/src/tools/{mod,catalog,descriptor}.rs`（候选装配、hidden reason 报告） |
-| CLI 审批门与 `policy simulate` | `jessica-cli/src/{governance,policy_command}.rs` |
-| 子 Agent 工厂 | `jessica-cli/src/delegation.rs` |
-| ACP | `jessica-cli/src/{acp,acp_events,acp_session,acp_store}.rs` |
-| MCP | `jessica-cli/src/mcp.rs` |
-| 回放子命令 | `jessica-cli/src/trace_replay.rs` |
-| Trace 验证/摘要/bundle | `jessica-cli/src/{trace_verify,trace_digest,trace_bundle}.rs` |
-| 热重载 | `jessica-cli/src/hot_reload.rs` |
-| 记忆/技能装配 | `jessica-cli/src/{memory,skills}.rs` |
+| 应用运行时装配与 ports | `jessica-app/src/{runtime,manager,engine_ports,provider,config_map}.rs` |
+| 配置与热加载 | `jessica-config/src/{schema,error,watch,defaults}.rs` |
+| 日志订阅器与脱敏 | `jessica-observability/src/logging/{mod,format,redact,writer}.rs`；`jessica-cli/src/{logging,console}.rs` |
+| 运行指标与导出 | `jessica-observability/src/metrics.rs`；`jessica-cli/src/metrics.rs` |
+| 依赖审计 | `deny.toml`；`.github/workflows/ci.yml` 的 `audit` job |
+| 工具目录与 descriptor | `jessica-engine/src/tooling.rs`（descriptor/catalog）；`jessica-app/src/tools/{mod,catalog,descriptor,runner}.rs`（候选装配）；`jessica-cli/src/tools.rs`（命令输出） |
+| CLI 审批门与 `policy simulate` | `jessica-app/src/{governance,approval}.rs`；`jessica-cli/src/policy_command.rs` |
+| 子 Agent 工厂 | `jessica-app/src/delegation.rs` |
+| ACP | `jessica-acp/src/{server,options,events,session,store,terminal}.rs` |
+| MCP | `jessica-mcp/src/lib.rs` |
+| 回放与 trace 证据 | `jessica-evidence/src/{trace_verify,trace_replay,trace_digest,trace_audit,trace_bundle,trace_lifecycle,trace_manifest,trace_sign}.rs` |
+| 热加载终端呈现 | `jessica-cli/src/hot_reload.rs` |
+| 记忆/技能装配 | `jessica-app/src/{memory,skills}.rs` |
+| CLI 参数/命令/进程壳 | `jessica-cli/src/{main,args,dispatch,repl,error,acp,skills,data_lifecycle,shutdown}.rs` |
 
 ---
 
@@ -1963,7 +2078,7 @@ bundle 与 manifest 都使用同目录临时文件：
 
 - 交互式 PTY / stdin 输入（ACP v1 `terminal/*` 没有写入 stdin 的方法）；
 - 后台终端、跨 turn 重连、终端持久化；
-- process group / rlimits（仍属 Deferred）；
+- cgroup 级 per-tree 资源统计与通用 seccomp 加固（后续事项）；
 - HTTP/SSE MCP、ACP v2、client `fs/*`；
 - 斜杠命令系统（包括 `/compact`）。
 
@@ -1975,7 +2090,7 @@ bundle 与 manifest 都使用同目录临时文件：
        └─ CommandRunner
             ├─ LocalCommandRunner
             │    └─ jessica-harness supervisor
-            │       （清空环境、allowlist、timeout、输出上限）
+            │       （清空环境、allowlist、timeout、输出上限、OS 隔离策略）
             └─ AcpTerminalCommandRunner
                  └─ terminal/create / wait_for_exit / output / kill / release
 ```
@@ -1983,7 +2098,7 @@ bundle 与 manifest 都使用同目录临时文件：
 `jessica-tools` 的 `CommandRunner` 仍是唯一执行契约。新增/调整：
 
 - `CommandRequest` 增加 `call_id: Option<String>`，让 ACP 后端把终端挂到正确的 tool call；
-- `BashTool` 不再直接持有 `tokio::process::Command`，改为可注入 `Arc<dyn CommandRunner>`；默认路径保留给独立测试；
+- `BashTool` 不再直接持有 `tokio::process::Command`，改为必须注入 `Arc<dyn CommandRunner>`；缺少 runner 时 fail-closed，不再保留生产直接 spawn 旁路；
 - `BashTool` / `ExecTool` 实现 `Tool::execute_with_call`，把 call id 传入 `CommandRequest`；
 - `CommandOutput` 增加归一化退出信息：`exit_code: Option<i32>`、`signal: Option<String>`、`merged: bool`；本地 runner 继续携带 `ExitStatus`；
 - 结果格式保持现有 `bash` 文本与 `exec` JSON 形状；ACP 合并流在结果中标记。
@@ -1993,7 +2108,12 @@ bundle 与 manifest 都使用同目录临时文件：
 ```toml
 [tools.bash]
 enabled = true
-sandbox = "process"
+sandbox = "process"         # process | isolated; isolated raises shared mode
+
+[command_isolation]
+mode = "process"            # process | isolated
+network = false             # isolated 默认禁网，true 显式放开
+writable_roots = []         # 额外可写目录，相对 workspace root
 
 [tools.command]
 backend = "auto"            # auto | local | acp
@@ -2007,7 +2127,8 @@ max_terminals_per_session = 4
 - `acp`：强制 ACP 终端；客户端不支持时返回结构化工具错误，不回退；
 - `bash` 的 `enabled` 门控仍然有效；`exec` 仍需加入 `policy.allowed_tools`；
 - `backend` 可热加载，下一 turn 生效；ACP 能力在 `initialize` 时固定；
-- 子 Agent 一律使用本地后端，不继承 ACP 终端路由。
+- 子 Agent 一律使用本地后端，不继承 ACP 终端路由；
+- `isolated` 模式要求本地 OS 边界，因此拒绝外部 ACP 终端 runner 并 fail-closed。
 
 默认值：
 
@@ -2020,14 +2141,14 @@ max_terminals_per_session = 4
 
 本地命令继续由 `jessica-harness` supervisor 执行：
 
-- `bash` 使用 `bash -c <command>`，`stdin = null`，`kill_on_drop = true`；
+- `bash` 使用 `bash -c <command>`，`stdin = null`，经注入的 `HarnessCommandRunner` 执行；
 - `exec` 直接启动 program + args，不经 shell；
 - 环境先清空，再按 allowlist 传入；
 - `cwd` canonical，限制在 turn workspace root；
 - timeout、stdout/stderr 上限、结果大小上限由现有预算控制；
 - 非零退出是“命令已执行但失败”，不是 spawn 错误。
 
-已知边界：本地 `kill_on_drop` 只保证直接子进程被终止；孙进程可能存活，process group/rlimits 仍属 Deferred，本版本不声称完整进程树清理。
+`[command_isolation] mode = "process"` 保持兼容行为，`kill_on_drop` 只终止直接子进程，明确不是安全沙箱。`mode = "isolated"` 在 Linux 上启用独立 session/进程组、`SIGTERM`→宽限→`SIGKILL` 树清理、rlimits、`no_new_privs`、Landlock 文件系统边界、默认网络拒绝与专用 `TMPDIR`；不满足能力预检时返回结构化 `IsolationUnavailable`，不静默降级。`network = true` 显式放开网络，`writable_roots` 只能额外放开经过保护路径校验的目录。
 
 ### 23.5 ACP 终端后端
 
@@ -2102,7 +2223,7 @@ ACP 终端后端：
 - 命令由客户端执行，Jessica 不能保证客户端的环境隔离；
 - Paseo 的终端继承 Paseo launch env，而不是 Jessica 运行时 env；
 - 如果 Paseo launch env 包含凭据，命令可以看到；
-- 因此 `backend = "local"` 是严格隔离选项；`auto` / `acp` 明确接受客户端信任边界；
+- 因此要求 OS 隔离时必须使用 `backend = "local"` 且配置 `command_isolation.mode = "isolated"`；`isolated` 会拒绝外部 ACP 终端 runner，`auto` / `acp` 明确接受客户端信任边界；
 - `bash` / `exec` 的审批仍在终端创建前完成；拒绝或取消时不会创建终端；
 - 终端输出受 `outputByteLimit` 限制；token id 不写入 trace；
 - 不在日志、错误或 trace 中记录环境变量值或客户端凭据。
@@ -2148,7 +2269,7 @@ Paseo：
 
 ### 23.10 后续候选
 
-- process group / rlimits；
+- cgroup 级 per-tree 资源统计与通用 seccomp 加固；
 - PTY / stdin 输入（需要 ACP 协议或客户端扩展）；
 - 后台终端与跨 turn 重连；
 - 终端输出流式进入模型（需要 tool progress 事件）；

@@ -22,6 +22,7 @@ mod acceptance;
 mod guards;
 mod guide;
 mod harness;
+mod isolation;
 mod logging;
 mod policy;
 mod sensors;
@@ -35,6 +36,7 @@ pub use acceptance::{AcceptanceOutcome, AcceptanceRunner, SessionAttempt};
 pub use guards::{ResultSizeGuard, StuckDetectionGuard, TokenBudgetGuard, ToolTimeoutGuard};
 pub use guide::{Guide, GuideError, MemoryGuide};
 pub use harness::{DEFAULT_EVENT_CAPACITY, Harness};
+pub use isolation::{IsolationMode, IsolationPolicy, IsolationUnavailable};
 pub use logging::LoggingHook;
 pub use policy::AllowlistPolicy;
 pub use sensors::{CommandSensor, SensorObservation, SensorPipeline, SensorReport};
@@ -56,8 +58,8 @@ pub use skill_worker::{
     SkillWorkerError, WorkerClock, WorkerOutcome, WorkerTimestamp,
 };
 pub use supervisor::{
-    CapturedStream, CommandSpec, DEFAULT_COMMAND_TIMEOUT, DEFAULT_ENV_ALLOWLIST,
+    CapturedStream, CommandMetrics, CommandSpec, DEFAULT_COMMAND_TIMEOUT, DEFAULT_ENV_ALLOWLIST,
     DEFAULT_OUTPUT_LIMIT, SupervisedOutput, SupervisorError, cap_rendered_output,
     cap_rendered_output_with_total, effective_env_allowlist, is_sensitive_env_name,
-    is_valid_env_name, run_supervised,
+    is_valid_env_name, run_supervised, run_supervised_with_policy,
 };

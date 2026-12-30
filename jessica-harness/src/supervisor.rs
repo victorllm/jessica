@@ -6,17 +6,23 @@
 //! a child process through inheritance.
 //!
 //! The whole lifecycle — spawn, pipe reads, and exit wait — runs under one
-//! deadline. Dropping the future kills the direct child because `kill_on_drop`
-//! is always set. Process-group cleanup and rlimits require platform-specific
-//! dependencies and are intentionally not part of this module.
+//! deadline. The default `process` policy preserves the compatibility behavior
+//! and kills the direct child on drop. The explicit `isolated` policy adds a
+//! fresh session/process group, `SIGTERM`→`SIGKILL` tree cleanup, rlimits, and
+//! `no_new_privs` on Linux; unsupported platforms fail closed.
 
 use std::path::PathBuf;
 use std::process::{ExitStatus, Stdio};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use jessica_observability::metrics::{Counter, Histogram, MetricsRegistry};
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncReadExt};
-use tokio::process::Command;
+use tokio::process::{Child, Command};
+
+use crate::isolation::{
+    self, IsolationBackend, IsolationPolicy, IsolationUnavailable, TERMINATION_GRACE, preflight_for,
+};
 
 /// Environment variable names passed to supervised commands by default.
 ///
@@ -244,29 +250,145 @@ pub enum SupervisorError {
         #[source]
         source: std::io::Error,
     },
+    /// Requested OS isolation could not be enforced, so the command did not run.
+    #[error(transparent)]
+    IsolationUnavailable(#[from] IsolationUnavailable),
+}
+
+/// Metric handles for supervised command execution.
+///
+/// A no-op value is used when no registry is injected. Handles are atomics;
+/// recording one command outcome does not allocate or take a lock.
+#[derive(Debug, Clone, Default)]
+pub struct CommandMetrics {
+    /// Total supervised command attempts.
+    runs: Counter,
+    /// Attempts terminated by the wall-clock deadline.
+    timeouts: Counter,
+    /// End-to-end spawn/read/wait duration.
+    duration: Histogram,
+    /// Attempts rejected because requested isolation was unavailable.
+    sandbox_denials: Counter,
+}
+
+impl CommandMetrics {
+    /// Creates metric handles registered in `registry`.
+    pub fn from_registry(registry: &MetricsRegistry) -> Self {
+        Self {
+            runs: registry.counter("jessica_command_runs_total", &[]),
+            timeouts: registry.counter("jessica_command_timeouts_total", &[]),
+            duration: registry.histogram("jessica_command_duration_ms", &[]),
+            sandbox_denials: registry.counter("jessica_sandbox_denials_total", &[]),
+        }
+    }
+
+    /// Records one command attempt.
+    pub fn record(&self, elapsed: Duration, timed_out: bool) {
+        self.runs.increment();
+        if timed_out {
+            self.timeouts.increment();
+        }
+        self.duration.observe_duration(elapsed);
+    }
+
+    /// Records one command rejected before execution by isolation preflight.
+    pub fn record_denial(&self) {
+        self.sandbox_denials.increment();
+    }
+
+    /// Records the outcome of a supervised command call.
+    pub fn record_result<T>(&self, result: &Result<T, SupervisorError>, elapsed: Duration) {
+        let timed_out = matches!(result, Err(SupervisorError::Timeout { .. }));
+        let denied = matches!(result, Err(SupervisorError::IsolationUnavailable(_)));
+        self.record(elapsed, timed_out);
+        if denied {
+            self.record_denial();
+        }
+    }
 }
 
 /// Runs `spec` under `timeout` with a cleared environment.
 ///
 /// The deadline covers spawning, reading both pipes, and waiting for exit. On
 /// timeout the child is dropped with `kill_on_drop` set, which terminates the
-/// direct child. Arguments and environment values are never included in error
-/// messages.
+/// direct child. This compatibility entry point uses [`IsolationPolicy::process`];
+/// callers that need OS isolation use [`run_supervised_with_policy`].
+/// Arguments and environment values are never included in error messages.
 pub async fn run_supervised(
     spec: &CommandSpec,
     timeout: Duration,
 ) -> Result<SupervisedOutput, SupervisorError> {
-    match tokio::time::timeout(timeout, run(spec)).await {
-        Ok(result) => result,
-        Err(_) => Err(SupervisorError::Timeout {
-            program: spec.program.clone(),
-            timeout_ms: u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
-        }),
-    }
+    run_supervised_with_policy(spec, timeout, &IsolationPolicy::process()).await
 }
 
-/// Spawns the command, drains both pipes, and waits for exit.
-async fn run(spec: &CommandSpec) -> Result<SupervisedOutput, SupervisorError> {
+/// Runs `spec` under `timeout` with an explicit isolation policy.
+///
+/// The policy is preflighted before spawning and again enforced in the child.
+/// When `isolated` is requested and the host cannot enforce it, the command is
+/// not started and [`SupervisorError::IsolationUnavailable`] is returned; it
+/// never silently falls back to `process`. Logs include the effective mode,
+/// deadline, and failure kind, but never command arguments or environment
+/// values.
+pub async fn run_supervised_with_policy(
+    spec: &CommandSpec,
+    timeout: Duration,
+    policy: &IsolationPolicy,
+) -> Result<SupervisedOutput, SupervisorError> {
+    run_supervised_with_backend(spec, timeout, policy, IsolationBackend::current()).await
+}
+
+/// Runs with an explicit compiled-in backend so tests can prove fail-closed
+/// behavior without spawning an unsupported host process.
+async fn run_supervised_with_backend(
+    spec: &CommandSpec,
+    timeout: Duration,
+    policy: &IsolationPolicy,
+    backend: IsolationBackend,
+) -> Result<SupervisedOutput, SupervisorError> {
+    let started = Instant::now();
+    let timeout_ms = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX);
+    tracing::debug!(
+        isolation_mode = %policy.mode,
+        timeout_ms,
+        "starting supervised command"
+    );
+    if let Err(error) = preflight_for(policy, backend) {
+        tracing::warn!(
+            isolation_mode = %policy.mode,
+            error_kind = "isolation_unavailable",
+            reason = %error.reason,
+            "refusing to run command because isolation is unavailable"
+        );
+        return Err(SupervisorError::IsolationUnavailable(error));
+    }
+
+    let result = run_with_timeout(spec, timeout, started, policy).await;
+    match &result {
+        Err(SupervisorError::Timeout { timeout_ms, .. }) => tracing::warn!(
+            isolation_mode = %policy.mode,
+            timeout_ms,
+            error_kind = "timeout",
+            "supervised command timed out"
+        ),
+        Err(SupervisorError::IsolationUnavailable(error)) => tracing::warn!(
+            isolation_mode = %policy.mode,
+            error_kind = "isolation_unavailable",
+            reason = %error.reason,
+            "command isolation could not be applied"
+        ),
+        _ => {}
+    }
+    result
+}
+
+/// Spawns the command, drains both pipes, waits for exit, and cleans the
+/// process tree according to `policy`.
+async fn run_with_timeout(
+    spec: &CommandSpec,
+    timeout: Duration,
+    started: Instant,
+    policy: &IsolationPolicy,
+) -> Result<SupervisedOutput, SupervisorError> {
     let mut command = Command::new(&spec.program);
     command
         .args(&spec.args)
@@ -279,11 +401,70 @@ async fn run(spec: &CommandSpec) -> Result<SupervisedOutput, SupervisorError> {
     if let Some(directory) = &spec.current_dir {
         command.current_dir(directory);
     }
-
-    let mut child = command.spawn().map_err(|source| SupervisorError::Spawn {
-        program: spec.program.clone(),
-        source,
+    let mut prepared = if policy.is_isolated() {
+        let policy_for_prepare = policy.clone();
+        let working_dir = spec.current_dir.clone();
+        let mode = policy.mode;
+        let prepared = tokio::task::spawn_blocking(move || {
+            isolation::prepare_command(&policy_for_prepare, working_dir.as_deref())
+        })
+        .await
+        .map_err(|source| {
+            SupervisorError::IsolationUnavailable(IsolationUnavailable {
+                mode,
+                reason: format!("isolation preparation task failed: {source}"),
+            })
+        })?
+        .map_err(|source| match source.kind() {
+            std::io::ErrorKind::NotFound => SupervisorError::Spawn {
+                program: spec.program.clone(),
+                source,
+            },
+            _ => SupervisorError::IsolationUnavailable(IsolationUnavailable {
+                mode,
+                reason: format!("could not prepare command isolation: {source}"),
+            }),
+        })?;
+        Some(prepared)
+    } else {
+        None
+    };
+    if let Some(prepared) = &prepared
+        && let Some(temp_dir) = prepared.temp_dir()
+    {
+        command.env("TMPDIR", temp_dir);
+    }
+    isolation::configure_command(&mut command, policy, prepared.as_ref()).map_err(|source| {
+        if policy.is_isolated() && isolation::is_isolation_setup_error(&source) {
+            SupervisorError::IsolationUnavailable(IsolationUnavailable {
+                mode: policy.mode,
+                reason: format!("could not configure isolation before exec: {source}"),
+            })
+        } else {
+            SupervisorError::Spawn {
+                program: spec.program.clone(),
+                source,
+            }
+        }
     })?;
+
+    let mut child = command.spawn().map_err(|source| {
+        if policy.is_isolated() && isolation::is_isolation_setup_error(&source) {
+            SupervisorError::IsolationUnavailable(IsolationUnavailable {
+                mode: policy.mode,
+                reason: format!("could not apply isolation before exec: {source}"),
+            })
+        } else {
+            SupervisorError::Spawn {
+                program: spec.program.clone(),
+                source,
+            }
+        }
+    })?;
+    if let Some(prepared) = prepared.as_mut() {
+        prepared.close_ruleset();
+    }
+    let mut guard = ProcessTreeGuard::new(child.id(), policy.is_isolated());
     let stdout = child.stdout.take().ok_or_else(|| SupervisorError::Read {
         program: spec.program.clone(),
         source: std::io::Error::other("stdout pipe was not captured"),
@@ -293,28 +474,169 @@ async fn run(spec: &CommandSpec) -> Result<SupervisedOutput, SupervisorError> {
         source: std::io::Error::other("stderr pipe was not captured"),
     })?;
 
-    let (stdout, stderr) = tokio::join!(
-        read_capped(stdout, spec.output_limit),
-        read_capped(stderr, spec.output_limit),
-    );
-    let stdout = stdout.map_err(|source| SupervisorError::Read {
-        program: spec.program.clone(),
-        source,
-    })?;
-    let stderr = stderr.map_err(|source| SupervisorError::Read {
-        program: spec.program.clone(),
-        source,
-    })?;
-    let status = child.wait().await.map_err(|source| SupervisorError::Wait {
-        program: spec.program.clone(),
-        source,
-    })?;
+    let remaining = timeout.saturating_sub(started.elapsed());
+    let completed = {
+        let capture = async {
+            let (stdout, stderr) = tokio::join!(
+                read_capped(stdout, spec.output_limit),
+                read_capped(stderr, spec.output_limit),
+            );
+            // Always wait for the direct child so a pipe error cannot leave a
+            // running child behind. The outer deadline still bounds the wait.
+            let status = child.wait().await;
+            let stdout = stdout.map_err(|source| SupervisorError::Read {
+                program: spec.program.clone(),
+                source,
+            })?;
+            let stderr = stderr.map_err(|source| SupervisorError::Read {
+                program: spec.program.clone(),
+                source,
+            })?;
+            let status = status.map_err(|source| SupervisorError::Wait {
+                program: spec.program.clone(),
+                source,
+            })?;
+            Ok(SupervisedOutput {
+                status,
+                stdout,
+                stderr,
+            })
+        };
+        tokio::select! {
+            result = capture => Some(result),
+            _ = tokio::time::sleep(remaining) => None,
+        }
+    };
 
-    Ok(SupervisedOutput {
-        status,
-        stdout,
-        stderr,
-    })
+    let outcome = match completed {
+        Some(result) => {
+            guard.cleanup_after_exit().await;
+            guard.disarm();
+            result
+        }
+        None => {
+            let termination = guard.terminate(&mut child, &spec.program).await;
+            guard.disarm();
+            match termination {
+                Ok(()) => Err(SupervisorError::Timeout {
+                    program: spec.program.clone(),
+                    timeout_ms: u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
+                }),
+                Err(error) => Err(error),
+            }
+        }
+    };
+    if let Some(mut prepared) = prepared {
+        prepared.cleanup().await;
+    }
+    outcome
+}
+
+/// Ensures isolated process groups are signalled even when the future is
+/// dropped or cancelled. Timeout and normal completion paths disarm the guard
+/// after running their asynchronous cleanup.
+struct ProcessTreeGuard {
+    pid: Option<u32>,
+    isolated: bool,
+}
+
+impl ProcessTreeGuard {
+    fn new(pid: Option<u32>, isolated: bool) -> Self {
+        Self {
+            pid: if isolated { pid } else { None },
+            isolated,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.pid = None;
+    }
+
+    /// Removes descendants left in the group after the direct child exits.
+    async fn cleanup_after_exit(&mut self) {
+        let Some(pid) = self.pid else {
+            return;
+        };
+        if !self.isolated || !isolation::process_group_exists(pid) {
+            return;
+        }
+        isolation::terminate_process_group(pid);
+        wait_for_group_exit(pid, TERMINATION_GRACE).await;
+        if isolation::process_group_exists(pid) {
+            isolation::kill_process_group(pid);
+            wait_for_group_exit(pid, Duration::from_millis(250)).await;
+        }
+    }
+
+    /// Stops the direct child and its process group after a deadline expiry.
+    async fn terminate(&mut self, child: &mut Child, program: &str) -> Result<(), SupervisorError> {
+        if !self.isolated {
+            child.kill().await.map_err(|source| SupervisorError::Wait {
+                program: program.to_owned(),
+                source,
+            })?;
+            return Ok(());
+        }
+        let Some(pid) = self.pid else {
+            child.kill().await.map_err(|source| SupervisorError::Wait {
+                program: program.to_owned(),
+                source,
+            })?;
+            return Ok(());
+        };
+
+        if isolation::process_group_exists(pid) {
+            isolation::terminate_process_group(pid);
+        }
+        let grace_deadline = tokio::time::Instant::now() + TERMINATION_GRACE;
+        let mut status = None;
+        loop {
+            if status.is_none() {
+                status = child.try_wait().map_err(|source| SupervisorError::Wait {
+                    program: program.to_owned(),
+                    source,
+                })?;
+            }
+            if status.is_some() && !isolation::process_group_exists(pid) {
+                break;
+            }
+            if tokio::time::Instant::now() >= grace_deadline {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        if isolation::process_group_exists(pid) {
+            isolation::kill_process_group(pid);
+        }
+        if status.is_none() {
+            let _ = child.start_kill();
+            child.wait().await.map_err(|source| SupervisorError::Wait {
+                program: program.to_owned(),
+                source,
+            })?;
+        }
+        wait_for_group_exit(pid, Duration::from_millis(250)).await;
+        Ok(())
+    }
+}
+
+impl Drop for ProcessTreeGuard {
+    fn drop(&mut self) {
+        if self.isolated
+            && let Some(pid) = self.pid
+        {
+            isolation::terminate_group_on_drop(pid, TERMINATION_GRACE);
+        }
+    }
+}
+
+/// Polls until the process group no longer exists or `timeout` expires.
+async fn wait_for_group_exit(pid: u32, timeout: Duration) {
+    let deadline = tokio::time::Instant::now() + timeout;
+    while isolation::process_group_exists(pid) && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
 }
 
 /// Applies the effective allowlist to a command whose environment is empty.
@@ -429,4 +751,97 @@ fn floor_char_boundary(text: &str, index: usize) -> usize {
         index -= 1;
     }
     index
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use jessica_observability::metrics::MetricsRegistry;
+
+    #[test]
+    fn command_metrics_record_runs_timeouts_and_duration() {
+        let registry = MetricsRegistry::new();
+        let metrics = CommandMetrics::from_registry(&registry);
+        metrics.record_result::<()>(&Ok(()), Duration::from_millis(5));
+        metrics.record_result::<()>(
+            &Err(SupervisorError::Timeout {
+                program: "blocked".to_owned(),
+                timeout_ms: 1,
+            }),
+            Duration::from_millis(20),
+        );
+        metrics.record_result::<()>(
+            &Err(SupervisorError::IsolationUnavailable(
+                IsolationUnavailable {
+                    mode: crate::isolation::IsolationMode::Isolated,
+                    reason: "unsupported".to_owned(),
+                },
+            )),
+            Duration::from_millis(1),
+        );
+
+        let snapshot = registry.snapshot();
+        let find = |name: &str| {
+            snapshot
+                .metrics
+                .iter()
+                .find(|metric| metric.name == name)
+                .unwrap_or_else(|| panic!("missing `{name}` in {snapshot:?}"))
+        };
+        assert_eq!(find("jessica_command_runs_total").counter, Some(3));
+        assert_eq!(find("jessica_command_timeouts_total").counter, Some(1));
+        assert_eq!(find("jessica_sandbox_denials_total").counter, Some(1));
+        let histogram = find("jessica_command_duration_ms")
+            .histogram
+            .as_ref()
+            .expect("duration histogram");
+        assert_eq!(histogram.count, 3);
+        assert_eq!(histogram.sum_ms, 26);
+    }
+
+    #[tokio::test]
+    async fn unsupported_backend_refuses_to_spawn_an_isolated_command() {
+        let marker = std::env::temp_dir().join(format!(
+            "jessica-unsupported-isolation-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&marker);
+        let spec = CommandSpec::new("sh")
+            .with_args([
+                "-c".to_owned(),
+                format!("printf ran > '{}'", marker.display()),
+            ])
+            .with_output_limit(1024);
+        let policy = IsolationPolicy::isolated();
+
+        let result = run_supervised_with_backend(
+            &spec,
+            Duration::from_secs(5),
+            &policy,
+            IsolationBackend::Unsupported,
+        )
+        .await;
+
+        assert!(
+            matches!(result, Err(SupervisorError::IsolationUnavailable(_))),
+            "unsupported isolation must fail closed: {result:?}"
+        );
+        assert!(
+            !marker.exists(),
+            "the command must not be spawned when preflight fails"
+        );
+    }
+
+    #[tokio::test]
+    async fn process_mode_preserves_the_compatibility_path() {
+        let spec = CommandSpec::new("sh")
+            .with_args(["-c".to_owned(), "printf compatible".to_owned()])
+            .with_output_limit(1024);
+        let output =
+            run_supervised_with_policy(&spec, Duration::from_secs(5), &IsolationPolicy::process())
+                .await
+                .expect("process mode must still run commands");
+        assert!(output.status.success());
+        assert_eq!(output.stdout.bytes, b"compatible");
+    }
 }

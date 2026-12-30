@@ -2,12 +2,14 @@
 name = "jessica-engine"
 version.workspace = true
 edition = "2024"
+publish = false
 
 [dependencies]
 jessica-core = { path = "../jessica-core" }
 jessica-runtime = { path = "../jessica-runtime" }
 jessica-harness = { path = "../jessica-harness" }
 jessica-memory = { path = "../jessica-memory" }
+jessica-observability = { path = "../jessica-observability" }
 async-trait = { workspace = true }
 futures = { workspace = true }
 serde = { workspace = true }

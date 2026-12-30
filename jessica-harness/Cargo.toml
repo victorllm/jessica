@@ -2,9 +2,11 @@
 name = "jessica-harness"
 version.workspace = true
 edition = "2024"
+publish = false
 
 [dependencies]
 jessica-core = { path = "../jessica-core" }
+jessica-observability = { path = "../jessica-observability" }
 async-trait = { workspace = true }
 # Task 5.2.3: consume the provider stream and parse strict JSON output.
 futures = { workspace = true }
@@ -15,3 +17,6 @@ tokio-util = { workspace = true }
 tracing = { workspace = true }
 # Task 5.1.4: structured errors for the backend-agnostic Guide trait.
 thiserror = { workspace = true }
+# ADR-0005 OS isolation primitives: Linux process groups, rlimits, Landlock,
+# no_new_privs, and the narrow network seccomp filter.
+libc = { workspace = true }

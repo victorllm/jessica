@@ -118,6 +118,14 @@ pub enum CommandError {
         /// Content-free explanation.
         message: String,
     },
+    /// Requested OS isolation could not be enforced, so the program was not run.
+    #[error("command isolation `{mode}` is unavailable: {reason}")]
+    IsolationUnavailable {
+        /// Requested isolation mode.
+        mode: String,
+        /// Content-free explanation.
+        reason: String,
+    },
     /// A remote execution backend failed outside the local process contract.
     #[error("command execution failed: {message}")]
     Remote {

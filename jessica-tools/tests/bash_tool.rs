@@ -1,10 +1,14 @@
 //! Behaviour tests for the bash tool.
 
+mod support;
+
+use std::sync::Arc;
 use std::time::Duration;
 
 use jessica_core::tool::Tool;
 use jessica_tools::BashTool;
 use serde_json::json;
+use support::TestProcessRunner;
 
 /// Returns an existing host variable outside the built-in allowlist that is
 /// safe to pass through, when the test environment has one.
@@ -34,7 +38,7 @@ fn non_default_safe_variable() -> Option<String> {
 }
 
 fn tool() -> BashTool {
-    BashTool::with_limits(Duration::from_secs(5), 1024)
+    BashTool::with_limits(Duration::from_secs(5), 1024).with_runner(Arc::new(TestProcessRunner))
 }
 
 #[tokio::test]
@@ -60,7 +64,8 @@ async fn bash_reports_nonzero_exit_and_stderr() {
 
 #[tokio::test]
 async fn bash_times_out_and_kills_the_command() {
-    let tool = BashTool::with_limits(Duration::from_millis(100), 1024);
+    let tool = BashTool::with_limits(Duration::from_millis(100), 1024)
+        .with_runner(Arc::new(TestProcessRunner));
 
     let result = tool.execute(json!({"command": "exec sleep 5"})).await;
 
@@ -70,7 +75,8 @@ async fn bash_times_out_and_kills_the_command() {
 
 #[tokio::test]
 async fn bash_truncates_output_at_the_configured_limit() {
-    let tool = BashTool::with_limits(Duration::from_secs(5), 16);
+    let tool =
+        BashTool::with_limits(Duration::from_secs(5), 16).with_runner(Arc::new(TestProcessRunner));
 
     let result = tool
         .execute(json!({"command": "printf 'abcdefghijklmnopqrstuvwxyz'"}))
@@ -85,7 +91,8 @@ async fn bash_truncates_output_at_the_configured_limit() {
 #[tokio::test]
 async fn bash_clears_the_environment_and_passes_only_the_allowlist() {
     let extension = non_default_safe_variable();
-    let mut tool = BashTool::with_limits(Duration::from_secs(5), 64 * 1024);
+    let mut tool = BashTool::with_limits(Duration::from_secs(5), 64 * 1024)
+        .with_runner(Arc::new(TestProcessRunner));
     if let Some(name) = &extension {
         tool = tool.with_env_allowlist([name.clone()]);
     }
@@ -138,7 +145,9 @@ async fn bash_clears_the_environment_and_passes_only_the_allowlist() {
 
 #[tokio::test]
 async fn bash_caps_the_rendered_result_and_reports_the_original_size() {
-    let tool = BashTool::with_limits(Duration::from_secs(5), 4096).with_content_limit(128);
+    let tool = BashTool::with_limits(Duration::from_secs(5), 4096)
+        .with_content_limit(128)
+        .with_runner(Arc::new(TestProcessRunner));
 
     let result = tool
         .execute(json!({

@@ -1,5 +1,6 @@
 //! Logging hook backed by `tracing`.
 
+#![allow(deprecated)]
 use async_trait::async_trait;
 use jessica_core::hook::Hook;
 use jessica_core::types::{AgentEvent, SessionId};
