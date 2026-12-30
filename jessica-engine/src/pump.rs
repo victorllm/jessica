@@ -22,7 +22,6 @@
 
 #![allow(deprecated)]
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{self, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
@@ -46,7 +45,8 @@ pub struct SessionSnapshot {
 /// Human-readable output policy for the event pump.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PumpOutput {
-    /// Render events to the terminal exactly as the CLI always has.
+    /// Render events through the host-supplied console exactly as the CLI
+    /// always has. Without a console, no human-readable output is emitted.
     HumanConsole,
     /// Never render. Events reach a programmatic client only through its
     /// [`UpdateSink`], so stdout stays available for a protocol stream.
@@ -77,24 +77,6 @@ pub enum LagHandling {
 pub trait PumpIntegrity: Send + Sync {
     /// Decides how to handle `skipped` events lost by the pump's receiver.
     fn broadcast_lagged(&self, skipped: u64, output: PumpOutput) -> LagHandling;
-}
-
-/// Terminal renderer preserving the original CLI output.
-struct StdoutConsole;
-
-impl PumpConsole for StdoutConsole {
-    fn line(&self, text: &str) {
-        println!("{text}");
-    }
-
-    fn inline(&self, text: &str) {
-        print!("{text}");
-        let _ = io::stdout().flush();
-    }
-
-    fn diagnostic(&self, text: &str) {
-        eprintln!("{text}");
-    }
 }
 
 /// Bounded queue capacity between the event projector and the sensor worker.
@@ -291,9 +273,8 @@ impl EventPump {
     /// Creates a pump with a host-supplied human-console renderer.
     ///
     /// The console is used only when `output` is [`PumpOutput::HumanConsole`];
-    /// silent output never invokes it. A `None` console keeps the built-in
-    /// terminal renderer, so an embedder can override rendering without
-    /// changing the pump's event projection or sensor behavior.
+    /// silent output never invokes it. A `None` console suppresses human
+    /// rendering, so library code never writes directly to stdout.
     pub fn new_with_console(
         harness: Arc<Harness>,
         governance: Arc<GovernanceState>,
@@ -303,9 +284,7 @@ impl EventPump {
         sink: Option<Arc<dyn UpdateSink>>,
     ) -> Self {
         let console = match output {
-            PumpOutput::HumanConsole => {
-                Some(console.unwrap_or_else(|| Arc::new(StdoutConsole) as Arc<dyn PumpConsole>))
-            }
+            PumpOutput::HumanConsole => console,
             PumpOutput::Silent => None,
         };
         Self::assemble(harness, governance, integrity, output, console, sink)

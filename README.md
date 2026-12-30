@@ -30,7 +30,7 @@ CI runs the same checks as the local acceptance commands:
 
 ```bash
 cargo fmt --check
-cargo clippy --workspace --all-targets -- -D warnings
+cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
 cargo run -p xtask -- check-boundaries --locked
 cargo deny --locked check all
@@ -40,6 +40,11 @@ sh -n install.sh
 The workflow is defined in `.github/workflows/ci.yml` and uses no secrets.
 `cargo deny` requires a local `cargo-deny` installation (CI installs the pinned
 release binary with a SHA-256 check).
+
+`xtask` also enforces library print hygiene: library crates route diagnostics
+through `tracing` or return output to the CLI, and any CLI-rendering exception
+must be explicitly listed in `architecture.toml` under
+`[hygiene.allow_cli_output]`.
 
 ## Dependency audit
 
@@ -83,6 +88,8 @@ file_max_bytes = 10485760
   `file_max_bytes`; relative paths resolve against the workspace root.
 - `sink = "ring"` keeps the latest `ring_capacity` lines in memory and is
   intended for diagnostics/tests rather than durable retention.
+- ACP only accepts `stderr` or `file` sinks; configuring `sink = "ring"` for
+  `jessica acp` fails closed before serving.
 - `redact = true` masks sensitive field names and credential-shaped text
   (bearer credentials, sensitive key/value assignments, and URL userinfo).
   `debug`/`trace` still requires care: prompts and command arguments are not
@@ -118,7 +125,8 @@ interval_secs = 60
 
 Metric names follow `jessica_<subsystem>_<metric>[_unit]`, for example
 `jessica_journal_commits_total`, `jessica_acp_prompts_total`,
-`jessica_provider_retries_total`, and `jessica_command_duration_ms`.
+`jessica_journal_commit_batch_size`, `jessica_provider_retries_total`, and
+`jessica_command_duration_ms`.
 Command preflight rejections increment `jessica_sandbox_denials_total`.
 
 ## Embedding `jessica-engine`

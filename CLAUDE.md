@@ -55,7 +55,7 @@ Workspace 使用 `resolver = "2"`，成员 crate 如下：
 - 日志配置 `logging.level` 和 `logging.filter` target 指令可热重载；`format`、`sink`、`file`、`ring_capacity`、`redact`、`file_max_bytes` 为启动期设置，变更会拒绝配置重载。
 - 运行指标通过注入式 `jessica_observability::metrics::MetricsRegistry` 共享，不使用全局可变单例；标签必须是静态低基数维度，禁止 session id、prompt、原始错误文本和路径。`RuntimeManager::metrics_snapshot()` 提供确定性快照；`[metrics]` 为启动期配置，默认 `export = "none"`，文件导出走原子替换且不触碰 ACP stdout。
 - 依赖审计以根目录 `deny.toml` 为唯一策略：advisories（漏洞/unsound/unmaintained/yanked）、licenses、bans、sources 均由 `cargo deny --locked check all` 强制。新增第三方 crate 或调整基线例外必须先更新 `deny.toml` 并记录 owner、原因和复核日期；内部 crate 使用 `publish = false`，不得借此豁免第三方许可证。
-- 任何内部依赖只能指向更低层，禁止反向依赖或循环依赖；根目录 `architecture.toml` 是依赖策略唯一来源，`cargo run -p xtask -- check-boundaries --locked` 通过 `cargo metadata` 检查内部依赖白名单、受控外部依赖归属和 workspace 依赖继承。
+- 任何内部依赖只能指向更低层，禁止反向依赖或循环依赖；根目录 `architecture.toml` 是依赖与打印卫生策略唯一来源，`cargo run -p xtask -- check-boundaries --locked` 通过 `cargo metadata` 检查内部依赖白名单、受控外部依赖归属、workspace 依赖继承和库 crate 直接 print 宏；CLI 用户可见渲染例外必须显式登记在 `[hygiene.allow_cli_output]`。
 
 ## 公共 API 冻结与版本策略
 
@@ -99,7 +99,7 @@ cargo deny --locked check all
 - 错误处理使用 `thiserror` 定义结构化 enum；禁止 `unwrap`/`expect`（测试代码除外）；库代码不得把 panic 当作控制流。
 - 异步统一使用 Tokio；禁止在 async 上下文中混入阻塞调用（`std::fs`、`std::thread::sleep`、阻塞 IO 等），确需阻塞时使用 `spawn_blocking`。
 - 测试必须是行为测试：构造真实边界条件并断言可观察行为；禁止“调用后断言返回 Ok”这类自证式测试；mock 必须构造真实的边界条件。
-- 运行时结构化日志使用 `tracing` 并通过 `jessica-observability` 组合；库 crate 禁止用 `println!` / `eprintln!` 输出诊断信息（CLI 面向用户的输出除外），ACP stdout 永远不是日志 sink。
+- 运行时结构化日志使用 `tracing` 并通过 `jessica-observability` 组合；库 crate 禁止用 `print!` / `println!` / `eprint!` / `eprintln!` 输出诊断信息（CLI 面向用户的输出仅允许在显式登记的 `[hygiene.allow_cli_output]` 文件中），ACP stdout 永远不是日志 sink，且 ACP 拒绝内存 `ring` sink。
 
 ## 禁止事项
 
@@ -115,7 +115,7 @@ cargo deny --locked check all
 
 ```bash
 cargo fmt --check
-cargo clippy --workspace --all-targets -- -D warnings
+cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace
 ```
 
@@ -123,7 +123,7 @@ cargo test --workspace
 
 ```bash
 cargo test -p <crate>
-cargo clippy -p <crate> -- -D warnings
+cargo clippy -p <crate> --locked -- -D warnings
 ```
 
 engine 侧变更额外检查依赖边界与公开示例：

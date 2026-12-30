@@ -17,6 +17,21 @@ pub(crate) fn init(config: &LoggingConfig, root: &Path) -> Result<LogHandle, Cli
     Ok(jessica_observability::logging::init_logging(settings)?)
 }
 
+/// Initializes logging for the ACP entry point.
+///
+/// ACP owns stdout and requires durable diagnostics, so the memory-only `ring`
+/// sink is rejected instead of silently discarding protocol-host diagnostics.
+pub(crate) fn init_acp(config: &LoggingConfig, root: &Path) -> Result<LogHandle, CliError> {
+    if matches!(config.sink, LogSinkKind::Ring) {
+        return Err(LoggingError::InvalidSettings(
+            "ACP requires [logging].sink to be \"stderr\" or \"file\"; `ring` is not allowed"
+                .to_owned(),
+        )
+        .into());
+    }
+    init(config, root)
+}
+
 /// Maps a configuration log level to the observability crate's level type.
 pub(crate) fn observability_level(level: ConfigLevel) -> LogLevel {
     match level {
@@ -136,5 +151,19 @@ mod tests {
         let settings = settings_from_config(&config, Path::new("/tmp/workspace"))
             .expect("ring settings must map");
         assert_eq!(settings.sink, LogSink::Ring { capacity: 32 });
+    }
+
+    #[test]
+    fn acp_rejects_the_memory_only_ring_sink() {
+        let mut config = config();
+        config.sink = LogSinkKind::Ring;
+
+        let error = init_acp(&config, Path::new("/tmp/workspace"))
+            .expect_err("ACP must not use the ring sink");
+
+        assert!(
+            error.to_string().contains("stderr") && error.to_string().contains("file"),
+            "the error must list the allowed ACP sinks: {error}"
+        );
     }
 }

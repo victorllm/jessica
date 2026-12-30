@@ -2,7 +2,7 @@
 #
 # Local equivalent (also listed in README.md):
 #   cargo fmt --check
-#   cargo clippy --workspace --all-targets -- -D warnings
+#   cargo clippy --workspace --all-targets --locked -- -D warnings
 #   cargo test --workspace --locked
 #   cargo run -p xtask -- check-boundaries --locked
 #   cargo deny --locked check all
@@ -88,7 +88,7 @@ jobs:
         run: cargo fmt --check
 
       - name: Run Clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
       - name: Run tests
         run: cargo test --workspace --locked

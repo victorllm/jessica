@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use jessica_config::{MetricsConfig, MetricsExport};
-use jessica_observability::metrics::MetricsRegistry;
+use jessica_observability::metrics::{MetricsFileExport, MetricsRegistry, MetricsSettings};
 
 use crate::error::CliError;
 
@@ -23,17 +23,19 @@ impl MetricsExporter {
         root: &Path,
         registry: MetricsRegistry,
     ) -> Result<Option<Self>, CliError> {
-        if config.export != MetricsExport::File {
+        let settings = settings_from_config(config, root)?;
+        Self::start_with_settings(&settings, registry).await
+    }
+
+    /// Starts file export from already-mapped neutral settings.
+    pub(crate) async fn start_with_settings(
+        settings: &MetricsSettings,
+        registry: MetricsRegistry,
+    ) -> Result<Option<Self>, CliError> {
+        let Some(export) = &settings.export else {
             return Ok(None);
-        }
-        let path = config.file.clone().ok_or_else(|| {
-            CliError::Metrics("metrics.file is required when metrics.export = \"file\"".to_owned())
-        })?;
-        let path = if path.is_absolute() {
-            path
-        } else {
-            root.join(path)
         };
+        let path = export.path.clone();
         if let Some(parent) = path
             .parent()
             .filter(|parent| !parent.as_os_str().is_empty())
@@ -51,7 +53,7 @@ impl MetricsExporter {
 
         let task_path = path.clone();
         let task_registry = registry.clone();
-        let interval = Duration::from_secs(config.interval_secs.max(1));
+        let interval = export.interval;
         let task = tokio::spawn(async move {
             let mut ticker = tokio::time::interval(interval);
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -74,6 +76,30 @@ impl MetricsExporter {
             tracing::warn!(error = %error, "final metrics snapshot export failed");
         }
     }
+}
+
+/// Maps `[metrics]` configuration into neutral observability settings.
+pub(crate) fn settings_from_config(
+    config: &MetricsConfig,
+    root: &Path,
+) -> Result<MetricsSettings, CliError> {
+    if config.export != MetricsExport::File {
+        return Ok(MetricsSettings::default());
+    }
+    let path = config.file.clone().ok_or_else(|| {
+        CliError::Metrics("metrics.file is required when metrics.export = \"file\"".to_owned())
+    })?;
+    let path = if path.is_absolute() {
+        path
+    } else {
+        root.join(path)
+    };
+    Ok(MetricsSettings {
+        export: Some(MetricsFileExport {
+            path,
+            interval: Duration::from_secs(config.interval_secs.max(1)),
+        }),
+    })
 }
 
 async fn write_snapshot(path: &Path, registry: &MetricsRegistry) -> Result<(), String> {
@@ -127,6 +153,22 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.path);
         }
+    }
+
+    #[test]
+    fn metrics_settings_resolve_relative_paths_and_interval() {
+        let config = MetricsConfig {
+            export: MetricsExport::File,
+            file: Some(PathBuf::from("metrics.json")),
+            interval_secs: 7,
+        };
+
+        let settings = settings_from_config(&config, Path::new("/workspace"))
+            .expect("metrics settings must map");
+        let export = settings.export.expect("file export must be configured");
+
+        assert_eq!(export.path, PathBuf::from("/workspace/metrics.json"));
+        assert_eq!(export.interval, Duration::from_secs(7));
     }
 
     #[tokio::test]

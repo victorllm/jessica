@@ -29,6 +29,7 @@ pub use manager::{
     RuntimeManager, assemble_runtime, assemble_runtime_with_metrics, open_event_recorder,
 };
 pub use runtime::{
-    AppCommandBackend, LoadedWasmTool, RuntimeAssembly, TurnRequest, TurnScope, load_wasm_tools,
+    AppCommandBackend, LoadedWasmTool, ResumeOutcome, RuntimeAssembly, TurnRequest, TurnScope,
+    load_wasm_tools,
 };
 pub use shutdown::{ShutdownController, ShutdownSignal};

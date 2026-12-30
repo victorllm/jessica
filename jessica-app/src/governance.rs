@@ -1,20 +1,12 @@
-//! CLI permission gates and the fixed native sensitive-tool set.
+//! Host permission-gate port and the fixed native sensitive-tool set.
 //!
 //! Governance ordering, policy evaluation, and result management are owned by
-//! `jessica-engine`. This module keeps only the host-side approval prompts and
-//! the classification the CLI catalog needs before a descriptor is built.
-
-use std::io::IsTerminal;
-use std::path::Path;
-use std::sync::Arc;
-use std::time::Duration;
+//! `jessica-engine`. This module keeps the host-side permission-gate contract
+//! and the classification the CLI catalog needs before a descriptor is built.
+//! Interactive terminal prompting is supplied by the composition root.
 
 use async_trait::async_trait;
 use jessica_core::types::ToolCall;
-use tokio::io::AsyncBufReadExt;
-
-use crate::approval::approval_request_input;
-use jessica_config::{ApprovalMode, HarnessConfig, RuleAction};
 
 /// Names of native tools that require explicit approval before running.
 ///
@@ -67,66 +59,6 @@ pub trait ToolPermissionGate: Send + Sync {
     /// `call.id` is the provider-assigned id. Gates must not synthesize or
     /// send an empty id to the client.
     async fn request_permission(&self, call: &ToolCall) -> ToolPermissionDecision;
-}
-
-/// Returns the interactive terminal gate for policy `ask` verdicts.
-///
-/// One-shot and REPL turns have no protocol client. If stdin is a terminal and
-/// the configuration needs an answer (an explicit `ask` mode or at least one
-/// `ask` rule), the CLI prompts for a one-time decision. Otherwise no gate is
-/// installed and an `ask` outcome fails closed. ACP always supplies its own
-/// gate. This gate is not used for the legacy sensitive-tool flow.
-pub fn cli_permission_gate(
-    root: &Path,
-    config: &HarnessConfig,
-) -> Option<Arc<dyn ToolPermissionGate>> {
-    let explicit_ask = config.approval.explicit && config.approval.mode == ApprovalMode::Ask;
-    let rule_asks = config
-        .policy
-        .rules
-        .iter()
-        .any(|rule| rule.action == RuleAction::Ask);
-    if (explicit_ask || rule_asks) && std::io::stdin().is_terminal() {
-        Some(Arc::new(CliPermissionGate {
-            root: root.to_path_buf(),
-            timeout: Duration::from_secs(120),
-        }))
-    } else {
-        None
-    }
-}
-
-/// Permission gate that prompts on stderr and reads one line from stdin.
-struct CliPermissionGate {
-    /// Workspace root used for the bounded write-file diff summary.
-    root: std::path::PathBuf,
-    /// Maximum time to wait for an answer.
-    timeout: Duration,
-}
-
-#[async_trait]
-impl ToolPermissionGate for CliPermissionGate {
-    async fn request_permission(&self, call: &ToolCall) -> ToolPermissionDecision {
-        let summary = approval_request_input(&self.root, call).await;
-        eprintln!(
-            "[approval] tool `{}` requires approval for this execution",
-            call.name
-        );
-        eprintln!("[approval] arguments: {summary}");
-        eprintln!("[approval] allow once? [y/N]");
-
-        let mut reader = tokio::io::BufReader::new(tokio::io::stdin());
-        let mut answer = String::new();
-        match tokio::time::timeout(self.timeout, reader.read_line(&mut answer)).await {
-            Err(_) => ToolPermissionDecision::TimedOut,
-            Ok(Err(_)) => ToolPermissionDecision::TransportFailed,
-            Ok(Ok(0)) => ToolPermissionDecision::Reject,
-            Ok(Ok(_)) => match answer.trim().to_ascii_lowercase().as_str() {
-                "y" | "yes" => ToolPermissionDecision::Allow,
-                _ => ToolPermissionDecision::Reject,
-            },
-        }
-    }
 }
 
 #[cfg(test)]

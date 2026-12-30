@@ -101,6 +101,42 @@ pub fn build_engine_with_metrics(
     command_runner: Option<Arc<dyn CommandRunner>>,
     metrics: Option<&MetricsRegistry>,
 ) -> Result<Engine, EngineError> {
+    build_engine_with_options(
+        provider,
+        config,
+        root,
+        recorder,
+        wasm_tools,
+        memory,
+        skills,
+        extra_tools,
+        permission_gate,
+        allow_delegation,
+        command_runner,
+        metrics,
+        None,
+        None,
+    )
+}
+
+/// Builds a turn engine with host-owned console and default ask-gate adapters.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_engine_with_options(
+    provider: Arc<dyn LlmProvider>,
+    config: Arc<HarnessConfig>,
+    root: &Path,
+    recorder: Option<&Arc<EventRecorder>>,
+    wasm_tools: &Arc<Vec<LoadedWasmTool>>,
+    memory: Option<&Arc<MemoryAssembly>>,
+    skills: Option<&Arc<SkillsAssembly>>,
+    extra_tools: &[CatalogCandidate],
+    permission_gate: Option<Arc<dyn CliToolPermissionGate>>,
+    allow_delegation: bool,
+    command_runner: Option<Arc<dyn CommandRunner>>,
+    metrics: Option<&MetricsRegistry>,
+    console: Option<Arc<dyn PumpConsole>>,
+    default_ask_gate: Option<Arc<dyn CliToolPermissionGate>>,
+) -> Result<Engine, EngineError> {
     let delegation = delegation_limits(&config, allow_delegation);
     let result_config =
         crate::config_map::result_config(&config.tools, config.budget.max_result_bytes);
@@ -115,7 +151,7 @@ pub fn build_engine_with_metrics(
         .clone()
         .map(|gate| Arc::new(EngineGate { inner: gate }) as Arc<dyn ToolPermissionGate>);
     let ask_gate = protocol_gate
-        .or_else(|| crate::governance::cli_permission_gate(root, &config))
+        .or(default_ask_gate)
         .map(|gate| Arc::new(EngineGate { inner: gate }) as Arc<dyn ToolPermissionGate>);
 
     let trace_policy = if recorder.is_some() {
@@ -189,7 +225,6 @@ pub fn build_engine_with_metrics(
         .tool_provider(tool_provider)
         .config(engine_config)
         .result_manager(Arc::clone(&result_manager))
-        .console(Arc::new(CliConsole))
         .sensors(build_sensors_with_metrics(
             root,
             &config,
@@ -200,10 +235,13 @@ pub fn build_engine_with_metrics(
             config: Arc::clone(&config),
         }))
         .id_source(Arc::new(CliIdSource))
-        // A CLI turn without a terminal installs no gate. An explicit `ask`
-        // mode or an `ask` rule then fails closed when the tool executes,
-        // which is the pre-v2 behavior this adapter preserves.
+        // A host without a terminal installs no gate. An explicit `ask` mode
+        // or an `ask` rule then fails closed when the tool executes, which is
+        // the pre-v2 behavior this adapter preserves.
         .allow_missing_approval_gate();
+    if let Some(console) = console {
+        builder = builder.console(console);
+    }
     if let Some(metrics) = metrics {
         builder = builder.metrics((*metrics).clone());
     }
@@ -601,27 +639,6 @@ impl ToolPermissionGate for EngineGate {
                 ToolPermissionDecision::TransportFailed
             }
         }
-    }
-}
-
-/// Host console that renders pump output to stdout.
-///
-/// The engine falls back to its built-in console when none is installed; the
-/// CLI keeps this adapter explicit so terminal rendering is owned by the host
-/// assembly rather than by the engine.
-pub struct CliConsole;
-
-impl PumpConsole for CliConsole {
-    fn line(&self, text: &str) {
-        println!("{text}");
-    }
-
-    fn inline(&self, text: &str) {
-        print!("{text}");
-    }
-
-    fn diagnostic(&self, text: &str) {
-        eprintln!("{text}");
     }
 }
 

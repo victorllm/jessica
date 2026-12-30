@@ -13,6 +13,7 @@
 
 #![allow(deprecated)]
 use std::collections::VecDeque;
+use std::io::{self, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
@@ -28,12 +29,30 @@ use jessica_core::types::{
 };
 use jessica_engine::{
     ApprovalConfig, ApprovalMode, ApprovalPolicy, EngineBuilder, EngineConfig, EngineError,
-    EventRecorder, PolicyConfig, PolicyRule, RuleAction, ToolCatalog, ToolContext, ToolDescriptor,
-    ToolEntry, ToolLimits, ToolMetadata, ToolPermissionDecision, ToolPermissionGate, ToolProvider,
-    ToolSelector, ToolSource, TracePolicy, TurnRequest,
+    EventRecorder, PolicyConfig, PolicyRule, PumpConsole, RuleAction, ToolCatalog, ToolContext,
+    ToolDescriptor, ToolEntry, ToolLimits, ToolMetadata, ToolPermissionDecision,
+    ToolPermissionGate, ToolProvider, ToolSelector, ToolSource, TracePolicy, TurnRequest,
 };
 use jessica_memory::EventStore;
 use serde_json::{Value, json};
+
+/// Host-supplied human renderer for the example binary.
+struct ExampleConsole;
+
+impl PumpConsole for ExampleConsole {
+    fn line(&self, text: &str) {
+        println!("{text}");
+    }
+
+    fn inline(&self, text: &str) {
+        print!("{text}");
+        let _ = io::stdout().flush();
+    }
+
+    fn diagnostic(&self, text: &str) {
+        eprintln!("{text}");
+    }
+}
 
 /// Provider that returns one scripted batch per model round.
 struct ScriptedProvider {
@@ -198,6 +217,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .config(config)
         .event_journal(Arc::new(recorder))
         .approval_gate(Arc::clone(&gate) as Arc<dyn ToolPermissionGate>)
+        .console(Arc::new(ExampleConsole))
         .build()?;
 
     let outcome = engine

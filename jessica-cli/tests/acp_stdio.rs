@@ -4540,6 +4540,39 @@ async fn acp_debug_logging_to_stderr_keeps_stdout_pure() {
 }
 
 #[tokio::test]
+async fn acp_rejects_the_ring_logging_sink_before_serving() {
+    let workspace = TempDir::new("logging-ring");
+    let config = workspace.path.join("harness.toml");
+    std::fs::write(
+        &config,
+        "[logging]\nlevel = \"debug\"\nformat = \"json\"\nsink = \"ring\"\nring_capacity = 8\n",
+    )
+    .expect("logging configuration must be written");
+    let mut acp = AcpProcess::spawn_in(
+        Some(&workspace.path),
+        &[],
+        &["--config", config.to_str().expect("utf-8 config path")],
+    )
+    .await;
+
+    let status = acp.wait().await;
+    assert!(
+        !status.success(),
+        "ACP must fail closed when configured with the memory-only ring sink"
+    );
+    let stdout = acp.remaining_stdout().await;
+    assert!(
+        stdout.trim().is_empty(),
+        "ACP startup failure must not write to stdout: {stdout:?}"
+    );
+    let stderr = acp.remaining_stderr().await;
+    assert!(
+        stderr.contains("ring") && stderr.contains("stderr") && stderr.contains("file"),
+        "ACP must explain the rejected sink on stderr: {stderr:?}"
+    );
+}
+
+#[tokio::test]
 async fn acp_file_metrics_export_contains_runtime_counters() {
     let workspace = TempDir::new("metrics-export");
     let config = workspace.path.join("harness.toml");

@@ -6,6 +6,7 @@
 //! sorted by metric name and labels so repeated exports are byte-stable.
 
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -32,6 +33,22 @@ pub const MAX_LABEL_KEY_BYTES: usize = 64;
 
 /// Maximum byte length of a label value.
 pub const MAX_LABEL_VALUE_BYTES: usize = 64;
+
+/// Neutral metrics export settings mapped by a composition root.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MetricsSettings {
+    /// Optional periodic file export configuration.
+    pub export: Option<MetricsFileExport>,
+}
+
+/// Neutral configuration for periodic JSON snapshot export.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MetricsFileExport {
+    /// Destination path, already resolved by the composition root.
+    pub path: PathBuf,
+    /// Delay between periodic snapshots.
+    pub interval: Duration,
+}
 
 /// Kind of a registered metric.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]

@@ -100,6 +100,8 @@ struct JournalMetricHandles {
     max_batch_events: Gauge,
     /// Largest committed batch byte estimate.
     max_batch_bytes: Gauge,
+    /// Event count of the most recently committed batch.
+    commit_batch_size: Gauge,
     /// End-to-end commit duration.
     commit_duration: Histogram,
 }
@@ -116,6 +118,7 @@ impl JournalMetricHandles {
             queued_bytes: registry.gauge("jessica_journal_queued_bytes", &[]),
             max_batch_events: registry.gauge("jessica_journal_max_batch_events", &[]),
             max_batch_bytes: registry.gauge("jessica_journal_max_batch_bytes", &[]),
+            commit_batch_size: registry.gauge("jessica_journal_commit_batch_size", &[]),
             commit_duration: registry.histogram("jessica_journal_commit_duration_ms", &[]),
         }
     }
@@ -2253,6 +2256,9 @@ async fn commit_pending(
                 metrics
                     .max_batch_bytes
                     .set_max(i64::try_from(batch_bytes).unwrap_or(i64::MAX));
+                metrics
+                    .commit_batch_size
+                    .set(i64::try_from(batch_events).unwrap_or(i64::MAX));
                 metrics.commit_duration.observe_duration(commit_elapsed);
             }
             for ack in acks {
@@ -4591,6 +4597,51 @@ mod tests {
                 reason: SessionEndReason::Completed
             })
         ));
+    }
+
+    #[tokio::test]
+    async fn journal_metrics_report_last_committed_batch_size() {
+        let registry = MetricsRegistry::new();
+        let recorder = Arc::new(BatchRecordingJournal::default());
+        let cancel = CancellationToken::new();
+        let journal = TurnJournal::with_metrics(
+            Some(Arc::clone(&recorder) as Arc<dyn EventJournal>),
+            cancel,
+            Some(registry.clone()),
+        );
+        let session = SessionId::new("batch-metric");
+        journal
+            .begin_turn(
+                TurnId::new("turn-batch-metric"),
+                TraceTurnMode::Fresh,
+                vec![Message::user("go")],
+                session.clone(),
+            )
+            .await
+            .expect("turn must start");
+        journal.begin_attempt(1, &session).expect("attempt");
+        let sink = journal.sink().expect("sink must exist");
+        for index in 0..5 {
+            sink.emit(delta(&format!("delta-{index}")))
+                .await
+                .expect("delta must be admitted");
+        }
+        journal
+            .finish_turn(SessionEndReason::Completed)
+            .await
+            .expect("finish must commit the final batch");
+        journal.shutdown_and_wait().await;
+
+        let snapshot = registry.snapshot();
+        let metric = snapshot
+            .metrics
+            .iter()
+            .find(|metric| metric.name == "jessica_journal_commit_batch_size")
+            .expect("commit batch size metric must be registered");
+        assert!(
+            metric.gauge.unwrap_or(0) > 0,
+            "the last committed batch size must be recorded"
+        );
     }
 
     #[tokio::test]

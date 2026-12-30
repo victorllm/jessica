@@ -99,3 +99,17 @@ schema_version = 1
 
 [external.dev_owners]
 "rusqlite" = ["jessica-cli"]
+
+# Library source hygiene (ADR-0005):
+# - Library crates must use `tracing` for diagnostics or return render-ready
+#   output to the CLI.
+# - The trace-evidence modules below are the libraryized CLI trace command
+#   renderers; their direct output is user-visible CLI output and explicitly
+#   exempted from the print ban.
+[hygiene.allow_cli_output]
+"jessica-evidence/src/trace_audit.rs" = "CLI-visible trace audit rendering"
+"jessica-evidence/src/trace_bundle.rs" = "CLI-visible trace bundle rendering"
+"jessica-evidence/src/trace_digest.rs" = "CLI-visible trace digest rendering"
+"jessica-evidence/src/trace_lifecycle.rs" = "CLI-visible trace lifecycle rendering"
+"jessica-evidence/src/trace_sign.rs" = "CLI-visible trace sign/key rendering"
+"jessica-evidence/src/trace_verify.rs" = "CLI-visible trace verify/replay rendering"

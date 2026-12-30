@@ -2,6 +2,7 @@
 
 mod acp;
 mod args;
+mod console;
 mod data_lifecycle;
 mod dispatch;
 mod error;

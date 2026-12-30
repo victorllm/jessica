@@ -107,7 +107,7 @@ Workspace 使用 `resolver = "2"`，版本单一来源为根 `Cargo.toml` 的 `[
 - `jessica-config` 不依赖 engine/harness/providers/runtime/tools；`jessica-mcp` 不依赖 CLI/app/tools；`jessica-evidence` 不依赖 config/app/ACP/CLI；`jessica-app` 不依赖 ACP/CLI；`jessica-acp` 不依赖 CLI，正常依赖中不直接依赖 config。
 - `jessica-cli` 是唯一进程级组合根，但只负责命令解析、模式分发、渲染、信号与装配；CLI 领域能力分别位于 config、MCP、evidence、app 与 ACP 库 crate。
 - `jessica-observability` 是不依赖任何领域 crate 的中性叶子 crate；日志部分由组合根启用 `logging` feature 并安装全局 subscriber，库 crate 只发 `tracing` 事件；metrics 部分以显式注入的 `MetricsRegistry` 共享，不使用全局可变单例。
-- `architecture.toml` 是内部依赖白名单和受控外部依赖归属的唯一策略文件；`xtask check-boundaries` 通过 `cargo metadata --locked` 检查实际依赖图、workspace 依赖继承和 git/通配依赖禁令，CI 的 `architecture` job 与本地验收命令强制执行。dev-only 内部边单独列在 `[internal.dev_allow]`，运行时依赖不得借用 dev 白名单。
+- `architecture.toml` 是内部依赖白名单、受控外部依赖归属与库层打印卫生的唯一策略文件；`xtask check-boundaries` 通过 `cargo metadata --locked` 检查实际依赖图、workspace 依赖继承和 git/通配依赖禁令，并扫描库 crate `src/` 的直接 print 宏，CI 的 `architecture` job 与本地验收命令强制执行。dev-only 内部边单独列在 `[internal.dev_allow]`，运行时依赖不得借用 dev 白名单；CLI 渲染例外必须登记在 `[hygiene.allow_cli_output]`。
 
 这条依赖线不是形式要求，而是为了保证：
 
@@ -236,13 +236,13 @@ jessica-core
 
 ### 3.4 可观测性边界（ADR-0005）
 
-- `jessica-config` 定义可选的 `[logging]` 与 `[metrics]` schema；`jessica-cli/src/{logging,metrics}.rs` 分别负责日志设置映射和指标文件导出。
+- `jessica-config` 定义可选的 `[logging]` 与 `[metrics]` schema；`jessica-observability` 提供中性的 `LogSettings` / `MetricsSettings`，`jessica-cli/src/{logging,metrics}.rs` 负责配置映射、日志初始化和指标文件导出。
 - `jessica-observability` 的 `logging` feature 提供 subscriber、pretty/JSON 格式、stderr/file/ring sink、脱敏与 ring buffer；`jessica-cli` 在加载配置后安装一次全局 subscriber。
-- 库 crate 不初始化全局 subscriber、不写 stdout；`jessica-acp` 保持协议库无副作用，ACP 入口只允许 stderr/file sink。诊断性 `eprintln!`（memory 降级、pump 丢事件）迁移为 `tracing::warn!`；用户可见的终端渲染仍由 CLI/既有 console 适配器负责。
+- 库 crate 不初始化全局 subscriber、不写 stdout；`xtask` 强制检查库层 print 宏，仅 `architecture.toml` 显式登记的 `jessica-evidence` CLI trace 渲染文件例外。`jessica-acp` 保持协议库无副作用，ACP 入口拒绝 `ring` sink、只允许 stderr/file。CLI 的 console、交互审批提示和 resume 提示均由 `jessica-cli` 注入或渲染。
 - `logging.level` 与 `logging.filter`（tracing target 前缀指令，如 `jessica_acp=debug`）可热重载；`format`、`sink`、`file`、`ring_capacity`、`redact`、`file_max_bytes` 启动期固定，变更会拒绝整份配置重载。
 - 脱敏覆盖敏感字段名、bearer 凭据、敏感 key/value 赋值和 URL userinfo；默认不记录 prompt、工具参数和环境变量。
 - `jessica-observability::metrics` 提供注入式 `MetricsRegistry`、Counter、Gauge、固定桶 Histogram 和确定性 JSON 快照（schema_version = 1）；标签限制为静态低基数维度并校验数量/长度，禁止 session id、prompt、原始错误文本和路径作为标签。
-- `RuntimeManager` / `RuntimeAssembly` 持有 registry 并暴露 `metrics_snapshot()`；journal、ACP 会话/prompt、skills、MCP、provider、命令/sensor/acceptance 通过显式句柄记录首批指标。`EngineBuilder::metrics` 是只增不改的注入入口，不改变 A 级 turn 契约。
+- `RuntimeManager` / `RuntimeAssembly` 持有 registry 并暴露 `metrics_snapshot()`；journal（含 `jessica_journal_commit_batch_size`）、ACP 会话/prompt、skills、MCP、provider、命令/sensor/acceptance 通过显式句柄记录首批指标。`EngineBuilder::metrics` 是只增不改的注入入口，不改变 A 级 turn 契约。
 - `[metrics] export = "none" | "file"` 控制 CLI 可选 JSON 文件导出；`file` 模式周期原子写入并在退出时写最终快照，路径相对工作区解析。`[metrics]` 为启动期配置，变更会拒绝重载；ACP 协议不新增消息、不写 stdout。
 
 ### 3.5 依赖与供应链审计（ADR-0005）
@@ -1503,7 +1503,7 @@ Preset 不会自动启用 memory、skills 或 reliability；这些子系统写�
 
 ```bash
 cargo fmt --check
-cargo clippy --workspace --all-targets -- -D warnings
+cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace
 ```
 
@@ -1511,7 +1511,7 @@ cargo test --workspace
 
 ```bash
 cargo test -p <crate>
-cargo clippy -p <crate> -- -D warnings
+cargo clippy -p <crate> --locked -- -D warnings
 ```
 
 验收纪律：
@@ -1555,7 +1555,7 @@ cargo clippy -p <crate> -- -D warnings
 | Embedder 示例 | `jessica-engine/examples/governed_turn.rs` |
 | 应用运行时装配与 ports | `jessica-app/src/{runtime,manager,engine_ports,provider,config_map}.rs` |
 | 配置与热加载 | `jessica-config/src/{schema,error,watch,defaults}.rs` |
-| 日志订阅器与脱敏 | `jessica-observability/src/logging/{mod,format,redact,writer}.rs`；`jessica-cli/src/logging.rs` |
+| 日志订阅器与脱敏 | `jessica-observability/src/logging/{mod,format,redact,writer}.rs`；`jessica-cli/src/{logging,console}.rs` |
 | 运行指标与导出 | `jessica-observability/src/metrics.rs`；`jessica-cli/src/metrics.rs` |
 | 依赖审计 | `deny.toml`；`.github/workflows/ci.yml` 的 `audit` job |
 | 工具目录与 descriptor | `jessica-engine/src/tooling.rs`（descriptor/catalog）；`jessica-app/src/tools/{mod,catalog,descriptor,runner}.rs`（候选装配）；`jessica-cli/src/tools.rs`（命令输出） |

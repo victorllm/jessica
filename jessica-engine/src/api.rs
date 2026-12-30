@@ -2053,8 +2053,9 @@ impl EngineBuilder {
 
     /// Sets the human-console renderer used by the pump.
     ///
-    /// It is invoked only for [`PumpOutput::HumanConsole`]. Without one the
-    /// engine keeps its built-in terminal renderer.
+    /// It is invoked only for [`PumpOutput::HumanConsole`]. Without one,
+    /// human-readable rendering is suppressed so library code never writes to
+    /// stdout.
     pub fn console(mut self, console: Arc<dyn PumpConsole>) -> Self {
         self.console = Some(console);
         self

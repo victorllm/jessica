@@ -48,6 +48,7 @@ pub(crate) fn run(
         &members,
         &workspace_deps,
     )?);
+    violations.extend(check_print_hygiene(metadata, rules)?);
     Ok(violations)
 }
 
@@ -191,8 +192,11 @@ fn check_internal_edges(
                 violations.push(Violation::new(
                     "internal-dependency",
                     format!(
-                        "`{}` has an unapproved {scope} dependency on `{}`; review and update architecture.toml",
-                        package.name, dependency.name
+                        "`{}` ({}) has an unapproved {scope} dependency edge `{}` -> `{}`; review and update architecture.toml",
+                        package.name,
+                        package.manifest_path.display(),
+                        package.name,
+                        dependency.name
                     ),
                 ));
             }
@@ -220,8 +224,11 @@ fn check_external_owners(
                 violations.push(Violation::new(
                     "git-dependency",
                     format!(
-                        "`{}` uses git dependency `{}`; git dependencies are not allowed",
-                        package.name, dependency.name
+                        "`{}` ({}) uses git dependency edge `{}` -> `{}`; git dependencies are not allowed",
+                        package.name,
+                        package.manifest_path.display(),
+                        package.name,
+                        dependency.name
                     ),
                 ));
             }
@@ -249,8 +256,11 @@ fn check_external_owners(
                 violations.push(Violation::new(
                     "external-dependency",
                     format!(
-                        "`{}` is not an approved {scope} owner of controlled dependency `{}`; review and update architecture.toml",
-                        package.name, dependency.name
+                        "`{}` ({}) has an unapproved {scope} dependency edge `{}` -> `{}` (controlled dependency); review and update architecture.toml",
+                        package.name,
+                        package.manifest_path.display(),
+                        package.name,
+                        dependency.name
                     ),
                 ));
             }
@@ -263,6 +273,112 @@ fn is_owner(owners: &BTreeMap<String, Vec<String>>, dependency: &str, package: &
     owners
         .get(dependency)
         .is_some_and(|owners| owners.iter().any(|owner| owner == package))
+}
+
+/// Rejects direct `print!` / `println!` / `eprint!` / `eprintln!` calls in
+/// library crates unless the file is an explicitly approved CLI renderer.
+fn check_print_hygiene(
+    metadata: &Metadata,
+    rules: &ArchitectureRules,
+) -> Result<Vec<Violation>, XtaskError> {
+    const NON_LIBRARY_CRATES: &[&str] = &["jessica-cli", "xtask"];
+    let mut violations = Vec::new();
+    for relative in rules.hygiene.allow_cli_output.keys() {
+        let path = metadata.workspace_root.join(relative);
+        if !path.is_file() {
+            violations.push(Violation::new(
+                "hygiene-allowlist",
+                format!(
+                    "architecture.toml [hygiene.allow_cli_output] path `{relative}` does not exist"
+                ),
+            ));
+        }
+    }
+
+    for package in metadata.workspace_packages() {
+        if NON_LIBRARY_CRATES.contains(&package.name.as_str()) {
+            continue;
+        }
+        let Some(crate_root) = package.manifest_path.parent() else {
+            continue;
+        };
+        let source_root = crate_root.join("src");
+        if !source_root.is_dir() {
+            continue;
+        }
+        let mut files = Vec::new();
+        collect_rust_files(&source_root, &mut files)?;
+        files.sort();
+        for file in files {
+            let relative = file
+                .strip_prefix(&metadata.workspace_root)
+                .unwrap_or(&file)
+                .to_string_lossy()
+                .replace('\\', "/");
+            if rules.hygiene.allow_cli_output.contains_key(&relative) {
+                continue;
+            }
+            let text = std::fs::read_to_string(&file).map_err(|source| XtaskError::Read {
+                path: file.clone(),
+                source,
+            })?;
+            for (index, line) in text.lines().enumerate() {
+                let trimmed = line.trim_start();
+                if trimmed.is_empty()
+                    || trimmed.starts_with("//")
+                    || trimmed.starts_with("/*")
+                    || trimmed.starts_with('*')
+                {
+                    continue;
+                }
+                if let Some(macro_name) = forbidden_print_macro(line) {
+                    violations.push(Violation::new(
+                        "library-print",
+                        format!(
+                            "`{}` ({}) {}:{} directly uses `{macro_name}`; library crates must use `tracing` or return output for CLI rendering (add an explicit [hygiene.allow_cli_output] exception only for user-visible CLI renderers)",
+                            package.name,
+                            package.manifest_path.display(),
+                            relative,
+                            index + 1
+                        ),
+                    ));
+                    break;
+                }
+            }
+        }
+    }
+    Ok(violations)
+}
+
+/// Recursively collects `.rs` files below `directory`.
+fn collect_rust_files(
+    directory: &std::path::Path,
+    files: &mut Vec<std::path::PathBuf>,
+) -> Result<(), XtaskError> {
+    let entries = std::fs::read_dir(directory).map_err(|source| XtaskError::Read {
+        path: directory.to_path_buf(),
+        source,
+    })?;
+    for entry in entries {
+        let entry = entry.map_err(|source| XtaskError::Read {
+            path: directory.to_path_buf(),
+            source,
+        })?;
+        let path = entry.path();
+        if path.is_dir() {
+            collect_rust_files(&path, files)?;
+        } else if path.extension().is_some_and(|extension| extension == "rs") {
+            files.push(path);
+        }
+    }
+    Ok(())
+}
+
+/// Returns the first direct print macro used on `line`.
+fn forbidden_print_macro(line: &str) -> Option<&'static str> {
+    ["eprintln!", "println!", "eprint!", "print!"]
+        .into_iter()
+        .find(|name| line.contains(name))
 }
 
 #[cfg(test)]
@@ -320,6 +436,7 @@ schema_version = 1
         assert_eq!(violations.len(), 1);
         assert_eq!(violations[0].rule, "internal-dependency");
         assert!(violations[0].message.contains("jessica-cli"));
+        assert!(violations[0].message.contains("jessica-engine/Cargo.toml"));
     }
 
     #[test]
@@ -399,5 +516,83 @@ schema_version = 1
         let violations = check_external_owners(&[&config], &rules, &members(&["jessica-config"]));
         assert_eq!(violations.len(), 1);
         assert_eq!(violations[0].rule, "git-dependency");
+    }
+
+    #[test]
+    fn library_print_hygiene_rejects_unapproved_output_and_honors_the_cli_allowlist() {
+        let root =
+            std::env::temp_dir().join(format!("jessica-xtask-hygiene-{}", std::process::id()));
+        let library_src = root.join("jessica-example/src");
+        let cli_src = root.join("jessica-cli/src");
+        std::fs::create_dir_all(&library_src).expect("library src must be creatable");
+        std::fs::create_dir_all(&cli_src).expect("cli src must be creatable");
+        std::fs::write(
+            library_src.join("lib.rs"),
+            "pub fn emit() { println!(\"diagnostic\"); }\n",
+        )
+        .expect("library source must be writable");
+        std::fs::write(
+            cli_src.join("main.rs"),
+            "fn main() { println!(\"user output\"); }\n",
+        )
+        .expect("CLI source must be writable");
+
+        let metadata = crate::metadata::Metadata {
+            packages: vec![
+                Package {
+                    id: "path+file:///jessica-example#jessica-example@0.1.0".to_owned(),
+                    name: "jessica-example".to_owned(),
+                    manifest_path: root.join("jessica-example/Cargo.toml"),
+                    dependencies: Vec::new(),
+                },
+                Package {
+                    id: "path+file:///jessica-cli#jessica-cli@0.1.0".to_owned(),
+                    name: "jessica-cli".to_owned(),
+                    manifest_path: root.join("jessica-cli/Cargo.toml"),
+                    dependencies: Vec::new(),
+                },
+            ],
+            workspace_members: vec![
+                "path+file:///jessica-example#jessica-example@0.1.0".to_owned(),
+                "path+file:///jessica-cli#jessica-cli@0.1.0".to_owned(),
+            ],
+            workspace_root: root.clone(),
+        };
+        let base_rules = rules(
+            r#"
+schema_version = 1
+[internal.allow]
+"jessica-example" = []
+"jessica-cli" = []
+[external.runtime_owners]
+"#,
+        );
+
+        let violations =
+            check_print_hygiene(&metadata, &base_rules).expect("hygiene check must run");
+        assert_eq!(violations.len(), 1, "only the library print must fail");
+        assert_eq!(violations[0].rule, "library-print");
+        assert!(violations[0].message.contains("jessica-example"));
+        assert!(violations[0].message.contains("lib.rs:1"));
+
+        let allowed = rules(
+            r#"
+schema_version = 1
+[internal.allow]
+"jessica-example" = []
+"jessica-cli" = []
+[external.runtime_owners]
+[hygiene.allow_cli_output]
+"jessica-example/src/lib.rs" = "test CLI renderer"
+"#,
+        );
+        assert!(
+            check_print_hygiene(&metadata, &allowed)
+                .expect("hygiene check must run")
+                .is_empty(),
+            "an explicit CLI-output exception must be honored"
+        );
+
+        let _ = std::fs::remove_dir_all(root);
     }
 }

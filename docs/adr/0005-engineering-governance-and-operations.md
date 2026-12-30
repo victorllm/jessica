@@ -40,7 +40,7 @@ P2 的目标是在不破坏控制面/观察面分离和现有协议的前提下�
 - **workspace 内部依赖白名单**：默认拒绝新增边，只允许显式批准的依赖方向。
   - `jessica-core`、`jessica-config` 不得依赖其他 workspace crate。
   - `jessica-observability` 是中性叶子 crate，不得依赖任何领域 crate。
-  - `jessica-mcp` 最多依赖 `jessica-core`。
+  - `jessica-mcp` 最多依赖 `jessica-core` 与中性指标原语 `jessica-observability`。
   - `jessica-evidence` 不依赖 `jessica-config`、`jessica-app`、`jessica-acp`、`jessica-cli`。
   - `jessica-acp` 不依赖 `jessica-cli`；其运行时依赖不包含 `jessica-config`（测试所需的 dev-only 边必须显式列入 `[internal.dev_allow]`）。
   - `jessica-app` 不依赖 `jessica-acp`、`jessica-cli`。
@@ -54,7 +54,7 @@ P2 的目标是在不破坏控制面/观察面分离和现有协议的前提下�
   - `tracing-subscriber` 仅 `jessica-observability`（由组合根启用）或最终组合根；
   - `libc` 仅 `jessica-harness` 的隔离模块直接依赖。
 - **依赖声明规范**：外部依赖必须通过根 `[workspace.dependencies]` 继承；禁止 git 依赖、通配版本和未经批准的 path 依赖。
-- **基础卫生检查**：库 crate 禁止直接使用 `println!` / `eprintln!` 输出诊断信息；CLI 用户可见输出除外。清理完成后再启用为强制规则。
+- **基础卫生检查**：库 crate 禁止直接使用 `println!` / `print!` / `eprintln!` / `eprint!` 输出诊断信息；CLI 用户可见输出除外。`xtask` 扫描所有库 crate 的 `src/`；唯一例外是 `architecture.toml` 的 `[hygiene.allow_cli_output]` 中显式登记的 CLI 渲染文件。
 - **失败输出**：违规报告必须包含违规 crate、manifest 路径、违反的规则和实际依赖边，便于本地修复。
 
 接入方式：
@@ -117,7 +117,7 @@ file_max_bytes = 10485760
 #### 3.3 ACP 输出约束
 
 - ACP stdout 必须始终只包含 JSON-RPC 行。
-- 增加集成测试：在开启 debug 日志和文件/ring sink 的情况下运行 ACP，逐行解析 stdout，确认全部为合法 JSON-RPC；日志只出现在 stderr 或配置文件中。
+- 增加集成测试：在开启 debug 日志和 stderr/file sink 的情况下运行 ACP，逐行解析 stdout，确认全部为合法 JSON-RPC；配置 ring sink 时 ACP 在启动前 fail-closed 且 stdout 为空。
 - `jessica-acp` 库不得引用 `println!`、`eprintln!` 或安装全局 subscriber。
 
 #### 3.4 迁移现有输出
@@ -172,7 +172,7 @@ file_max_bytes = 10485760
 
 - **Advisories**：拒绝已知漏洞和被 yanked 的版本；unmaintained 默认拒绝，例外必须记录 owner、原因和到期时间。
 - **Licenses**：基于当前实际依赖图生成并人工复核许可证 allowlist（如 MIT、Apache-2.0、BSD、ISC、Unicode、Zlib 等）；未列入的许可证使 CI 失败。
-- **Bans**：禁止通配版本和 git 依赖；维护禁止引入清单；`multiple-versions` 先以基线告警，新增重复版本经复核后逐步收紧为拒绝。
+- **Bans**：禁止通配版本和 git 依赖；维护禁止引入清单；`multiple-versions` 采用 `deny` + 逐项复核的基线 `skip`，新增重复版本直接拒绝。
 - **Sources**：仅允许 crates.io，拒绝未知 registry 和未知 git 源。
 
 接入方式：
@@ -210,7 +210,7 @@ writable_roots = []     # 默认为当前工作目录和专用临时目录
 
 - `BashTool`、`ExecTool`、`CommandSensor`、Acceptance check 和 delegation child 统一通过 `CommandRunner`/`IsolationPolicy` 执行，禁止绕过 supervisor 直接 spawn。
 - 工具级配置只能收紧全局策略，不能放宽。
-- 命令隔离策略和实际生效模式应写入结构化日志与 trace 元数据（不记录命令敏感参数）。
+- 命令隔离策略和实际生效模式写入结构化 `tracing` 字段（`isolation_mode`、`error_kind`）和指标；按照不变量 2 不写入 A 级 `TracePayload` / `AgentEvent`，也不记录命令敏感参数。
 
 #### 6.2 Linux 隔离分层
 
@@ -331,7 +331,7 @@ writable_roots = []     # 默认为当前工作目录和专用临时目录
 - 扩展配置模型为 `CommandIsolationMode`（`process` / `isolated`），新增共享 `[command_isolation]` 策略并保持 `[tools.bash].sandbox` 兼容。
 - 所有命令执行路径统一收敛到共享 `CommandRunner` / `IsolationPolicy`。
 - 实现进程组/会话、SIGTERM→SIGKILL 清理、rlimits、`no_new_privs`、能力预检和 fail-closed 错误。
-- 增加隔离模式日志、指标和 trace 元数据。
+- 增加隔离模式结构化 `tracing` 元数据与指标（不修改 A 级 trace schema）。
 - 验收：后台子进程树随超时被清理；资源上限生效；不支持平台明确失败且不降级；`process` 模式回归测试通过。
 
 ### Slice 5：OS 隔离文件系统与网络
@@ -341,6 +341,7 @@ writable_roots = []     # 默认为当前工作目录和专用临时目录
 - 完善平台能力矩阵、配置校验、文档和 Linux 集成测试。
 - 验收：子进程无法写工作区外路径、无法读取敏感凭据目录、默认无法联网；所有命令入口均受策略约束；完整验收通过。
 - 实现状态（2026-12-30）：Linux Landlock 文件系统边界、`$HOME`/凭据路径拒绝、专用 `TMPDIR`、默认禁网、显式 `network = true`、Landlock ABI/seccomp 能力预检和集成测试已完成。
+- 收口状态（2026-12-30）：ACP 入口拒绝内存 `ring` sink；库层打印卫生检查接入 `xtask` 与 CI，CLI console/审批提示移入组合根，`jessica-evidence` CLI trace 渲染文件显式列入 `[hygiene.allow_cli_output]`；`jessica-observability` 提供中性 `MetricsSettings`；补齐 `jessica_journal_commit_batch_size`；CI clippy 使用 `--locked`；Slice 4 的 trace 元数据按 `tracing` 字段与指标解释并与不变量 2 对齐。
 
 ## 验证方式
 
@@ -348,7 +349,7 @@ writable_roots = []     # 默认为当前工作目录和专用临时目录
 
 ```bash
 cargo fmt --check
-cargo clippy --workspace --all-targets -- -D warnings
+cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace
 cargo run -p xtask -- check-boundaries --locked
 cargo deny check

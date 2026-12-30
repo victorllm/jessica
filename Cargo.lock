@@ -1299,6 +1299,7 @@ dependencies = [
 name = "jessica-cli"
 version = "0.20.1"
 dependencies = [
+ "async-trait",
  "jessica-acp",
  "jessica-app",
  "jessica-config",

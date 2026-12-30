@@ -19,6 +19,7 @@ jessica-evidence = { path = "../jessica-evidence" }
 jessica-app = { path = "../jessica-app" }
 jessica-acp = { path = "../jessica-acp" }
 jessica-observability = { path = "../jessica-observability", features = ["logging"] }
+async-trait = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }

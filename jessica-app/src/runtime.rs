@@ -8,14 +8,14 @@ use std::sync::Arc;
 use jessica_core::llm::LlmProvider;
 use jessica_core::tool::Tool;
 use jessica_core::types::{Message, SessionEndReason, SessionId};
-use jessica_engine::{EventRecorder, UpdateSink};
+use jessica_engine::{EventRecorder, PumpConsole, UpdateSink};
 use jessica_observability::metrics::{MetricsRegistry, MetricsSnapshot};
 use jessica_runtime::recover_session;
 use jessica_tools::{CommandRunner, WasmTool};
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
-use crate::engine_ports::build_engine_with_metrics;
+use crate::engine_ports::build_engine_with_options;
 use crate::governance::ToolPermissionGate;
 use crate::memory::MemoryAssembly;
 use crate::shutdown::ShutdownController;
@@ -24,6 +24,15 @@ use crate::tools::{CatalogCandidate, ToolAnnotations, ToolMetadata};
 use jessica_config::HarnessConfig;
 
 pub use jessica_engine::TurnOutcome;
+
+/// Result of attempting to resume a recorded session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResumeOutcome {
+    /// Termination reason recorded for the resumed session.
+    pub reason: SessionEndReason,
+    /// Whether the session had already ended before any new work was started.
+    pub already_ended: bool,
+}
 
 /// Workspace and cancellation context for one turn.
 ///
@@ -169,6 +178,10 @@ pub struct RuntimeAssembly {
     shutdown: Arc<ShutdownController>,
     /// Process-level metrics registry shared by all assembled components.
     metrics: MetricsRegistry,
+    /// Optional host-supplied human-console renderer.
+    console: Option<Arc<dyn PumpConsole>>,
+    /// Optional host-supplied interactive gate for policy `ask` verdicts.
+    ask_gate: Option<Arc<dyn ToolPermissionGate>>,
 }
 
 /// Host command backend selected for ACP terminal integration.
@@ -230,7 +243,28 @@ impl RuntimeAssembly {
             skills: skills.map(Arc::new),
             shutdown,
             metrics: MetricsRegistry::new(),
+            console: None,
+            ask_gate: None,
         }
+    }
+
+    /// Attaches a host-supplied human-console renderer.
+    ///
+    /// Terminal rendering belongs to the composition root; without a console,
+    /// human-console output is suppressed.
+    pub fn with_console(mut self, console: Arc<dyn PumpConsole>) -> Self {
+        self.console = Some(console);
+        self
+    }
+
+    /// Attaches a host-supplied interactive gate for policy `ask` verdicts.
+    ///
+    /// This gate is used only when a turn has no protocol permission gate and
+    /// the policy requires an interactive answer. Legacy sensitive-tool
+    /// approval remains governed by the protocol gate alone.
+    pub fn with_ask_gate(mut self, gate: Arc<dyn ToolPermissionGate>) -> Self {
+        self.ask_gate = Some(gate);
+        self
     }
 
     /// Attaches an explicit process-level metrics registry.
@@ -321,7 +355,7 @@ impl RuntimeAssembly {
         // One snapshot for the whole turn: the tool provider, prompt, sensors,
         // acceptance check, policy, and budgets all read this same value.
         let config = self.config_snapshot();
-        let engine = build_engine_with_metrics(
+        let engine = build_engine_with_options(
             Arc::clone(&self.provider),
             config,
             scope.root(),
@@ -334,6 +368,8 @@ impl RuntimeAssembly {
             true,
             scope.command_runner(),
             Some(&self.metrics),
+            self.console.clone(),
+            self.ask_gate.clone(),
         )?;
 
         let mut engine_request = jessica_engine::TurnRequest::new(user_input)
@@ -363,7 +399,7 @@ impl RuntimeAssembly {
     /// session is handed to the engine, which reloads the same evidence,
     /// resumes from the first missing model round, and never exposes
     /// `delegate_task`.
-    pub async fn resume_turn(&self, session_id: SessionId) -> Result<SessionEndReason, AppError> {
+    pub async fn resume_turn(&self, session_id: SessionId) -> Result<ResumeOutcome, AppError> {
         let recorder = self
             .recorder
             .as_ref()
@@ -379,13 +415,15 @@ impl RuntimeAssembly {
             recover_session(&session_id, stored.initial_messages, &stored.events, None)?;
 
         if let Some(reason) = checkpoint.end_reason() {
-            println!("[resume] session {session_id} already ended: {reason:?}");
-            return Ok(reason);
+            return Ok(ResumeOutcome {
+                reason,
+                already_ended: true,
+            });
         }
 
         let config = self.config_snapshot();
         let scope = TurnScope::new(self.root.clone(), self.shutdown.child_token()).await?;
-        let engine = build_engine_with_metrics(
+        let engine = build_engine_with_options(
             Arc::clone(&self.provider),
             config,
             scope.root(),
@@ -398,6 +436,8 @@ impl RuntimeAssembly {
             false,
             None,
             Some(&self.metrics),
+            self.console.clone(),
+            self.ask_gate.clone(),
         )?;
         let request = jessica_engine::TurnRequest::new(String::new())
             .with_workspace_root(scope.root().to_path_buf())
@@ -406,7 +446,10 @@ impl RuntimeAssembly {
             .resume_turn(session_id, request)
             .await
             .map_err(AppError::from)?;
-        Ok(outcome.reason)
+        Ok(ResumeOutcome {
+            reason: outcome.reason,
+            already_ended: false,
+        })
     }
 }
 

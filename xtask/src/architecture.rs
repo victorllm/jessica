@@ -19,6 +19,9 @@ pub(crate) struct ArchitectureRules {
     pub(crate) internal: InternalRules,
     /// Controlled external dependency rules.
     pub(crate) external: ExternalRules,
+    /// Library source hygiene rules.
+    #[serde(default)]
+    pub(crate) hygiene: HygieneRules,
 }
 
 /// Workspace-internal allowlist tables.
@@ -40,6 +43,17 @@ pub(crate) struct ExternalRules {
     /// Additional crates allowed to depend on a controlled external crate in dev.
     #[serde(default)]
     pub(crate) dev_owners: BTreeMap<String, Vec<String>>,
+}
+
+/// Source hygiene rules for library crates.
+#[derive(Debug, Default, Deserialize)]
+pub(crate) struct HygieneRules {
+    /// Library files allowed to write user-visible CLI output, with a reason.
+    ///
+    /// Keys are workspace-relative paths. Every other library source file must
+    /// route diagnostics through `tracing` or return output to the CLI.
+    #[serde(default)]
+    pub(crate) allow_cli_output: BTreeMap<String, String>,
 }
 
 /// Reads and validates `architecture.toml`.

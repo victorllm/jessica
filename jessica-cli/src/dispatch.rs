@@ -71,7 +71,11 @@ pub(crate) async fn run() -> RunOutcome {
         Err(error) => return RunOutcome::error(CliError::CurrentDirTask(error)),
     };
     let watch_path = watched_config_path(&mode, &config_path);
-    let log_handle = match crate::logging::init(&config.logging, &root) {
+    let log_handle = match &mode {
+        Mode::Acp => crate::logging::init_acp(&config.logging, &root),
+        _ => crate::logging::init(&config.logging, &root),
+    };
+    let log_handle = match log_handle {
         Ok(handle) => handle,
         Err(error) => return RunOutcome::error(error),
     };
@@ -263,6 +267,7 @@ async fn run_turn_mode(
     log_handle: LogHandle,
     metrics: MetricsRegistry,
 ) -> Result<Option<SessionEndReason>, CliError> {
+    let ask_gate = crate::console::ask_gate(&root);
     let (runtime, config_sender) = jessica_app::assemble_runtime_with_metrics(
         Arc::new(config),
         root,
@@ -270,13 +275,24 @@ async fn run_turn_mode(
         metrics,
     )
     .await?;
+    let runtime = runtime.with_console(Arc::new(crate::console::CliConsole));
+    let runtime = match ask_gate {
+        Some(gate) => runtime.with_ask_gate(gate),
+        None => runtime,
+    };
 
     let result = if let Some(session_id) = resume {
-        runtime
-            .resume_turn(session_id)
+        let outcome = runtime
+            .resume_turn(session_id.clone())
             .await
-            .map(Some)
-            .map_err(CliError::from)
+            .map_err(CliError::from)?;
+        if outcome.already_ended {
+            println!(
+                "[resume] session {session_id} already ended: {:?}",
+                outcome.reason
+            );
+        }
+        Ok(Some(outcome.reason))
     } else {
         match prompt {
             Some(input) => runtime
