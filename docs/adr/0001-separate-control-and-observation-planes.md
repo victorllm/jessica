@@ -3,7 +3,7 @@
 - **状态**：Accepted
 - **日期**：2026-12-29
 - **决策者**：Jessica maintainers
-- **相关文档**：`Arch.md`、`CLAUDE.md`、`arch-eval.md`
+- **相关文档**：`Arch.md`、`CLAUDE.md`、`docs/archive/arch-eval-2026-12-29.md`
 - **实现顺序**：P0-1 → P0-2 → P0-3 → P0-4 → P0-5
 - **实现状态**：已完成（2026-12-29）
 
@@ -163,7 +163,7 @@ P0-1 至 P0-5 已按顺序落地：
 - `EventPump` 不再检查 guard；工具结果经有界队列投递给独立 sensor worker，pump 在传感器阻塞时仍持续消费事件和投影终端。
 - `TurnJournal` 的 `PumpIntegrity` 与 engine 的 `EnginePumpIntegrity` 只表达观察损失：广播 lag、观察超时或 sensor 队列溢出设置 `TurnOutcome::lagged`，不再调用 `fail_integrity` 或阻止 `turn_ended`；ACP 仍依据 `outcome.lagged` 保持 fail-closed。
 - 新增 runtime、engine 和 pump 行为测试，覆盖同步门禁零执行、批量委派拦截、stuck 重复调用、观察滞后下 acceptance transcript 完整性、journal 完整 trace 在 pump lag 下关闭、慢 sensor 不阻塞终端投影。
-- 更新 `Arch.md`、`DESIGN.md`、`jessica-engine`/`jessica-runtime` 文档以及相关源码注释。
+- 更新 `Arch.md`、`docs/archive/DESIGN.md`、`jessica-engine`/`jessica-runtime` 文档以及相关源码注释。
 
 验证命令：
 

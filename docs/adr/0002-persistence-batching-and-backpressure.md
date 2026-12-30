@@ -3,7 +3,7 @@
 - **状态**：Accepted
 - **日期**：2026-12-29
 - **决策者**：Jessica maintainers
-- **相关文档**：`Arch.md`、`CLAUDE.md`、`arch-eval.md`、`docs/adr/0001-separate-control-and-observation-planes.md`
+- **相关文档**：`Arch.md`、`CLAUDE.md`、`docs/archive/arch-eval-2026-12-29.md`、`docs/adr/0001-separate-control-and-observation-planes.md`
 - **实现顺序**：存储批量事务 → 批量 journal 接口 → TurnJournal group commit → 双预算背压 → ACP 有界输出 → 确定性 delta 合并与指标
 - **实现状态**：Slice 1–6 已完成（2026-12-29）
 

@@ -3,7 +3,7 @@
 - **状态**：Accepted
 - **日期**：2026-12-29
 - **决策者**：Jessica maintainers
-- **相关文档**：`Arch.md`、`CLAUDE.md`、`arch-eval.md`、`docs/adr/0003-narrow-freeze-scope-and-event-contract-decoupling.md`
+- **相关文档**：`Arch.md`、`CLAUDE.md`、`docs/archive/arch-eval-2026-12-29.md`、`docs/adr/0003-narrow-freeze-scope-and-event-contract-decoupling.md`
 - **实现顺序**：边界准备与错误解耦 → `jessica-config` → `jessica-mcp` → `jessica-evidence` → `jessica-app` 与 `jessica-acp` → CLI 壳与长函数收尾
 - **实现状态**：Slice 0–5 已完成（2026-12-29）
 

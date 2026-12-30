@@ -3,7 +3,7 @@
 - **状态**：Accepted（已实施，2026-12-29）
 - **日期**：2026-12-29
 - **决策者**：Jessica maintainers
-- **相关文档**：`Arch.md`、`CLAUDE.md`、`arch-eval.md`、`docs/adr/0001-separate-control-and-observation-planes.md`、`docs/adr/0002-persistence-batching-and-backpressure.md`
+- **相关文档**：`Arch.md`、`CLAUDE.md`、`docs/archive/arch-eval-2026-12-29.md`、`docs/adr/0001-separate-control-and-observation-planes.md`、`docs/adr/0002-persistence-batching-and-backpressure.md`
 - **实施顺序**：事件信封与版本规则 → Trace v5 与未知事件保留 → 领域事件拆分 → 技能任务事件流 → 冻结范围收紧与兼容清理
 
 ## 背景

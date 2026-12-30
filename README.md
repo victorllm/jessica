@@ -26,8 +26,9 @@ event-sourced persistence.
 | `jessica-cli` | Thin CLI composition root: argument parsing, dispatch, rendering, signals, and wiring |
 | `xtask` | Development/CI dependency-boundary and hygiene checks (not published) |
 
-See `CLAUDE.md` for project rules, `PLAN.md` for the delivery plan, and
-`CHANGELOG.md` for release notes.
+See `CLAUDE.md` for project rules, `PLAN.md` for the delivery plan,
+`CHANGELOG.md` for release notes, and `docs/README.md` for the documentation
+map and historical archive.
 
 ## Development checks
 
