@@ -1,5 +1,80 @@
 # Changelog
 
+## v0.21.0 — 2026-12-30
+
+Theme: decoupled event contracts, library-ized domain capabilities, and governed OS command isolation.
+
+### Added
+
+- **Event contract decoupling (ADR-0003)**: added versioned domain event
+  envelopes (`EventKind`, `EventEnvelope`, `EventSchema`, `EventRegistry`) and
+  `TracePayload::Event`, separating per-event versions from the trace envelope
+  version. New traces use schema v5 and preserve unknown event kinds/versions;
+  v1–v4 traces remain readable, verifiable, and exportable. `AgentEvent` is
+  retained as the deprecated v1–v4 compatibility decoder. Skill-job lifecycle is
+  recorded as versioned domain events with projection rebuild support.
+- **Library-ized domain capabilities (ADR-0004)**: split the monolithic CLI into
+  `jessica-config`, `jessica-observability`, `jessica-mcp`, `jessica-evidence`,
+  `jessica-app`, and `jessica-acp`; `jessica-cli` is now a thin composition
+  root for argument parsing, dispatch, rendering, signals, and wiring.
+- **Governance and operations (ADR-0005)**: added `xtask` and
+  `architecture.toml` dependency-boundary and library-print hygiene checks with
+  dedicated CI jobs; structured logging with stderr/file/ring sinks, redaction,
+  rotation, ring buffer, and level/target reload; an injected metrics registry
+  with deterministic snapshots, atomic file export, and component coverage;
+  and `cargo-deny` advisory/license/ban/source auditing.
+- **OS command isolation (ADR-0005)**: added shared `[command_isolation]` with
+  explicit `process`/`isolated` modes. Linux `isolated` mode provides a fresh
+  session/process group, `SIGTERM→SIGKILL` process-tree cleanup, rlimits,
+  `no_new_privs`, Landlock filesystem boundaries, read-only system directories,
+  workspace/`writable_roots`/dedicated `TMPDIR`, `$HOME` and credential-path
+  denial, `/proc/self` scoping, and default network denial with explicit
+  `network = true`. Unsupported hosts fail closed with `IsolationUnavailable`.
+
+### Changed
+
+- **Control/observation separation (ADR-0001)**: pre-tool guards run
+  synchronously before side effects; `EventPump` is observation-only; sensors
+  run in a bounded worker; producer-side journaling owns durable evidence and a
+  lagging observer can no longer turn a complete trace into an incomplete one.
+  `TurnOutcome` carries the authoritative transcript.
+- **Persistence batching and backpressure (ADR-0002)**: journal commits are
+  coalesced into bounded SQLite batches under event/byte budgets; ACP prompt
+  output uses a bounded queue with reserved control capacity; and deterministic
+  `ModelDelta` coalescing is applied at the engine boundary while replay and
+  child paths preserve recorded boundaries.
+- **CLI/ACP integration**: `jessica-cli` now consumes the extracted domain
+  libraries, and terminal rendering, interactive approval prompts, and resume
+  rendering live in the composition root. ACP logging is restricted to
+  `stderr`/`file` sinks; memory-only `ring` logging is rejected before serving.
+
+### Security
+
+- `isolated` command execution is explicit opt-in and fail-closed; `process`
+  remains the compatibility default and is documented as a non-security
+  boundary. Environment clearing, credential filtering, deadlines, output caps,
+  and the new OS isolation layers share one `CommandRunner`/`IsolationPolicy`.
+- ACP stdout remains JSON-RPC-only; structured logs redact sensitive fields and
+  credential-shaped values; library crates no longer print diagnostics
+  directly. Dependency boundaries, dependency audit, and library print hygiene
+  are enforced in CI.
+
+### Compatibility
+
+- `Engine::{run_turn_request, resume_turn}` signatures, ACP v1 stdio protocol,
+  CLI flags, JSON report shapes, and exit codes remain compatible. Event-store
+  schema remains 4; existing bundle v1/v2/v3 and signature envelopes remain
+  unchanged.
+- New trace writers emit schema v5; v1–v4 traces remain readable, verifiable,
+  and exportable, and unknown v5 event kinds are preserved rather than treated
+  as corrupt.
+- `tracing-subscriber` is the newly approved third-party crate (plus its
+  lockfile transitive dependencies); `libc` was already present transitively
+  and is now a direct dependency only of `jessica-harness`; `cargo-deny` is a
+  CI/development tool. No Prometheus, OpenTelemetry, or HTTP metrics service is
+  introduced.
+- Acceptance: 1488 passed, 0 failed, 2 ignored.
+
 ## v0.20.1 — 2026-12-09
 
 Theme: command-execution cleanup patch.
