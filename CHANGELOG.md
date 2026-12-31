@@ -1,5 +1,26 @@
 # Changelog
 
+## v0.21.1 — 2026-12-31
+
+Theme: internal module-boundary cleanup (no behavior change).
+
+### Changed
+
+- **Engine module split**: mechanically split `jessica-engine/src/api.rs` into
+  `api/{mod,request,outcome,engine,builder,tests}.rs`, preserving the
+  `jessica_engine::api::{TurnRequest, TurnOutcome, Engine, EngineBuilder}`
+  paths and all compile-fail doctests.
+- **ACP server split**: mechanically split `jessica-acp/src/server.rs` into
+  `server/{mod,transport,helpers,prompt,permission,output,tests}.rs`, preserving
+  `jessica_acp::run` and `crate::server::AcpOutputQueue`.
+- No functional, protocol, or wire-format changes.
+
+### Compatibility
+
+- No public API, event/trace schema, bundle/signature format, CLI, or ACP
+  behavior changes. No third-party crate was added.
+- Acceptance: 1488 passed, 0 failed, 2 ignored.
+
 ## v0.21.0 — 2026-12-30
 
 Theme: decoupled event contracts, library-ized domain capabilities, and governed OS command isolation.
