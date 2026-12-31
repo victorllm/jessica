@@ -5,7 +5,7 @@
 > **历史设计说明**：本文前段保留 Phase 0–4 的历史设计与当时的事件泵/guard 描述，不是 v0.21.0 的当前实现说明。当前架构、crate 布局与运行时数据流以 `docs/Arch.md`、`CLAUDE.md` 和 `docs/adr/` 为准：控制面/观察面边界见 ADR-0001，持久化批处理与有界背压见 ADR-0002，事件契约与冻结范围见 ADR-0003，CLI 领域能力库化（v0.21.0 的 16 个 workspace 成员）见 ADR-0004，日志/指标/依赖审计/OS 命令隔离见 ADR-0005。
 >
 > - [`CLAUDE.md`](../../CLAUDE.md)：跨会话约束（做什么、不做什么）。
-> - [`PLAN.md`](../PLAN.md)：任务清单与进度。
+> - [`PLAN.md`](PLAN.md)：任务清单与进度。
 > - [`DESIGN.md`](DESIGN.md)：本文档（Phase 0–4 历史设计归档）。
 
 历史快照：2026-11-11（Phase 0–4）

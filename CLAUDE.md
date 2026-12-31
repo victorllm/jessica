@@ -12,10 +12,10 @@ Jessica 是一个确定性 Rust Agent 运行时，WASM 沙箱扩展，事件溯�
 
 开始任何 Task 前，先确认：
 
-1. 本次会话只执行 docs/PLAN.md 中指定的一个 Task，不越界实现后续 Task。
+1. 本次会话只执行 docs/ROADMAP.md 中指定的一个 Task，不越界实现后续 Task。
 2. 已了解 Workspace 依赖单向规则与禁止事项。
 3. 按 `docs/adr/0003-narrow-freeze-scope-and-event-contract-decoupling.md` 的分级冻结策略区分 A/B/C 级公共 API；A 级变更必须先询问用户并单开 Task。
-4. Task 完成后运行验收命令、贴出结果，并更新 docs/PLAN.md 的进度追踪。
+4. Task 完成后运行验收命令、贴出结果，并更新 docs/ROADMAP.md 的进度追踪。
 
 ## Workspace 布局与依赖单向规则
 
@@ -106,7 +106,7 @@ cargo deny --locked check all
 - 不得引入未在 Cargo.toml 中显式批准的第三方 crate；新增依赖必须先修改 workspace 的 Cargo.toml，并在对应 Task 中说明理由。
 - 不得提前实现后续 Phase 的 Trait 方法或功能（例如 Phase 0.2 只定义 Trait 骨架、不实现 Guard；Phase 1 不实现重试/熔断）。
 - 不得违反 ADR-0003 的 A 级冻结面；确需修改 A 级契约时，先停下询问用户，并单独开 Task。
-- 不得在 Task 范围外顺手重构；发现的问题记录到 docs/PLAN.md 的 Deferred 列表，由用户决定是否单开 Task。
+- 不得在 Task 范围外顺手重构；发现的问题记录到 docs/DEFERRED.md，由用户决定是否单开 Task。
 - 验收命令失败时不得声明任务完成。
 
 ## 验收命令速查
@@ -133,7 +133,7 @@ cargo tree -p jessica-engine --edges normal
 cargo run -p jessica-engine --example governed_turn
 ```
 
-每个 Task 完成后必须更新 docs/PLAN.md 中的复选框状态，并记录实际耗时和偏离计划的地方。
+每个 Task 完成后必须更新 docs/ROADMAP.md 中的复选框状态，并记录实际耗时和偏离计划的地方。
 
 ## Claude Code 执行纪律
 
@@ -141,5 +141,5 @@ cargo run -p jessica-engine --example governed_turn
 2. 验收命令失败时不得声明完成，应修复后重跑，或明确报告阻塞点。
 3. 修改 ADR-0003 定义的 A 级公共 API 前必须先停下询问；B 级领域事件按版本演进，C 级实现可自主调整。
 4. 测试必须是行为测试，不得写“调用后断言返回 Ok”这类自证式测试；mock 必须构造真实的边界条件。
-5. 不要在 Task 范围外顺手重构，发现的问题记录到 docs/PLAN.md 的 “Deferred” 列表，由用户决定是否单开 Task。
-6. 每个 Task 结束前更新 docs/PLAN.md：勾选完成、记录实际耗时和偏离计划的地方。
+5. 不要在 Task 范围外顺手重构，发现的问题记录到 docs/DEFERRED.md，由用户决定是否单开 Task。
+6. 每个 Task 结束前更新 docs/ROADMAP.md：勾选完成、记录实际耗时和偏离计划的地方。

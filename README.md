@@ -26,7 +26,7 @@ event-sourced persistence.
 | `jessica-cli` | Thin CLI composition root: argument parsing, dispatch, rendering, signals, and wiring |
 | `xtask` | Development/CI dependency-boundary and hygiene checks (not published) |
 
-See `CLAUDE.md` for project rules, `docs/PLAN.md` for the delivery plan,
+See `CLAUDE.md` for project rules, `docs/ROADMAP.md` for the current backlog and `docs/DEFERRED.md` for deferred items,
 `docs/CHANGELOG.md` for release notes, and `docs/README.md` for the documentation
 map and historical archive.
 
@@ -1911,4 +1911,4 @@ values.
   usable. Shutdown and client disconnects cancel and drain active prompts with a
   bounded timeout.
 
-See `docs/PLAN.md` for the complete Phase 6 known-limitations and Deferred list.
+See `docs/DEFERRED.md` for the complete Phase 6 known-limitations and Deferred list.
