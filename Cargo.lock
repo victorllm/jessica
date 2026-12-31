@@ -1251,7 +1251,7 @@ checksum = "8f42a60cbdf9a97f5d2305f08a87dc4e09308d1276d28c869c684d7777685682"
 
 [[package]]
 name = "jessica-acp"
-version = "0.21.0"
+version = "0.21.1"
 dependencies = [
  "agent-client-protocol",
  "async-trait",
@@ -1274,7 +1274,7 @@ dependencies = [
 
 [[package]]
 name = "jessica-app"
-version = "0.21.0"
+version = "0.21.1"
 dependencies = [
  "async-trait",
  "futures",
@@ -1297,7 +1297,7 @@ dependencies = [
 
 [[package]]
 name = "jessica-cli"
-version = "0.21.0"
+version = "0.21.1"
 dependencies = [
  "async-trait",
  "jessica-acp",
@@ -1322,7 +1322,7 @@ dependencies = [
 
 [[package]]
 name = "jessica-config"
-version = "0.21.0"
+version = "0.21.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -1334,7 +1334,7 @@ dependencies = [
 
 [[package]]
 name = "jessica-core"
-version = "0.21.0"
+version = "0.21.1"
 dependencies = [
  "async-trait",
  "futures",
@@ -1345,7 +1345,7 @@ dependencies = [
 
 [[package]]
 name = "jessica-engine"
-version = "0.21.0"
+version = "0.21.1"
 dependencies = [
  "async-trait",
  "futures",
@@ -1365,7 +1365,7 @@ dependencies = [
 
 [[package]]
 name = "jessica-evidence"
-version = "0.21.0"
+version = "0.21.1"
 dependencies = [
  "ed25519-dalek",
  "getrandom 0.4.3",
@@ -1382,7 +1382,7 @@ dependencies = [
 
 [[package]]
 name = "jessica-harness"
-version = "0.21.0"
+version = "0.21.1"
 dependencies = [
  "async-trait",
  "futures",
@@ -1398,7 +1398,7 @@ dependencies = [
 
 [[package]]
 name = "jessica-mcp"
-version = "0.21.0"
+version = "0.21.1"
 dependencies = [
  "async-trait",
  "jessica-core",
@@ -1412,7 +1412,7 @@ dependencies = [
 
 [[package]]
 name = "jessica-memory"
-version = "0.21.0"
+version = "0.21.1"
 dependencies = [
  "async-trait",
  "futures",
@@ -1428,7 +1428,7 @@ dependencies = [
 
 [[package]]
 name = "jessica-observability"
-version = "0.21.0"
+version = "0.21.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -1439,7 +1439,7 @@ dependencies = [
 
 [[package]]
 name = "jessica-providers"
-version = "0.21.0"
+version = "0.21.1"
 dependencies = [
  "async-trait",
  "futures",
@@ -1455,7 +1455,7 @@ dependencies = [
 
 [[package]]
 name = "jessica-runtime"
-version = "0.21.0"
+version = "0.21.1"
 dependencies = [
  "async-trait",
  "futures",
@@ -1468,7 +1468,7 @@ dependencies = [
 
 [[package]]
 name = "jessica-sandbox"
-version = "0.21.0"
+version = "0.21.1"
 dependencies = [
  "jessica-core",
  "thiserror 2.0.21",
@@ -1478,7 +1478,7 @@ dependencies = [
 
 [[package]]
 name = "jessica-tools"
-version = "0.21.0"
+version = "0.21.1"
 dependencies = [
  "async-trait",
  "jessica-core",
@@ -3491,7 +3491,7 @@ checksum = "3ad82d2a33cdc9674dc7465672f271e096168fcdbe0f799d9e6db8c5892679dc"
 
 [[package]]
 name = "xtask"
-version = "0.21.0"
+version = "0.21.1"
 dependencies = [
  "serde",
  "serde_json",
