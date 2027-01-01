@@ -1,108 +1,187 @@
-# Jessica 架构评估（软件工程最佳实践视角）
+# Jessica 架构评估（v0.21.1 重新评估）
 
-> 评估日期：2026-12-29  
-> 评估方式：基于仓库源码、`Cargo.toml`、`cargo tree`、CI 配置及 `Arch.md` / `DESIGN.md` / `CLAUDE.md` 的静态架构评审。
+> 评估日期：2027-01-01
+> 评估对象：Jessica workspace `v0.21.1`（2026-12-31 发布）
+> 评估方式：基于 `Arch.md`、`docs/adr/0001`–`0005`、`architecture.toml`、`Cargo.toml`、主要 crate 源码与测试/CI 配置的静态架构评审。
+> 与上次评估的关系：上一次评估完成于 2026-12-29（针对 `v0.20.1`）。本文件是针对当前版本的重新评估，取代旧结论；上次评估识别出的 P0–P2 主线问题已由 ADR-0001–0005 及 `v0.21.1` 的机械拆分处理。
 
 ## 总体判断
 
-Jessica 本质上是**分层模块化单体 + Ports & Adapters（六边形边界）+ 事件溯源 + 装饰器治理链**。它的设计目标非常明确：确定性、可审计、fail-closed，而不是追求吞吐或框架通用性。
+Jessica 当前是一套**分层清晰的模块化单体 + Ports & Adapters + 事件溯源 + 装饰器治理链 + 确定性证据系统**。设计目标明确：确定性、可审计、fail-closed，而不是追求吞吐或通用框架能力。
 
-如果目标是“单进程、安全与证据优先的 Agent Runtime”，这套架构在 Agent 框架中属于**偏严谨、工程化程度较高**的一类；但若未来要演进为多租户服务、高并发 daemon 或可供第三方嵌入的 SDK，当前有几处结构性约束会变成瓶颈。
+与 `v0.20.1` 相比，`v0.21.1` 的架构质量明显提升：
 
-## 主要优势
+- 控制面与观察面已经分离，证据完整性由生产者侧 `TurnJournal` 负责；
+- 持久化具备批处理与双预算背压；
+- 事件契约分层且支持版本演进；
+- CLI 领域能力已库化；
+- 依赖边界、日志、指标、依赖审计和 OS 命令隔离已进入工程门禁；
+- `v0.21.1` 又完成了 `jessica-engine/src/api.rs` 与 `jessica-acp/src/server.rs` 的纯机械拆分。
 
-1. **依赖方向清晰，契约层与实现层分离较好**
-   - `jessica-core` 无内部依赖，只放类型和 Trait；`jessica-engine` 只依赖 core/runtime/harness/memory；`jessica-cli` 作为组合根依赖所有实现层。`cargo tree -p jessica-engine` 与文档一致。
-   - 引擎通过 `ToolProvider`、`TraceStore`、`MemoryPort`、`SkillPort`、`ToolPermissionGate` 等端口接收宿主能力，并用 `EngineBuilder` 禁止传入预装配的 `Harness`/`ToolRegistry`，从结构上防止绕过治理。
-   - 这满足依赖倒置和高层策略不依赖低层实现的原则，也让核心行为可以用 mock/脚本化 provider 测试。
+当前主要短板已从“实现层耦合”转为**运行形态与并发范围**：单进程、单工作区、工具串行、单库单写者，以及部分证据/能力边界尚未闭环。整体架构适合“可信度优先”的单机治理场景，距离生产级多会话 daemon 还需要一轮运行形态升级。
 
-2. **治理链显式、顺序固定、默认拒绝**
-   - 工具暴露由“来源 ∩ allowlist ∩ profile ∩ 启用开关”决定；执行前依次经过参数大小、allowlist、PolicyV2、审批、超时、结果管理、结果大小检查。
-   - 审批等待不计入工具超时、审批事件无法持久化时不执行工具、策略解析失败 fail-closed、日志不包含凭据等细节都体现了较强的安全设计意识。
-   - 相比“工具自己声明权限”的常见 Agent 框架，宿主拥有工具语义和 descriptor 是很重要的正确决策。
+## 一、相较上次评估已解决或显著改善的问题
 
-3. **证据链与持久化不变量设计得比较扎实**
-   - `TurnJournal` 位于生产者路径而不是有损广播之后：有界队列施加背压，事件先持久化再广播。
-   - legacy 事件与 trace 条目在同一 SQLite 事务提交，成功轮次以 `turn_ended` 持久化确认作为边界；失败返回 `TraceIncomplete`，不会产生“看似成功但不完整”的轨迹。
-   - trace 有 schema version、哈希链、离线 bundle、外部签名和确定性 replay，形成比较完整的证据生命周期。
+| 上次评估的问题 | 当前状态 | 依据 |
+| --- | --- | --- |
+| 控制面与观察面混在一条有损广播上 | 已解决：同步 `PreToolGate` + 生产者侧 journal；pump lag 只影响 `TurnOutcome::lagged` | ADR-0001、`Arch.md` §7.5 |
+| 每事件一事务、持久化写放大 | 已改善：批量 SQLite 事务、group commit、事件数/字节双预算、控制槽位保留 | ADR-0002、`jessica-engine/src/journal.rs` |
+| ACP 输出无界、sensor 阻塞 pump | 已解决：ACP 有界 FIFO 队列 + 控制保留容量；sensor 独立有界 worker | ADR-0001、ADR-0002 |
+| `AgentEvent` 单一枚举承担所有语义 | 已改善：`RuntimeEvent` 封闭 + 版本化领域事件；`AgentEvent` 仅兼容解码 | ADR-0003、`jessica-core/src/event.rs` |
+| 技能任务状态“双真相” | 已改善：技能任务生命周期进入事件流并支持投影重建 | ADR-0003、`jessica-memory/src/skill_jobs.rs` |
+| `jessica-cli` 是应用单体 | 已解决：抽取 config/observability/mcp/evidence/app/acp，CLI 变成组合根 | ADR-0004、`Cargo.toml` |
+| 缺依赖边界检查、日志、指标、依赖审计 | 已解决：`xtask`、`architecture.toml`、`jessica-observability`、`cargo-deny`、CI 门禁 | ADR-0005 |
+| bash/exec 无 OS 级隔离 | 已改善：显式 `isolated` 模式提供进程组、rlimits、`no_new_privs`、Landlock 与默认禁网 | ADR-0005、`jessica-harness/src/isolation.rs` |
+| `api.rs` / `server.rs` 过大 | 已改善：v0.21.1 纯机械拆分为子模块并保持公共路径 | `jessica-engine/src/api/`、`jessica-acp/src/server/` |
 
-4. **确定性与可测试性较好**
-   - `AgentLoop`、guard、replay 尽量不读宿主时钟、不依赖随机数；工具和 schema 按稳定顺序排列。
-   - 测试规模较大，约有 1300+ 个 `#[test]`，并包含大量端到端、故障注入、损坏 trace、权限拒绝、恢复和重放测试。整体上比只靠单元测试的 Agent 项目更可靠。
+## 二、当前主要优势
 
-5. **安全隔离有明确分层**
-   - WASM 沙箱有 fuel、epoch 超时、内存/table/instance 限制，默认无网络、无宿主目录，只支持只读目录授权，并且每次调用实例化新模块。
-   - bash/exec 从空环境开始、过滤凭据、受 supervisor 超时和输出上限约束；文件工具做工作区 canonicalize 和边界检查。
+### 1. 依赖边界由自动门禁强制，而非仅靠文档约定
 
-6. **工程纪律与文档意识强**
-   - 使用 `thiserror` 结构化错误，源码中没有 `unsafe`，主要库 crate 启用 `#![deny(missing_docs)]`；CI 运行 fmt、clippy `-D warnings` 和全量测试。
-   - `Arch.md` 把系统定位、依赖规则、威胁模型、已知限制、源码索引都写了出来，这种架构文档在同类项目中并不常见。
+- 16 个 workspace crate 的职责边界已清晰：`jessica-core` 为冻结契约，`jessica-engine` 是受治理 turn 装配点，`jessica-app`/`jessica-acp`/`jessica-cli` 分别承担应用装配、协议服务与薄适配。
+- `architecture.toml` 是内部依赖白名单、外部重依赖归属与库层 print 卫生的唯一策略源。
+- `xtask check-boundaries` 通过 `cargo metadata --locked` 校验真实依赖图，CI 独立执行；`cargo-deny` 同时检查 advisory、license、ban 与 source。
+- 这让“依赖方向正确”成为可回归的工程事实，而不是只存在于架构图里。
 
-## 主要劣势与风险
+### 2. 控制面与观察面分离，证据不变量明确
 
-### 1. 控制面和观察面混在一条有损广播通道上，存在结构性竞态
+- guard 在工具产生副作用前同步完成；`EventPump` 不再执行控制决策。
+- `TurnJournal` 位于生产者路径：有界队列施加背压，trace/legacy/哈希链在同一 SQLite 事务提交，`turn_ended` ack 是轮次成功的权威边界。
+- 观察面 lag 只设置 `TurnOutcome::lagged`，不会把完整生产者 trace 错误标记为 `TraceIncomplete`。
+- ACP 适配器在 `lagged` 时取消 prompt 且不提交截断历史，属于协议层更严格策略，不污染 engine 证据语义。
 
-这是最值得优先处理的问题。
+### 3. 持久化批处理与背压机制匹配证据优先目标
 
-- `EventPump` 名义上是观察者，但它在 `ToolCallStarted` 事件上执行 `harness.check_guards`，并通过 `governance.trip` 取消会话，实际上参与了控制决策。
-- `AgentLoop` 发出 `ToolCallStarted` 后**不会等待 pump 处理完 guard**，而是立即执行工具。也就是说，stuck guard 或未来新增的 guard 并不是工具执行前的同步门禁，而是依赖调度时序的异步检查。
-- 广播通道是有界且有损的；如果 pump 落后，guard 检查点可能丢失。没有持久化时 `EnginePumpIntegrity` 只标记 `lagged` 并继续，轮次仍可能完成。
-- 更具体地，`EventPump::handle` 在 `ToolCallFinished` 中直接 `await harness.run_sensors`。外部命令传感器可能运行数秒；在此期间 pump 不消费广播，后续流式事件可能把 1024 容量撑满并触发 lag。开启持久化时，`TurnJournal` 会把 lag 记为完整性失败，于是**一个本应不改变轮次结果的慢传感器，可能导致整个轮次 `TraceIncomplete`**。
+- `EventStore::append_traced_batch` 在单事务内提交 trace、legacy mirror 与哈希链；writer 做 barrier-aware group commit。
+- queue 具备事件槽位 + 估算字节双预算，并为控制/终态事件保留容量。
+- 批量内存中缓存 per-turn head/seq/hash，减少重复查询，同时保持逐条链语义。
+- 结果管理器将大工具输出转为 artifact，避免大 payload 直接冲击上下文和 trace。
 
-建议把“必须阻断执行的 guard”全部收口到 `AgentLoop`/`GovernedTool` 的同步前置路径，pump 只负责渲染、投影和异步观察；传感器移到独立任务或有界队列，不能占用事件消费热路径。
+### 4. 事件契约可演进而非继续膨胀单一枚举
 
-### 2. 过早冻结公共 API，已产生旁路状态和“双真相”
+- `RuntimeEvent` 只保留驱动 AgentLoop 的封闭状态机事实；领域事件使用版本化 `EventEnvelope`/`EventRegistry`。
+- trace schema v5 兼容 v1–v4；未知事件 kind/version 可保留而非视为损坏。
+- 分级冻结（A/B/C）区分真正冻结面、版本化扩展面与内部实现面，避免早期冻结范围过宽。
 
-- `CLAUDE.md` 把 `jessica-core` 和 `jessica-engine` 的公共 API 完全冻结，但系统仍在快速增加能力。
-- 典型代价是 `jessica-memory/src/skill_jobs.rs` 明确写的 Plan B：技能任务状态不进入 `AgentEvent`，`events.db` 和 `skills.db` 是两个真相来源；resume 幂等性依赖可变的 `skills.db`，replay 无法重建 job 状态，并留下 `TODO(reconciliation)`。
-- `AgentEvent` 同时承担运行时控制事件、持久化审计事件、UI/ACP 更新和 replay 输入的角色，被约 29 个源码文件直接匹配。新增一个 `ContextCompressed` 变体就波及 core、engine 的 journal/pump/recorder/replay、harness、memory 的 trace_store、CLI 的 trace_verify/trace_replay/acp_events 等多处。
-- Rust 的穷尽匹配提供类型安全，但这里也带来了明显的**变更放大**：每增加一种事件，都需要同步修改验证器、重放器、存储投影和协议适配器。
+### 5. 安全治理默认 fail-closed
 
-建议把稳定边界缩小到真正的对外入口，事件契约采用更可扩展的版本化载荷，或者拆成“运行时内部事件 / 审计事件 / UI 事件”三层模型；同时尽量把技能任务状态纳入事件流，或明确它不属于可重建范围。
+- 工具暴露是“来源 ∩ allowlist ∩ profile ∩ 启用开关”；工具语义和 descriptor 由宿主拥有。
+- `PolicyV2`、审批门、超时、结果管理与结果大小检查顺序固定；拒绝、超时、以及审批无法持久化都不会执行工具。
+- WASM 具有 fuel/epoch/内存/table/instance 限制与显式只读目录能力；`isolated` 命令模式具备进程组、rlimits、`no_new_privs`、Landlock 文件系统边界和默认网络拒绝。
+- 日志脱敏、ACP stdout 纯净、敏感环境变量 allowlist 等约束均已固化。
 
-### 3. `jessica-cli` 实际上是应用单体，而不是薄适配器
+### 6. 工程治理与可观测性形成闭环
 
-- `jessica-cli/src` 约 3.9 万行（含内联测试），承担了配置解析、ACP、MCP、trace 验证、bundle、签名、数据生命周期、技能 worker、热重载、策略模拟等大量领域逻辑，而且只有二进制入口，没有 `lib.rs`，外部无法复用这些能力。
-- `trace_verify.rs` 生产代码约 3100 行，其中 `verify_entries` 一个函数就约 1500 行；`main.rs` 是手写参数解析器，约 2000 行解析逻辑。增加一个子命令要改多个解析、帮助和校验位置。
-- `jessica-harness` 也混合了 guards、policy、hooks、sensors、skills 蒸馏、技能 worker 和进程 supervisor；`jessica-memory` 混合了事件存储、trace chain、审计、分层记忆、向量/FTS、技能库和任务队列。它们更像“按技术层打包”，而不是按业务边界划分，内聚性一般。
+- `jessica-observability` 提供注入式 `MetricsRegistry`、确定性快照与日志订阅器；库 crate 只发 `tracing`，组合根负责初始化和 sink。
+- 日志具备 stderr/file/ring sink、脱敏、轮转与 level/target 热重载；ACP 拒绝 ring sink 以保持 stdout/协议纯净。
+- CI 运行 fmt、clippy `-D warnings`、全量测试、依赖边界与依赖审计；v0.21.1 验收为 **1488 passed, 0 failed, 2 ignored**。
+- `xtask` 和 `architecture.toml` 使“架构约束”和“供应链约束”成为可执行门禁。
 
-建议至少把可复用的证据/审计、ACP、MCP、配置和技能子系统抽成库 crate，把 `jessica-cli` 收缩为薄组合根；同时按用例拆分超大函数和超大模块。
+### 7. 证据与确定性能力是核心竞争力
 
-### 4. 持久化写放大与并发/背压不均衡
+- SHA-256 哈希链采用域分离与长度前缀字段编码；turn digest 与 bundle 聚合摘要均有 golden vector。
+- 支持离线 bundle、turn-set manifest、审计、Ed25519 签名、确定性 replay 与数据生命周期删除（tombstone/receipt）。
+- 确定性证据链使“模型是否完成”不再依赖自述，而依赖可验证事件和执行结果。
 
-- `TurnJournal` 的 writer 每收到一个 `Trace` 命令就调用一次 `record_traced`，而 `EventStore::append_traced` 每次都会开启独立 SQLite 事务；`synchronous = FULL` 意味着每次提交都会 fsync。
-- 流式响应中的每个 `ModelDelta` 都可能触发一次事务和 fsync，且所有轮次、所有 ACP 会话共用一个 writer 和一把 `EventStore` 锁。正确性和耐久性很强，但在多会话、长流式输出场景下会有明显吞吐和尾延迟压力。
-- 输出侧背压策略不统一：journal 是有界队列，而 ACP 的更新通道使用 `mpsc::unbounded_channel()`，慢客户端可能造成无界内存积压。
-- WASM 每次调用使用 `spawn_blocking`、额外启动一个 watchdog 线程，并通过 per-tool `Mutex` 串行化同一工具的调用。安全上保守，但并发成本和线程创建成本较高。
+### 8. v0.21.1 改善了内部可维护性
 
-建议在 `TurnJournal`/存储层实现 group commit 或批量事务，或对 `ModelDelta` 做合并后再持久化，同时保留 `turn_ended` 的确认边界；ACP 改为有界队列并定义溢出/断连策略；WASM 使用引擎级的共享超时驱动而不是每次调用新建线程。
+- `api.rs` 拆为 request/outcome/engine/builder/tests；`server.rs` 拆为 transport/helpers/prompt/permission/output/tests。
+- 公共路径保持兼容：`TurnRequest`/`TurnOutcome`/`Engine`/`EngineBuilder`、`jessica_acp::run` 与 `crate::server::AcpOutputQueue` 不变。
+- 这种“保留 path 的机械拆分”为后续降低文件规模提供了可重复模板。
 
-### 5. 可观测性没有闭环，架构约束也缺少自动检查
+## 三、当前主要劣势与风险
 
-- 库代码大量使用 `tracing`，但整个仓库没有任何 `tracing_subscriber` 初始化；CLI 中这些 `tracing::warn!`/`tracing::error!` 实际不会输出，只能依赖零散的 `eprintln!`，诊断策略不统一。
-- CI 只跑 fmt/clippy/test，没有自动断言 crate 依赖规则，也没有 `cargo-deny`/`cargo-audit`、覆盖率或架构测试。文档里明确写了“engine 不得依赖 providers/tools/sandbox”，但这目前主要靠人工遵守。
-- 缺少对 journal 队列深度、广播 lag、fsync 延迟、工具超时、ACP 连接数等运行指标的观测。
+### 1. 单进程、单工作区仍是最大结构性限制
 
-建议在 CLI 启动时提供 ACP 安全的 stderr 结构化日志配置，并用 `cargo metadata`/`xtask` 把依赖方向固化成 CI 检查；同时补上 `#![forbid(unsafe_code)]` 和供应链审计。
+- 一个 ACP 进程只服务启动时的一个 workspace root；memory/recorder/skills/WASM 都按启动 root 作用域。
+- ACP `session cwd` 被限制在启动 root 内，无法在同一进程内服务多个项目。
+- 若目标是“多项目共享 daemon”或通用嵌入 SDK，必须先完成 per-session workspace 与资源隔离。
 
-### 6. 事件溯源是局部的，多存储一致性依赖“尽力而为”
+### 2. 并发模型保守，扩展性受限
 
-- `events.db`、`memory.db`、`skills.db`、artifact 文件系统、ACP JSON 索引之间没有跨存储事务，事件日志也不能重建全部系统状态。
-- 记忆和技能后处理是 fail-open；ACP 的 turn index 在轮次提交后写入，失败只告警并从旧 turn 回退；skill job 状态明确不是事件流的物化视图。
-- 这不一定违背当前产品目标，但意味着“事件溯源”只覆盖**轮次证据**，而不是整个系统的所有状态。架构文档应把这一边界定义得更明确，否则使用者容易误以为可以从 trace 重建一切。
+- 工具 `parallel_safe` 目前对所有工具为 `false`，同一轮的多个只读工具也串行执行。
+- 每个 turn 虽有独立 `TurnJournal`/writer，但底层事件库仍通过共享 `EventStore` 锁串行访问；跨 turn 的批处理无法合并，多会话流式写入会争用同一存储锁。
+- ACP 索引是单进程假设，没有跨进程写锁；`session/list` 不是并发写下的稳定快照；长会话每轮重写完整历史存在 O(n²) 存储放大。
+- WASM 每次调用有 watchdog 线程与 per-tool `Mutex`，高并发下成本高；委派 token 预算并发时存在有界过冲。
 
-### 7. 安全边界不对称
+### 3. 跨存储一致性与隐私删除仍未闭环
 
-WASM 有较强沙箱，但 `bash`/`exec` 不是 OS 级安全沙箱，且没有进程组终止和 rlimit，超时后孙进程可能存活；文件工具采用 canonicalize 后再使用路径，仍有 TOCTOU 窗口；artifact 未加密，数据库拥有者可以重写并重算哈希链，必须依赖外部签名锚定。这些限制在 `Arch.md` 中已有说明，但从架构角度说明“能力最小化”在不同工具间并不一致，后续若面向不可信模型或共享宿主环境，需要补 seccomp/namespace、进程组清理、`openat2`/相对句柄解析等 OS 级防线。
+- 事件库、`memory.db`、`skills.db`、artifact 目录、ACP 索引之间没有跨存储事务。
+- `trace forget` 只覆盖 trace + legacy 事件证据；memory/skills/artifacts/ACP 索引的全量隐私删除仍是 Deferred。
+- artifact 正文未加密；拥有完整数据库写权限者可以重写并重算哈希链，必须依赖外部签名锚定。
 
-## 建议的处理优先级
+### 4. 证据可信边界仍有缺口
 
-1. **P0：拆开控制面与观察面。** 所有会影响执行与否的 guard 必须同步发生在工具执行前；pump 只做投影/渲染；sensor 不阻塞事件消费。
-2. **P0：优化持久化批处理与背压。** 在保持 `turn_ended` 耐久确认的前提下做 group commit，合并流式 delta；ACP 使用有界队列。
-3. **P1：收窄冻结范围，降低事件契约耦合。** 把技能任务状态纳入事件流或明确一致性边界；避免 `AgentEvent` 一个枚举同时承担所有语义。
-4. **P1：把 CLI 中的领域能力库化。** 抽取证据审计、ACP、MCP、配置等 crate，缩小 `jessica-cli`，拆分超大函数和 God module。
-5. **P2：补工程治理与运维能力。** 自动依赖边界检查、日志订阅器、运行指标、依赖审计和 OS 级命令隔离。
+- 已有 Ed25519 签名和 bundle 校验，但缺 RFC 3161 时间戳（G4 未批准）与 omission proof/负证据。
+- 不记录 provider 原始 wire log；replay 不能完整重放 CLI 治理事件（其效果只体现在工具结果/终止原因中）。
+- “可验证”较强，但“可证明生成时间、生成方与集合完整”仍不完整。
 
-## 结论
+### 5. 能力与平台边界仍偏窄
 
-Jessica 的架构优势集中在**边界意识、治理顺序、证据链和安全默认值**，适合“可信度优先于吞吐”的 Agent 运行时。当前主要问题不是方向错误，而是几个关键机制在实现层面发生了耦合：观察者承担了控制职责、早期冻结催生了旁路状态、CLI 吸收了过多领域逻辑、持久化与背压策略不一致。把这些问题收敛后，这套架构会同时具备更强的演进能力和生产可运维性。
+根据 `Arch.md` §17.2 和当前实现：
+
+- 无 `glob` 工具与 regex `grep`；无 Web Search（Deferred）。
+- MCP 仅 stdio；`session/load`/`session/resume` 不接受 MCP server；HTTP/SSE 不支持。
+- ACP 仅稳定 v1；v2、fork、archive、title、client fs 等不支持。
+- 委派单层，子 Agent 不加载 WASM，不支持嵌套委派。
+- Hook 是扩展点，但 engine/CLI 当前装配空 hooks。
+- 记忆向量是确定性 byte n-gram embedding，而非语义模型。
+- 预编译发布仅 Linux x86_64，校验和不是签名。
+- 默认 `process` 命令模式不是强安全沙箱；cgroup 统计与通用 seccomp allowlist/deny-list 仍属后续事项。
+
+### 6. 内部大文件与耦合并未完全消失
+
+- `v0.21.1` 已拆 `api.rs`/`server.rs`，但 `jessica-engine/src/journal.rs`（约 4.9k 行）、`jessica-app/src/runtime.rs`（约 3.0k 行）、`jessica-memory/src/skill_jobs.rs`（约 2.6k 行）仍较大。
+- `server.rs` 机械拆分新增约 103 处 `pub(super)`，说明 ACP 模块内部状态耦合仍然较深；拆分降低了文件长度，但没有消除概念耦合。
+- 测试文件也偏大（`api/tests.rs` 约 2.9k 行、`server/tests.rs` 约 1.3k 行），后续可按主题继续拆分。
+
+### 7. 文档治理尚未进入 main
+
+- 当前 `main` 仍保留根目录 `Arch.md`、`DESIGN.md`、`PLAN.md`；`PLAN.md` 约 72 万字节，混合历史任务记录与 Deferred 条目。
+- 文档治理分支已产出 `docs/` 结构与带过期标记的 Deferred，但尚未合入 `main`；因此当前版本的文档维护成本仍偏高。
+
+### 8. 可观测与发布仍偏单机
+
+- metrics 目前为进程内 registry + 可选 JSON 文件导出；无 OTLP/远程订阅或 HTTP metrics 服务。
+- 缺少跨会话/跨 workspace 的全局使用预算与公平队列（当前主要是 per-turn 与部分 per-command 边界）。
+- 历史上曾观察到个别时序敏感测试偶发失败；虽然本地压力重跑通过，仍建议持续关注测试稳定性。
+
+## 四、建议的下一版本方向
+
+建议将 **`v0.22.0` 主题定为「多会话/多工作区运行时 + 证据闭环」**，按业务里程碑选择优先级：
+
+### 方向 A：并发模型与多工作区（Paseo 生产化优先）
+
+1. **有界并行工具执行**：引入 `OrderedParallelExecutor`，按模型调用顺序做 preflight/审批，并发执行 `parallel_safe` 工具，结果按调用顺序回填，保持 trace/replay 顺序不变；`max_parallel_tools` 默认 1。
+2. **事件库单 writer actor**：每个 `events.db` 一个 writer 持有写连接，跨 turn group commit + 读连接池；避免 `Arc<Mutex<EventStore>>` 与 `spawn_blocking` 直接争锁。
+3. **per-session workspace**：session 级 cwd/workspace 作用域，memory/skills/artifact/recorder 按 session 或 workspace 隔离；ACP 索引跨进程 lease、稳定 `session/list` 快照、历史增量写入消除 O(n²)。
+4. **子系统并发**：WASM 共享 epoch ticker + 并发实例槽位；命令全局/per-turn semaphore；委派 token 预算预扣与结算。
+
+### 方向 B：证据可信边界补齐（审计/合规优先）
+
+1. **RFC 3161 时间戳（G4）**：签名之上增加 TSA 锚定与失败语义。
+2. **omission proof / turn-set manifest 纳入签名 bundle**：让“遗漏 turn”可被证明或至少可锚定预期集合。
+3. **provider wire log 与完整治理 replay**：记录原始 provider 请求/响应；补齐 CLI 治理事件在 replay 中的语义。
+4. **全存储隐私删除与 artifact 加密策略**：统一 memory/skills/artifacts/ACP 的删除与保留期语义。
+
+### 方向 C：能力与协议扩展（功能覆盖优先）
+
+- Anthropic 能力补齐、HTTP/SSE MCP、ACP v2 兼容评估、Web Search、glob/regex 等工具面扩展。
+
+### 无论选哪个方向都建议做的两项收尾
+
+1. **合并文档治理分支**：将 `Arch.md`/`DESIGN.md`/`PLAN.md` 收拢到 `docs/`，落实 Deferred 过期标记与归档规则，停止在历史 `PLAN.md` 中继续追加。
+2. **继续按需拆大文件 + 补契约门禁**：优先 `journal.rs` 的边缘模块与 `runtime.rs`/`skill_jobs.rs`；在 `xtask` 增加内聚度与事件 registry/replay/verifier 契约测试门禁。
+
+## 五、结论
+
+`v0.21.1` 的架构优势集中在**自动强制的依赖边界、控制/观察分离、 durability/backpressure 设计、版本化事件模型、fail-closed 安全治理和确定性证据链**。前次评估的主要结构性风险已经基本收敛；当前问题主要是运行形态（单进程/单工作区）、并发模型（工具/存储串行）和证据闭环的最后几环。
+
+因此，下一步不应继续无差别拆文件，而应把资源投入到：
+
+1. **多会话/多工作区与有界并发**；
+2. **跨 turn 持久化 writer actor 与读路径分离**；
+3. **TSA/omission proof/provider wire log 等证据可信边界**；
+4. **文档治理收拢与契约测试门禁**。
+
+一句话总结：Jessica 当前是一套“可信度优先、工程纪律强”的 Agent Runtime，已具备扎实的正确性与证据基础；要进入生产级多会话服务，需要在并发与运行形态上做一次有边界的升级。
