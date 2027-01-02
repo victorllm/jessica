@@ -288,7 +288,7 @@ jessica-core
 事件系统分为两层，避免一个巨型枚举同时承担运行时状态机与所有领域审计语义：
 
 1. **封闭运行时事件 `RuntimeEvent`**：只包含驱动 AgentLoop、恢复和确定性回放的状态机事实：`SessionStarted`、`RoundStarted`、`ModelDelta`、`RoundFinished`、`ToolCallStarted`、`ToolCallFinished`、`Error`、`SessionEnded`。该枚举可穷尽匹配，serde tag 为 `type`，是 A 级冻结契约。
-2. **开放领域事件 `EventEnvelope` / `DomainEvent`**：治理、验收、上下文、委派、技能等使用稳定 `kind`（`governance.policy.denied`、`context.compressed`、`delegation.child.started`、`skill.job.enqueued` 等）和独立 `version`。`EventAttribution` 显式记录 `Turn` / `Attempt` / `Child` / `Work` 归属；`EventData` 定义强类型载荷、legacy mirror 策略与 replay 角色；`EventRegistry` 注册并校验已知 schema。
+2. **开放领域事件 `EventEnvelope` / `DomainEvent`**：治理、验收、上下文、委派、技能等使用稳定 `kind`（`governance.policy.denied`、`context.compressed`、`delegation.child.started`、`skill.job.enqueued` 等）和独立 `version`。`EventAttribution` 显式记录 `Turn` / `Attempt` / `Child` / `Work` 归属；`EventData` 定义强类型载荷、legacy mirror 策略与 replay 角色。`EventRegistry` 是面向宿主与契约测试的**可选** schema 注册/校验 API；运行时编解码直接使用 `EventData` 的静态 `kind`/`version`，不会自动查询 registry。
 
 `AgentEvent` 仅作为旧 v1–v4 trace 与运行时广播的兼容解码/发射层保留。新领域能力不得向 `AgentEvent` 增加变体；既有治理、验收、上下文、委派变体已 deprecated。旧事件通过唯一兼容适配层映射到 `DomainEvent`，读取路径可无重写地读取 v1–v4 证据。
 

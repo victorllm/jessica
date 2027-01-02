@@ -683,7 +683,13 @@ pub struct EventSchema {
     pub validate: fn(&Value) -> Result<(), String>,
 }
 
-/// Registry of known domain event schemas.
+/// Optional registry of known domain event schemas.
+///
+/// Runtime encoding and decoding use the static [`EventData::KIND`] and
+/// [`EventData::VERSION`] contracts directly; the engine does not automatically
+/// consult this registry. Hosts and contract tests that need dynamic schema
+/// lookup or raw-JSON payload validation can construct a registry, register the
+/// schemas they recognize, and call [`EventRegistry::validate`].
 #[derive(Default)]
 pub struct EventRegistry {
     schemas: BTreeMap<(String, u16), EventSchema>,
@@ -696,6 +702,9 @@ impl EventRegistry {
     }
 
     /// Creates a registry populated with every built-in domain event schema.
+    ///
+    /// This is an optional host/contract-test helper; runtime event codecs do
+    /// not automatically consult it.
     pub fn builtin() -> Self {
         let mut registry = Self::new();
         registry.register_builtin::<PolicyDeniedEvent>();
@@ -1452,6 +1461,29 @@ mod tests {
         assert!(empty.register::<RuntimeConflict>().is_err());
         assert!(EventKind::new("Bad Kind").validate().is_err());
         assert!(EventKind::new("good.kind.v1").validate().is_ok());
+    }
+
+    #[test]
+    fn builtin_registry_validates_known_and_rejects_malformed_payloads() {
+        let registry = EventRegistry::builtin();
+        let typed = BudgetExceededEvent {
+            kind: BudgetKind::MaxRounds,
+            message: "maximum rounds exceeded".to_owned(),
+        };
+        let event = DomainEvent::from_typed(&typed).expect("built-in event must encode");
+        registry
+            .validate(&event)
+            .expect("built-in event must validate against the registry");
+
+        let malformed = DomainEvent::new(
+            kinds::GOVERNANCE_BUDGET_EXCEEDED,
+            BUILTIN_DOMAIN_EVENT_VERSION,
+            json!({"kind": "not-a-budget-kind", "message": 7}),
+        );
+        assert!(
+            registry.validate(&malformed).is_err(),
+            "malformed payload must be rejected by the registered schema"
+        );
     }
 
     #[test]

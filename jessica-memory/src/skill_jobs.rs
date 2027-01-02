@@ -306,7 +306,11 @@ fn validate_event_identity(job_key: &str, digest: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Registers every built-in skill-job event schema in a core registry.
+/// Registers every built-in skill-job event schema in a caller-owned core registry.
+///
+/// Runtime event codecs do not register these schemas automatically; hosts and
+/// contract tests that want `EventRegistry::validate` coverage must call this
+/// explicitly.
 pub fn register_skill_job_event_schemas(registry: &mut EventRegistry) -> Result<(), String> {
     registry.register::<SkillJobEnqueuedEvent>()?;
     registry.register::<SkillJobClaimedEvent>()?;
