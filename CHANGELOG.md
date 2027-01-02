@@ -1,5 +1,33 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- Added `xtask check-dead-code-policy --locked` and a CI `architecture` job
+  step enforcing that every `allow(dead_code)` in `src/**/*.rs` is registered
+  in `architecture.toml` with a non-empty reason.
+
+### Changed
+
+- `jessica-app` command isolation mapping now constructs `IsolationPolicy` via
+  its builder methods, including `with_writable_roots`, instead of direct field
+  initialization.
+- Clarified that `EventRegistry` is an optional host/contract-test schema
+  registry; runtime event codecs use `EventData` static kind/version contracts
+  and do not automatically consult it.
+- Added a built-in `EventRegistry` validation contract test for known and
+  malformed payloads.
+
+### Removed
+
+- Removed unused internal wrappers `jessica_app::provider::build_provider` and
+  `jessica_app::engine_ports::build_sensors`; callers use the metrics-aware
+  entry points.
+- Removed stale `#[allow(dead_code)]` annotations from ACP data-lifecycle
+  helpers (they are called by `jessica-cli`) and moved
+  `ManifestVerification::is_ok` into `#[cfg(test)]`.
+
 ## v0.21.1 — 2026-12-31
 
 Theme: internal module-boundary cleanup (no behavior change).

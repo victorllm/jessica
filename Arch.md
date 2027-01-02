@@ -253,6 +253,14 @@ jessica-core
 - CI 的 `audit` job 下载固定版本 `cargo-deny` 0.22.3 二进制、校验 SHA-256 后执行 `cargo deny --locked check all --show-stats`；本地命令为 `cargo deny --locked check all`。
 - 新增第三方 crate 或删除/延长基线例外，必须同步修改 `deny.toml`、审批记录和本 ADR 的实施状态。
 
+### 3.6 死代码与公共 API 策略
+
+- 所有内部 crate 均为 `publish = false`；`pub` API 仅服务 workspace 内调用或明确承诺的嵌入契约。没有仓库内调用者的内部 wrapper 应删除或收窄可见性，而不是长期保留。
+- `cargo run -p xtask -- check-dead-code-policy --locked` 检查所有 `src/**/*.rs`：任何 `allow(dead_code)` 都必须登记在 `architecture.toml` 的 `[dead_code.allow]` 并附理由；CI `architecture` job 强制执行。
+- 以下没有仓库内生产调用者的 `pub` 项被明确保留为库/嵌入/测试 API，不属于死代码：`EngineConfig::with_max_tool_calls`、`GovernanceState::cancel_token`、`GovernanceState::{with_tool_policy, with_legacy_sensitive}`、`EventStore::trace_orphans`、`TraceAuditReport::{is_clean, finding_count}`、`EventStore::data_operation`、`LoggingHandle::ring_buffer`、`MetricsRegistry::series_count`、`WasmInstance::call_i32`、`SkillGuide::with_default_budget`、`EventRegistry::{builtin, validate}` 与 `register_skill_job_event_schemas`。
+- `jessica_app::provider::build_provider` 与 `jessica_app::engine_ports::build_sensors` 两个无调用内部 wrapper 已删除；`IsolationPolicy::with_writable_roots` 已接入生产配置映射。
+- `EventRegistry` 是宿主/契约测试可选使用的 schema 注册与校验 API，运行时编解码不自动查询它；因此 `EventRegistry::builtin()` 与 `register_skill_job_event_schemas` 的测试使用是契约覆盖，不是死代码。
+
 ---
 
 ## 4. `jessica-core`：冻结契约层
@@ -1505,6 +1513,8 @@ Preset 不会自动启用 memory、skills 或 reliability；这些子系统写�
 cargo fmt --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace
+cargo run -p xtask -- check-boundaries --locked
+cargo run -p xtask -- check-dead-code-policy --locked
 ```
 
 单 crate 快速检查：

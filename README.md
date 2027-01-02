@@ -185,9 +185,9 @@ cargo tree -p jessica-engine --edges normal
 cargo run -p xtask -- check-boundaries --locked
 ```
 
-`architecture.toml` is the authoritative policy for workspace-internal edges
-and controlled external dependencies; `xtask` evaluates it against
-`cargo metadata --locked`.
+`architecture.toml` is the authoritative policy for workspace-internal edges,
+controlled external dependencies, library print hygiene, and `allow(dead_code)`
+exceptions; `xtask` evaluates it against `cargo metadata --locked`.
 
 ## Install
 
