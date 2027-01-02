@@ -10,7 +10,7 @@ use jessica_core::types::Budget;
 use jessica_engine::{
     CatalogProfile, ContextConfig as EngineContextConfig, ResultConfig as EngineResultConfig,
 };
-use jessica_harness::{IsolationMode, IsolationPolicy};
+use jessica_harness::IsolationPolicy;
 use jessica_providers::ReliabilityConfig as ProviderReliabilityConfig;
 use jessica_runtime::DelegationLimits;
 
@@ -85,34 +85,30 @@ pub fn catalog_profile(profile: ToolProfile) -> CatalogProfile {
 ///
 /// Relative `writable_roots` resolve against the turn workspace `root`.
 pub fn command_isolation(config: &ResolvedCommandIsolation, root: &Path) -> IsolationPolicy {
-    IsolationPolicy {
-        mode: match config.mode {
-            CommandIsolationMode::Process => IsolationMode::Process,
-            CommandIsolationMode::Isolated => IsolationMode::Isolated,
-        },
-        network: config.network,
-        max_cpu_seconds: config.max_cpu_seconds,
-        max_memory_bytes: config.max_memory_bytes,
-        max_file_size_bytes: config.max_file_size_bytes,
-        max_processes: config.max_processes,
-        max_open_files: config.max_open_files,
-        writable_roots: config
-            .writable_roots
-            .iter()
-            .map(|path| {
-                if path.is_absolute() {
-                    path.clone()
-                } else {
-                    root.join(path)
-                }
-            })
-            .collect(),
-    }
+    let policy = match config.mode {
+        CommandIsolationMode::Process => IsolationPolicy::process(),
+        CommandIsolationMode::Isolated => IsolationPolicy::isolated(),
+    };
+    policy
+        .with_network(config.network)
+        .with_max_cpu_seconds(config.max_cpu_seconds)
+        .with_max_memory_bytes(config.max_memory_bytes)
+        .with_max_file_size_bytes(config.max_file_size_bytes)
+        .with_max_processes(config.max_processes)
+        .with_max_open_files(config.max_open_files)
+        .with_writable_roots(config.writable_roots.iter().map(|path| {
+            if path.is_absolute() {
+                path.clone()
+            } else {
+                root.join(path)
+            }
+        }))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use jessica_harness::IsolationMode;
     use std::path::PathBuf;
 
     #[test]
