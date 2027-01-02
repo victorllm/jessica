@@ -44,6 +44,9 @@ jobs:
       - name: Check dependency boundaries
         run: cargo run -p xtask --locked -- check-boundaries --locked
 
+      - name: Check dead-code policy
+        run: cargo run -p xtask --locked -- check-dead-code-policy --locked
+
   audit:
     name: dependency audit
     runs-on: ubuntu-24.04

@@ -17,9 +17,11 @@ use thiserror::Error;
 const USAGE: &str = "\
 Usage:
   cargo run -p xtask -- check-boundaries [--locked]
+  cargo run -p xtask -- check-dead-code-policy [--locked]
 
 Commands:
-  check-boundaries   Verify workspace dependency boundaries from architecture.toml.
+  check-boundaries        Verify workspace dependency boundaries from architecture.toml.
+  check-dead-code-policy  Verify allow(dead_code) suppressions are registered in architecture.toml.
 ";
 
 /// Errors that prevent the boundary check from completing.
@@ -80,6 +82,11 @@ enum Command {
         /// Pass `--locked` to `cargo metadata`.
         locked: bool,
     },
+    /// Verify dead-code suppression policy.
+    CheckDeadCodePolicy {
+        /// Pass `--locked` to `cargo metadata`.
+        locked: bool,
+    },
 }
 
 fn main() -> ExitCode {
@@ -96,6 +103,23 @@ fn main() -> ExitCode {
             }
             Ok(violations) => {
                 eprintln!("architecture boundary violations ({}):", violations.len());
+                for violation in violations {
+                    eprintln!("  - [{}] {}", violation.rule, violation.message);
+                }
+                ExitCode::from(1)
+            }
+            Err(error) => {
+                eprintln!("xtask: {error}");
+                ExitCode::from(2)
+            }
+        },
+        Ok(Command::CheckDeadCodePolicy { locked }) => match run_dead_code_policy(locked) {
+            Ok(violations) if violations.is_empty() => {
+                println!("dead-code policy: OK");
+                ExitCode::SUCCESS
+            }
+            Ok(violations) => {
+                eprintln!("dead-code policy violations ({}):", violations.len());
                 for violation in violations {
                     eprintln!("  - [{}] {}", violation.rule, violation.message);
                 }
@@ -129,12 +153,36 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
             }
             Ok(Command::CheckBoundaries { locked })
         }
+        [command, rest @ ..] if command == "check-dead-code-policy" => {
+            let mut locked = false;
+            for arg in rest {
+                match arg.as_str() {
+                    "--locked" => locked = true,
+                    "--help" | "-h" => return Ok(Command::Help),
+                    other => return Err(format!("unknown argument `{other}`")),
+                }
+            }
+            Ok(Command::CheckDeadCodePolicy { locked })
+        }
         [command, ..] => Err(format!("unknown command `{command}`")),
     }
 }
 
 /// Loads the workspace metadata and architecture rules, then evaluates them.
 fn run_check(locked: bool) -> Result<Vec<check::Violation>, XtaskError> {
+    let (metadata, rules) = load_rules(locked)?;
+    check::run(&metadata, &rules)
+}
+
+/// Loads metadata and rules, then evaluates the dead-code policy.
+fn run_dead_code_policy(locked: bool) -> Result<Vec<check::Violation>, XtaskError> {
+    let (metadata, rules) = load_rules(locked)?;
+    check::run_dead_code_policy(&metadata, &rules)
+}
+
+fn load_rules(
+    locked: bool,
+) -> Result<(metadata::Metadata, architecture::ArchitectureRules), XtaskError> {
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let workspace_hint = manifest_dir
         .parent()
@@ -143,7 +191,7 @@ fn run_check(locked: bool) -> Result<Vec<check::Violation>, XtaskError> {
     let metadata = metadata::load(&workspace_hint, locked)?;
     let rules_path = metadata.workspace_root.join("architecture.toml");
     let rules = architecture::load(&rules_path)?;
-    check::run(&metadata, &rules)
+    Ok((metadata, rules))
 }
 
 #[cfg(test)]
@@ -162,6 +210,14 @@ mod tests {
         match parse_args(&["check-boundaries".to_owned(), "--locked".to_owned()]) {
             Ok(Command::CheckBoundaries { locked }) => assert!(locked),
             _ => panic!("expected check-boundaries"),
+        }
+    }
+
+    #[test]
+    fn check_dead_code_policy_accepts_an_optional_locked_flag() {
+        match parse_args(&["check-dead-code-policy".to_owned(), "--locked".to_owned()]) {
+            Ok(Command::CheckDeadCodePolicy { locked }) => assert!(locked),
+            _ => panic!("expected check-dead-code-policy"),
         }
     }
 }

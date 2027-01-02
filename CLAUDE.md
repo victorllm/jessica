@@ -55,7 +55,7 @@ Workspace 使用 `resolver = "2"`，成员 crate 如下：
 - 日志配置 `logging.level` 和 `logging.filter` target 指令可热重载；`format`、`sink`、`file`、`ring_capacity`、`redact`、`file_max_bytes` 为启动期设置，变更会拒绝配置重载。
 - 运行指标通过注入式 `jessica_observability::metrics::MetricsRegistry` 共享，不使用全局可变单例；标签必须是静态低基数维度，禁止 session id、prompt、原始错误文本和路径。`RuntimeManager::metrics_snapshot()` 提供确定性快照；`[metrics]` 为启动期配置，默认 `export = "none"`，文件导出走原子替换且不触碰 ACP stdout。
 - 依赖审计以根目录 `deny.toml` 为唯一策略：advisories（漏洞/unsound/unmaintained/yanked）、licenses、bans、sources 均由 `cargo deny --locked check all` 强制。新增第三方 crate 或调整基线例外必须先更新 `deny.toml` 并记录 owner、原因和复核日期；内部 crate 使用 `publish = false`，不得借此豁免第三方许可证。
-- 任何内部依赖只能指向更低层，禁止反向依赖或循环依赖；根目录 `architecture.toml` 是依赖与打印卫生策略唯一来源，`cargo run -p xtask -- check-boundaries --locked` 通过 `cargo metadata` 检查内部依赖白名单、受控外部依赖归属、workspace 依赖继承和库 crate 直接 print 宏；CLI 用户可见渲染例外必须显式登记在 `[hygiene.allow_cli_output]`。
+- 任何内部依赖只能指向更低层，禁止反向依赖或循环依赖；根目录 `architecture.toml` 是依赖与打印卫生策略唯一来源，`cargo run -p xtask -- check-boundaries --locked` 通过 `cargo metadata` 检查内部依赖白名单、受控外部依赖归属、workspace 依赖继承和库 crate 直接 print 宏；CLI 用户可见渲染例外必须显式登记在 `[hygiene.allow_cli_output]`。`cargo run -p xtask -- check-dead-code-policy --locked` 检查 `src/**/*.rs` 中每一处 `allow(dead_code)` 都已在 `[dead_code.allow]` 登记理由。
 
 ## 公共 API 冻结与版本策略
 
@@ -90,6 +90,7 @@ engine 的受治理入口不得用 feature 或 `doc(hidden)` 隐藏：`Engine::r
 ```bash
 cargo tree -p jessica-engine --edges normal
 cargo run -p xtask -- check-boundaries --locked
+cargo run -p xtask -- check-dead-code-policy --locked
 cargo deny --locked check all
 ```
 

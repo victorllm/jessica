@@ -33,6 +33,7 @@ cargo fmt --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
 cargo run -p xtask -- check-boundaries --locked
+cargo run -p xtask -- check-dead-code-policy --locked
 cargo deny --locked check all
 sh -n install.sh
 ```

@@ -22,6 +22,9 @@ pub(crate) struct ArchitectureRules {
     /// Library source hygiene rules.
     #[serde(default)]
     pub(crate) hygiene: HygieneRules,
+    /// Dead-code suppression policy.
+    #[serde(default)]
+    pub(crate) dead_code: DeadCodeRules,
 }
 
 /// Workspace-internal allowlist tables.
@@ -54,6 +57,17 @@ pub(crate) struct HygieneRules {
     /// route diagnostics through `tracing` or return output to the CLI.
     #[serde(default)]
     pub(crate) allow_cli_output: BTreeMap<String, String>,
+}
+
+/// Dead-code suppression policy.
+#[derive(Debug, Default, Deserialize)]
+pub(crate) struct DeadCodeRules {
+    /// Source files allowed to contain `allow(dead_code)`, with a reason.
+    ///
+    /// Keys are workspace-relative paths. Every other `src/**/*.rs` file must
+    /// avoid suppressed dead-code warnings.
+    #[serde(default)]
+    pub(crate) allow: BTreeMap<String, String>,
 }
 
 /// Reads and validates `architecture.toml`.

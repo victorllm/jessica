@@ -100,6 +100,15 @@ schema_version = 1
 [external.dev_owners]
 "rusqlite" = ["jessica-cli"]
 
+# Dead-code suppression policy (dead-code cleanup Slice 0):
+# - Every `allow(dead_code)` in `src/**/*.rs` must be registered here with a
+#   reason; tests should avoid file-local dead-code suppression where possible.
+# - Entries are workspace-relative paths.
+[dead_code.allow]
+"jessica-acp/src/store.rs" = "Slice 0 baseline: stale allow on data-lifecycle helpers that are actually called by jessica-cli; remove in Slice 1"
+"jessica-evidence/src/trace_manifest.rs" = "Slice 0 baseline: ManifestVerification::is_ok is test-only; move to cfg(test) in Slice 1"
+"jessica-harness/src/isolation.rs" = "IsolationBackend::Unsupported is constructed on non-Linux targets and in tests"
+
 # Library source hygiene (ADR-0005):
 # - Library crates must use `tracing` for diagnostics or return render-ready
 #   output to the CLI.

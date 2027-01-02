@@ -275,6 +275,85 @@ fn is_owner(owners: &BTreeMap<String, Vec<String>>, dependency: &str, package: &
         .is_some_and(|owners| owners.iter().any(|owner| owner == package))
 }
 
+/// Rejects `allow(dead_code)` suppressions that are not explicitly registered
+/// in `[dead_code.allow]` with a reason.
+pub(crate) fn run_dead_code_policy(
+    metadata: &Metadata,
+    rules: &ArchitectureRules,
+) -> Result<Vec<Violation>, XtaskError> {
+    let mut violations = Vec::new();
+    for (relative, reason) in &rules.dead_code.allow {
+        let path = metadata.workspace_root.join(relative);
+        if !path.is_file() {
+            violations.push(Violation::new(
+                "dead-code-allowlist",
+                format!("architecture.toml [dead_code.allow] path `{relative}` does not exist"),
+            ));
+        }
+        if reason.trim().is_empty() {
+            violations.push(Violation::new(
+                "dead-code-allowlist",
+                format!(
+                    "architecture.toml [dead_code.allow] entry `{relative}` must include a non-empty reason"
+                ),
+            ));
+        }
+    }
+
+    for package in metadata.workspace_packages() {
+        let Some(crate_root) = package.manifest_path.parent() else {
+            continue;
+        };
+        let source_root = crate_root.join("src");
+        if !source_root.is_dir() {
+            continue;
+        }
+        let mut files = Vec::new();
+        collect_rust_files(&source_root, &mut files)?;
+        files.sort();
+        for file in files {
+            let relative = file
+                .strip_prefix(&metadata.workspace_root)
+                .unwrap_or(&file)
+                .to_string_lossy()
+                .replace('\\', "/");
+            if rules.dead_code.allow.contains_key(&relative) {
+                continue;
+            }
+            let text = std::fs::read_to_string(&file).map_err(|source| XtaskError::Read {
+                path: file.clone(),
+                source,
+            })?;
+            for (index, line) in text.lines().enumerate() {
+                let trimmed = line.trim_start();
+                if trimmed.starts_with("//")
+                    || trimmed.starts_with("/*")
+                    || trimmed.starts_with('*')
+                {
+                    continue;
+                }
+                if (trimmed.starts_with("#[") || trimmed.starts_with("#!["))
+                    && trimmed.contains("allow(")
+                    && trimmed.contains("dead_code")
+                {
+                    violations.push(Violation::new(
+                        "dead-code-policy",
+                        format!(
+                            "`{}` ({}) {}:{} contains an unregistered `allow(dead_code)`; remove the allow or register the file in [dead_code.allow] with a reason",
+                            package.name,
+                            package.manifest_path.display(),
+                            relative,
+                            index + 1
+                        ),
+                    ));
+                    break;
+                }
+            }
+        }
+    }
+    Ok(violations)
+}
+
 /// Rejects direct `print!` / `println!` / `eprint!` / `eprintln!` calls in
 /// library crates unless the file is an explicitly approved CLI renderer.
 fn check_print_hygiene(
@@ -516,6 +595,107 @@ schema_version = 1
         let violations = check_external_owners(&[&config], &rules, &members(&["jessica-config"]));
         assert_eq!(violations.len(), 1);
         assert_eq!(violations[0].rule, "git-dependency");
+    }
+
+    #[test]
+    fn dead_code_policy_requires_registered_allow_with_reason() {
+        let root =
+            std::env::temp_dir().join(format!("jessica-xtask-dead-code-{}", std::process::id()));
+        let source = root.join("jessica-example/src");
+        std::fs::create_dir_all(&source).expect("source dir must be creatable");
+        std::fs::write(
+            source.join("lib.rs"),
+            "#[allow(dead_code)]\nfn unused() {}\n",
+        )
+        .expect("source file must be writable");
+
+        let metadata = crate::metadata::Metadata {
+            packages: vec![Package {
+                id: "path+file:///jessica-example#jessica-example@0.1.0".to_owned(),
+                name: "jessica-example".to_owned(),
+                manifest_path: root.join("jessica-example/Cargo.toml"),
+                dependencies: Vec::new(),
+            }],
+            workspace_members: vec![
+                "path+file:///jessica-example#jessica-example@0.1.0".to_owned(),
+            ],
+            workspace_root: root.clone(),
+        };
+
+        let unregistered = rules(
+            r#"
+schema_version = 1
+[internal.allow]
+"jessica-example" = []
+[external.runtime_owners]
+"#,
+        );
+        let violations =
+            run_dead_code_policy(&metadata, &unregistered).expect("policy check must run");
+        assert_eq!(violations.len(), 1);
+        assert_eq!(violations[0].rule, "dead-code-policy");
+        assert!(
+            violations[0]
+                .message
+                .contains("jessica-example/src/lib.rs:1")
+        );
+
+        let registered = rules(
+            r#"
+schema_version = 1
+[internal.allow]
+"jessica-example" = []
+[external.runtime_owners]
+[dead_code.allow]
+"jessica-example/src/lib.rs" = "test fixture"
+"#,
+        );
+        assert!(
+            run_dead_code_policy(&metadata, &registered)
+                .expect("policy check must run")
+                .is_empty()
+        );
+
+        let missing_reason = rules(
+            r#"
+schema_version = 1
+[internal.allow]
+"jessica-example" = []
+[external.runtime_owners]
+[dead_code.allow]
+"jessica-example/src/lib.rs" = " "
+"#,
+        );
+        let violations =
+            run_dead_code_policy(&metadata, &missing_reason).expect("policy check must run");
+        assert_eq!(violations.len(), 1);
+        assert_eq!(violations[0].rule, "dead-code-allowlist");
+
+        let missing_path = rules(
+            r#"
+schema_version = 1
+[internal.allow]
+"jessica-example" = []
+[external.runtime_owners]
+[dead_code.allow]
+"jessica-example/src/missing.rs" = "test fixture"
+"#,
+        );
+        let violations =
+            run_dead_code_policy(&metadata, &missing_path).expect("policy check must run");
+        assert_eq!(violations.len(), 2);
+        assert!(
+            violations
+                .iter()
+                .any(|violation| violation.rule == "dead-code-allowlist")
+        );
+        assert!(
+            violations
+                .iter()
+                .any(|violation| violation.rule == "dead-code-policy")
+        );
+
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
