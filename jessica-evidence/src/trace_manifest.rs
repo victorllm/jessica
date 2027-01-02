@@ -83,8 +83,8 @@ pub(crate) struct ManifestVerification {
 }
 
 impl ManifestVerification {
-    /// Returns whether every comparison passed.
-    #[allow(dead_code)] // used by the bundle verifier and manifest unit tests.
+    /// Returns whether every comparison passed (test helper).
+    #[cfg(test)]
     pub(crate) fn is_ok(&self) -> bool {
         self.aggregate_matches
             && self.turn_set_matches

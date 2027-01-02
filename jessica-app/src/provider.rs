@@ -44,13 +44,6 @@ impl ProviderKind {
     }
 }
 
-/// Builds the provider selected by `JESSICA_PROVIDER`.
-pub fn build_provider(
-    reliability: &CliReliabilityConfig,
-) -> Result<Arc<dyn LlmProvider>, AppError> {
-    build_provider_with_metrics(reliability, None)
-}
-
 /// Builds the selected provider and records provider metrics when supplied.
 pub fn build_provider_with_metrics(
     reliability: &CliReliabilityConfig,

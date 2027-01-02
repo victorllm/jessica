@@ -707,13 +707,11 @@ pub enum AcpLoadError {
     },
 }
 
-/// Deletes one session index if the state directory and index exist.
+/// Returns whether an ACP index exists without creating the state directory.
 ///
 /// This is the offline data-lifecycle path: it never opens the event store and
 /// never creates a missing state directory. The caller must ensure no live ACP
-/// process is using the directory. Returns whether an index was removed.
-/// Returns whether an ACP index exists without creating the state directory.
-#[allow(dead_code)] // wired into `data forget` in 16.3.
+/// process is using the directory.
 pub async fn index_exists_if_present(
     state_dir: &Path,
     session_id: &str,
@@ -727,7 +725,6 @@ pub async fn index_exists_if_present(
 }
 
 /// Counts ACP indexes updated before `cutoff_ms`.
-#[allow(dead_code)] // wired into `data prune` in 16.4.
 pub async fn count_indexes_before(
     state_dir: &Path,
     cutoff_ms: u64,
@@ -746,7 +743,6 @@ pub async fn count_indexes_before(
 }
 
 /// Deletes ACP indexes updated before `cutoff_ms`, returning how many existed.
-#[allow(dead_code)] // wired into `data prune` in 16.4.
 pub async fn delete_indexes_before(
     state_dir: &Path,
     cutoff_ms: u64,
@@ -767,7 +763,6 @@ pub async fn delete_indexes_before(
 }
 
 /// Deletes one session index if the state directory and index exist.
-#[allow(dead_code)] // wired into `data forget` in 16.3.
 pub async fn delete_index_if_present(
     state_dir: &Path,
     session_id: &str,

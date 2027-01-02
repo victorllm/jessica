@@ -296,11 +296,6 @@ fn delegation_limits(config: &HarnessConfig, allow_delegation: bool) -> Option<D
     }
 }
 
-/// Builds the post-tool sensor list for one turn.
-pub fn build_sensors(root: &Path, config: &HarnessConfig) -> Vec<Arc<dyn Sensor>> {
-    build_sensors_with_metrics(root, config, None)
-}
-
 fn build_sensors_with_metrics(
     root: &Path,
     config: &HarnessConfig,
